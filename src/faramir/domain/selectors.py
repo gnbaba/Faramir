@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+import hashlib
+import re
+from datetime import datetime
+from typing import Annotated
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+from faramir.domain.enums import (
+    ConnectorTier,
+    ConnectorType,
+    PaginationMode,
+    ParserEngine,
+    SelectorOrigin,
+)
+from faramir.domain.models import ContentHashStr, SlugStr, UtcDatetime
+
+_VALID_SELECTOR_PREFIXES = frozenset({"css", "xpath", "json"})
+_VERSION_HASH_SUFFIX_RE = re.compile(r"\+[0-9a-fA-F]{8}$")
+_SPEC_HASH_RE = re.compile(r"[0-9a-fA-F]{8,}")
+
+
+def validate_prefixed_selector(expression: str) -> str:
+    """Require selector expression to start with css:, xpath:, or json:."""
+    prefix, sep, body = expression.partition(":")
+    if sep != ":" or prefix not in _VALID_SELECTOR_PREFIXES or not body.strip():
+        raise ValueError(
+            "Selector must start with css:, xpath:, or json: with non-empty body; "
+            f"got {expression!r}"
+        )
+    return expression
+
+
+def compute_spec_hash(spec_yaml: str) -> str:
+    """Compute SHA-256 hex digest for a selector YAML specification."""
+    return hashlib.sha256(spec_yaml.encode("utf-8")).hexdigest()
+
+
+def build_versioned_id(base_version: str, spec_hash: str) -> str:
+    """Build `<base_version>+<spec_hash[:8]>` idempotently."""
+    clean_base = _VERSION_HASH_SUFFIX_RE.sub("", base_version.strip())
+    if not clean_base:
+        raise ValueError("base_version must not be empty")
+    if _SPEC_HASH_RE.fullmatch(spec_hash) is None:
+        raise ValueError("spec_hash must be at least 8 hexadecimal characters")
+    return f"{clean_base}+{spec_hash[:8]}"
+
+
+PrefixedSelector = Annotated[str, AfterValidator(validate_prefixed_selector)]
+
+
+class PaginationSpec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mode: PaginationMode = PaginationMode.NONE
+    param_name: str | None = None
+    next_selector: PrefixedSelector | None = None
+    max_pages: int = Field(default=1, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_mode_requirements(self) -> PaginationSpec:
+        if self.mode == PaginationMode.NEXT_LINK and not self.next_selector:
+            raise ValueError("next_selector is required when pagination mode is next_link")
+        if self.mode in {PaginationMode.PAGE_PARAM, PaginationMode.CURSOR} and (
+            not self.param_name or not self.param_name.strip()
+        ):
+            raise ValueError("param_name is required for page_param and cursor pagination")
+        return self
+
+
+class FieldSelector(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    expr: tuple[PrefixedSelector, ...] = Field(min_length=1)
+    attr: str | None = None
+    transform: str | None = None
+    pattern: str | None = None
+    join_with: str = "\n"
+    required: bool = False
+
+    @model_validator(mode="after")
+    def _validate_regex_transform(self) -> FieldSelector:
+        if self.transform != "regex_group":
+            return self
+        if not self.pattern:
+            raise ValueError("pattern is required when transform is 'regex_group'")
+        try:
+            re.compile(self.pattern)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex pattern {self.pattern!r}: {exc}") from exc
+        return self
+
+
+class SelectorConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    version: str = Field(min_length=1)
+    connector_type: ConnectorType
+    engine: ParserEngine
+    item_selector: PrefixedSelector
+    fields: dict[str, FieldSelector] = Field(default_factory=dict)
+    pagination: PaginationSpec = Field(default_factory=PaginationSpec)
+    tier: ConnectorTier = ConnectorTier.API_FEED
+
+
+class SelectorVersionRecord(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_id: SlugStr
+    connector_type: ConnectorType
+    version: str = Field(min_length=1)
+    tier: ConnectorTier
+    spec_yaml: str = Field(min_length=1)
+    spec_hash: ContentHashStr
+    is_active: bool = False
+    created_by: SelectorOrigin = SelectorOrigin.GIT_SEED
+    verified_at: UtcDatetime | None = None
+    created_at: UtcDatetime | None = None
+
+    @classmethod
+    def from_spec(
+        cls,
+        *,
+        source_id: str,
+        spec: SelectorConfig,
+        spec_yaml: str,
+        created_by: SelectorOrigin = SelectorOrigin.GIT_SEED,
+        is_active: bool = False,
+        verified_at: datetime | None = None,
+    ) -> SelectorVersionRecord:
+        spec_hash = compute_spec_hash(spec_yaml)
+        version = build_versioned_id(spec.version, spec_hash)
+        return cls(
+            source_id=source_id,
+            connector_type=spec.connector_type,
+            version=version,
+            tier=spec.tier,
+            spec_yaml=spec_yaml,
+            spec_hash=spec_hash,
+            is_active=is_active,
+            created_by=created_by,
+            verified_at=verified_at,
+        )

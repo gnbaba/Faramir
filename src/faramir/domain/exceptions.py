@@ -1,0 +1,60 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+
+class FaramirError(Exception):
+    """Base exception for all faramir domain errors."""
+
+
+class PolicyBlockedError(FaramirError):
+    """Raised when robots.txt or site policy prohibits scraping a URL."""
+
+    def __init__(self, url: str, reason: str, status_code: int | None = None) -> None:
+        self.url = url
+        self.reason = reason
+        self.status_code = status_code
+        super().__init__(f"Policy blocked for {url}: {reason}")
+
+
+class NeedsPaidApiError(FaramirError):
+    """Raised when target content requires a paid API or authentication wall."""
+
+    def __init__(self, url: str, reason: str, status_code: int | None = None) -> None:
+        self.url = url
+        self.reason = reason
+        self.status_code = status_code
+        super().__init__(f"Paid API required for {url}: {reason}")
+
+
+class FetchError(FaramirError):
+    """Raised when an HTTP fetch fails due to transport or server error."""
+
+    def __init__(
+        self,
+        url: str,
+        reason: str,
+        *,
+        status_code: int | None = None,
+        retryable: bool = False,
+    ) -> None:
+        self.url = url
+        self.reason = reason
+        self.status_code = status_code
+        self.retryable = retryable
+        super().__init__(f"Fetch failed for {url}: {reason}")
+
+
+class SelectorConfigError(FaramirError):
+    """Raised when a selector specification is missing or malformed."""
+
+
+class ContractViolationError(FaramirError):
+    """Raised when extracted data fails its data contract."""
+
+    def __init__(self, source_id: str, violations: Sequence[object]) -> None:
+        self.source_id = source_id
+        self.violations: tuple[object, ...] = tuple(violations)
+        super().__init__(
+            f"Contract violated for {source_id} with {len(self.violations)} violation(s)"
+        )

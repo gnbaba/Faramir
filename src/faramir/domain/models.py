@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Annotated
+from urllib.parse import urlsplit
+from uuid import UUID
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue
+
+from faramir.domain.enums import ConnectorType, RunStatus
+
+_U64_MAX = (1 << 64) - 1
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+_U64_MOD = 1 << 64
+
+
+def ensure_utc(value: datetime) -> datetime:
+    """Validate an aware datetime and normalize it to UTC."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("Naive datetime is not permitted; timezone info is required")
+    return value.astimezone(UTC)
+
+
+def validate_http_url(value: str) -> str:
+    """Require an HTTP or HTTPS URL with a valid host and no control/whitespace chars."""
+    if any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ValueError(f"URL must not contain whitespace or control characters: {value!r}")
+    parsed = urlsplit(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"Expected http/https URL with host, got: {value!r}")
+    return value
+
+
+def to_pg_bigint(u64: int) -> int:
+    """Convert an unsigned 64-bit integer to signed PostgreSQL BIGINT."""
+    if isinstance(u64, bool) or not (0 <= u64 <= _U64_MAX):
+        raise ValueError(f"Unsigned 64-bit integer out of range: {u64!r}")
+    return u64 - _U64_MOD if u64 > _I64_MAX else u64
+
+
+def from_pg_bigint(i64: int) -> int:
+    """Convert a signed PostgreSQL BIGINT back to an unsigned 64-bit integer."""
+    if isinstance(i64, bool) or not (_I64_MIN <= i64 <= _I64_MAX):
+        raise ValueError(f"Signed 64-bit integer out of range: {i64!r}")
+    return i64 + _U64_MOD if i64 < 0 else i64
+
+
+UtcDatetime = Annotated[datetime, AfterValidator(ensure_utc)]
+HttpUrlStr = Annotated[str, AfterValidator(validate_http_url)]
+SlugStr = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")]
+ContentHashStr = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{64}$")]
+SimHashInt = Annotated[int, Field(ge=0, le=_U64_MAX)]
+
+
+class SourceConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_id: SlugStr
+    connector_type: ConnectorType
+    base_url: HttpUrlStr
+    keywords: tuple[str, ...] = ()
+    require_keyword_match: bool = False
+    selector_path: str | None = None
+    contract_path: str | None = None
+    extra_params: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class SourceCheckpoint(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_id: SlugStr
+    cursor: str | None = None
+    last_published_at: UtcDatetime | None = None
+    updated_at: UtcDatetime
+
+
+class HttpCacheEntry(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    url: HttpUrlStr
+    etag: str | None = None
+    last_modified: str | None = None
+    status_code: int = Field(ge=100, le=599)
+    updated_at: UtcDatetime
+
+
+class RawDocument(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    url: HttpUrlStr
+    status_code: int = Field(ge=100, le=599)
+    content_type: str
+    body: str
+    fetched_at: UtcDatetime
+    not_modified: bool = False
+    etag: str | None = None
+    last_modified: str | None = None
+    next_cursor: str | None = None
+
+
+class RawMention(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_id: SlugStr
+    selector_version: str = Field(min_length=1)
+    fetched_at: UtcDatetime
+    external_id: str | None = None
+    canonical_url: str | None = None
+    thread_id: str | None = None
+    author_handle: str | None = None
+    published_at: UtcDatetime | None = None
+    title: str | None = None
+    body: str | None = None
+    rating: float | None = None
+    raw_meta: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class Mention(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_id: SlugStr
+    external_id: str = Field(min_length=1)
+    canonical_url: HttpUrlStr
+    thread_id: str | None = None
+    author_handle: str | None = None
+    published_at: UtcDatetime | None = None
+    fetched_at: UtcDatetime
+    title: str | None = None
+    body: str
+    rating: float | None = Field(default=None, ge=0.0, le=100.0)
+    tags: tuple[str, ...] = ()
+    content_hash: ContentHashStr
+    simhash: SimHashInt
+    near_dup_cluster_id: str | None = None
+    selector_version: str = Field(min_length=1)
+    raw_meta: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class NormalizeResult(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mentions: tuple[Mention, ...]
+    dropped_count: int = Field(ge=0)
+    dropped_reasons: dict[str, int] = Field(default_factory=dict)
+
+
+class SimHashCandidate(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    simhash: SimHashInt
+    content_hash: ContentHashStr
+    near_dup_cluster_id: str | None = None
+
+
+class DedupeResult(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    unique_mentions: tuple[Mention, ...]
+    exact_duplicates_dropped: int = Field(ge=0)
+    near_duplicates_clustered: int = Field(ge=0)
+
+
+class ScrapeRun(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: UUID
+    source_id: SlugStr
+    connector_type: ConnectorType
+    selector_version: str = Field(min_length=1)
+    status: RunStatus
+    started_at: UtcDatetime
+    finished_at: UtcDatetime | None = None
+    items_fetched: int = Field(default=0, ge=0)
+    items_upserted: int = Field(default=0, ge=0)
+    items_deduped: int = Field(default=0, ge=0)
+    items_dropped: int = Field(default=0, ge=0)
+    http_not_modified: int = Field(default=0, ge=0)
+    null_rates: dict[str, float] = Field(default_factory=dict)
+    contract_passed: bool | None = None
+    error_message: str | None = None
+    run_meta: dict[str, JsonValue] = Field(default_factory=dict)
