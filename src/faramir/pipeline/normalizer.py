@@ -1,0 +1,196 @@
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+from collections.abc import Sequence
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from faramir.domain.models import (
+    Mention,
+    NormalizeResult,
+    RawMention,
+    SourceConfig,
+    validate_http_url,
+)
+
+_TRACKING_PARAMS = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "mc_cid",
+        "mc_eid",
+        "ref",
+        "ref_src",
+        "igshid",
+        "yclid",
+        "mkt_tok",
+        "si",
+    }
+)
+_SIMHASH_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_U64_BITS = 64
+
+
+def _is_tracking_param(key: str) -> bool:
+    lowered = key.lower()
+    return lowered.startswith("utm_") or lowered in _TRACKING_PARAMS
+
+
+def _clean_optional(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _is_valid_rating(rating: float | None) -> bool:
+    if rating is None:
+        return True
+    if isinstance(rating, bool) or not isinstance(rating, (int, float)):
+        return False
+    return math.isfinite(rating) and 0.0 <= rating <= 100.0
+
+
+def canonicalize_url(raw_url: str) -> str | None:
+    """Normalize an HTTP/HTTPS URL or return None when invalid."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        return None
+
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return None
+
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+
+    host = parsed.hostname.lower()
+    netloc_host = f"[{host}]" if ":" in host else host
+    is_default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    netloc = netloc_host if (port is None or is_default_port) else f"{netloc_host}:{port}"
+
+    path = parsed.path
+    if path and path != "/":
+        path = path.rstrip("/") or "/"
+
+    query_pairs = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if not _is_tracking_param(key)
+    ]
+    query = urlencode(sorted(query_pairs))
+    candidate = urlunsplit((scheme, netloc, path, query, ""))
+
+    try:
+        return validate_http_url(candidate)
+    except ValueError:
+        return None
+
+
+def normalize_text(text: str) -> str:
+    """Collapse internal whitespace runs and strip outer whitespace."""
+    return " ".join(text.split())
+
+
+def compute_content_hash(title: str | None, body: str) -> str:
+    """Compute lowercase SHA-256 hex digest for canonical title/body content."""
+    payload = f"{(title or '').strip()}\n{body.strip()}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def compute_simhash(text: str) -> int:
+    """Compute a deterministic unsigned 64-bit SimHash fingerprint."""
+    tokens = _SIMHASH_TOKEN_RE.findall(text.lower())
+    if not tokens:
+        return 0
+
+    weights = [0] * _U64_BITS
+    for token in tokens:
+        digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
+        token_hash = int.from_bytes(digest, "big")
+        for bit in range(_U64_BITS):
+            weights[bit] += 1 if (token_hash >> bit) & 1 else -1
+
+    fingerprint = 0
+    for bit, weight in enumerate(weights):
+        if weight > 0:
+            fingerprint |= 1 << bit
+    return fingerprint
+
+
+def hamming_distance(a: int, b: int) -> int:
+    """Return Hamming distance between two integer fingerprints."""
+    return (a ^ b).bit_count()
+
+
+def _normalize_single(raw: RawMention, source: SourceConfig) -> tuple[Mention | None, str | None]:
+    if raw.external_id is None or not raw.external_id.strip():
+        return None, "missing_external_id"
+    if raw.canonical_url is None or not raw.canonical_url.strip():
+        return None, "missing_canonical_url"
+
+    canonical_url = canonicalize_url(raw.canonical_url)
+    if canonical_url is None:
+        return None, "invalid_canonical_url"
+
+    body = normalize_text(raw.body) if raw.body is not None else ""
+    if not body:
+        return None, "missing_body"
+
+    if not _is_valid_rating(raw.rating):
+        return None, "invalid_rating"
+
+    cleaned_title = normalize_text(raw.title) if raw.title is not None else ""
+    title = cleaned_title or None
+    mention = Mention(
+        source_id=source.source_id,
+        external_id=raw.external_id.strip(),
+        canonical_url=canonical_url,
+        thread_id=_clean_optional(raw.thread_id),
+        author_handle=_clean_optional(raw.author_handle),
+        published_at=raw.published_at,
+        fetched_at=raw.fetched_at,
+        title=title,
+        body=body,
+        rating=raw.rating,
+        content_hash=compute_content_hash(title, body),
+        simhash=compute_simhash(f"{title or ''} {body}"),
+        selector_version=raw.selector_version,
+        raw_meta=dict(raw.raw_meta),
+    )
+    return mention, None
+
+
+class MentionNormalizer:
+    """Validates and normalizes RawMention batches into strict Mention models."""
+
+    def normalize(
+        self,
+        raw_mentions: Sequence[RawMention],
+        source: SourceConfig,
+    ) -> NormalizeResult:
+        """Normalize raw_mentions for source, safely dropping invalid rows."""
+        mentions: list[Mention] = []
+        dropped_reasons: dict[str, int] = {}
+        dropped_count = 0
+
+        for raw in raw_mentions:
+            mention, reason = _normalize_single(raw, source)
+            if reason is not None:
+                dropped_count += 1
+                dropped_reasons[reason] = dropped_reasons.get(reason, 0) + 1
+                continue
+            if mention is not None:
+                mentions.append(mention)
+
+        return NormalizeResult(
+            mentions=tuple(mentions),
+            dropped_count=dropped_count,
+            dropped_reasons=dropped_reasons,
+        )
