@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from typing import Protocol, runtime_checkable
+from uuid import UUID
+
+from faramir.domain.contracts import VolumeBaseline
+from faramir.domain.enums import QuarantineStatus
+from faramir.domain.healing import QuarantinedBatch
+from faramir.domain.models import (
+    Mention,
+    ScrapeRun,
+    SimHashCandidate,
+    SourceCheckpoint,
+)
+from faramir.domain.selectors import SelectorVersionRecord
+
+
+@runtime_checkable
+class MentionRepository(Protocol):
+    """Persistence port for normalized mentions and deduplication lookups."""
+
+    def upsert_batch(self, mentions: Sequence[Mention], run_id: UUID) -> int:
+        """Insert or update mentions for run_id and return affected count."""
+        ...
+
+    def find_existing_urls(self, urls: Sequence[str]) -> Mapping[str, tuple[str, str]]:
+        """Map known canonical URLs to (content_hash, external_id)."""
+        ...
+
+    def find_recent_simhashes(self, since: datetime) -> Sequence[SimHashCandidate]:
+        """Return SimHash candidates fetched since the given UTC timestamp."""
+        ...
+
+
+@runtime_checkable
+class RunRepository(Protocol):
+    """Persistence port for scrape_runs lifecycle and volume baselines."""
+
+    def create_run(self, run: ScrapeRun) -> ScrapeRun:
+        """Persist a new ScrapeRun record."""
+        ...
+
+    def finish_run(self, run: ScrapeRun) -> None:
+        """Update an existing ScrapeRun with completion metrics and status."""
+        ...
+
+    def get_volume_baseline(self, source_id: str, window_days: int) -> VolumeBaseline:
+        """Compute historical healthy volume baseline for source_id over window_days."""
+        ...
+
+
+@runtime_checkable
+class CheckpointRepository(Protocol):
+    """Persistence port for incremental source checkpoints."""
+
+    def get(self, source_id: str) -> SourceCheckpoint | None:
+        """Return the saved checkpoint for source_id, if any."""
+        ...
+
+    def save(self, checkpoint: SourceCheckpoint) -> None:
+        """Persist or update a source checkpoint."""
+        ...
+
+
+@runtime_checkable
+class SelectorRepository(Protocol):
+    """Persistence port for versioned selector specifications."""
+
+    def get_active(self, source_id: str) -> SelectorVersionRecord | None:
+        """Return the currently active selector version for source_id."""
+        ...
+
+    def list_history(self, source_id: str, limit: int = 10) -> Sequence[SelectorVersionRecord]:
+        """Return recent selector versions for source_id ordered newest first."""
+        ...
+
+    def seed_from_yaml(
+        self,
+        record: SelectorVersionRecord,
+        *,
+        force_activate: bool = False,
+    ) -> SelectorVersionRecord:
+        """Insert a git-seeded selector version idempotently, optionally activating it."""
+        ...
+
+    def save_version(
+        self,
+        record: SelectorVersionRecord,
+        *,
+        activate: bool = False,
+    ) -> SelectorVersionRecord:
+        """Persist a selector version and optionally promote it to active."""
+        ...
+
+
+@runtime_checkable
+class QuarantineRepository(Protocol):
+    """Persistence port for quarantined batches awaiting review or replay."""
+
+    def save_batch(self, batch: QuarantinedBatch) -> None:
+        """Persist a quarantined batch record."""
+        ...
+
+    def list_pending(self, source_id: str | None = None) -> Sequence[QuarantinedBatch]:
+        """Return pending-review quarantined batches, optionally filtered by source_id."""
+        ...
+
+    def mark_resolved(self, batch_id: UUID, status: QuarantineStatus) -> None:
+        """Transition a quarantined batch to a resolved status."""
+        ...
