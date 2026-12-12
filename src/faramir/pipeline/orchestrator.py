@@ -1,0 +1,211 @@
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+from faramir.domain import contracts as dc
+from faramir.domain import enums as de
+from faramir.domain import exceptions as dx
+from faramir.domain import healing as dh
+from faramir.domain import models as dm
+from faramir.domain.selectors import SelectorConfig
+from faramir.pipeline.tagger import matches_source_keywords
+from faramir.ports import processing as proc
+from faramir.ports import repositories as repos
+from faramir.ports.connectors import Connector
+from faramir.ports.quality import AlertSink, ContractValidator
+
+_LOGGER = logging.getLogger(__name__)
+_ERR_MAP: dict[type[Exception], tuple[de.RunStatus, de.AlertSeverity, str]] = {
+    dx.PolicyBlockedError: (
+        de.RunStatus.BLOCKED_BY_POLICY, de.AlertSeverity.WARNING, "Policy blocked"
+    ),
+    dx.NeedsPaidApiError: (
+        de.RunStatus.NEEDS_PAID_API, de.AlertSeverity.WARNING, "Paid API required"
+    ),
+}
+
+
+def _filter_by_checkpoint(
+    raw_mentions: Sequence[dm.RawMention], cp: dm.SourceCheckpoint | None
+) -> list[dm.RawMention]:
+    if cp is None or cp.last_published_at is None:
+        return list(raw_mentions)
+    cutoff = cp.last_published_at
+    return [rm for rm in raw_mentions if rm.published_at is None or rm.published_at >= cutoff]
+
+
+def _max_published_at(
+    raw_mentions: Sequence[dm.RawMention], cp: dm.SourceCheckpoint | None
+) -> datetime | None:
+    stamps = [rm.published_at for rm in raw_mentions if rm.published_at is not None]
+    if cp is not None and cp.last_published_at is not None:
+        stamps.append(cp.last_published_at)
+    return max(stamps) if stamps else None
+
+
+class PipelineOrchestrator:
+    """Coordinates collect, contract validation, processing, and persistence stages."""
+
+    def __init__(
+        self, *, run_repo: repos.RunRepository, mention_repo: repos.MentionRepository,
+        checkpoint_repo: repos.CheckpointRepository, quarantine_repo: repos.QuarantineRepository,
+        contract_validator: ContractValidator, normalizer: proc.Normalizer,
+        deduplicator: proc.Deduplicator, tagger: proc.Tagger, alert_sink: AlertSink,
+        simhash_window_days: int = 14, clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._run_repo, self._mention_repo = run_repo, mention_repo
+        self._checkpoint_repo, self._quarantine_repo = checkpoint_repo, quarantine_repo
+        self._contract_validator, self._normalizer = contract_validator, normalizer
+        self._deduplicator, self._tagger, self._alert_sink = deduplicator, tagger, alert_sink
+        self._simhash_window_days = simhash_window_days
+        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
+
+    def run_source(
+        self, *, source: dm.SourceConfig, connector: Connector,
+        selector_config: SelectorConfig, selector_version: str, contract: dc.DataContract,
+    ) -> dm.ScrapeRun:
+        """Execute a full end-to-end ingestion run for source."""
+        run = self._run_repo.create_run(dm.ScrapeRun(
+            run_id=uuid4(), source_id=source.source_id, connector_type=source.connector_type,
+            selector_version=selector_version, status=de.RunStatus.RUNNING,
+            started_at=self._clock(),
+        ))
+        try:
+            return self._run(run, source, connector, selector_config, selector_version, contract)
+        except Exception as exc:
+            status, sev, label = next(
+                (v for cls, v in _ERR_MAP.items() if isinstance(exc, cls)),
+                (de.RunStatus.FAILED, de.AlertSeverity.CRITICAL, "Pipeline failed"),
+            )
+            msg = str(exc).strip() or type(exc).__name__
+            return self._finish_error(run, status, sev, f"{label}: {source.source_id}", msg)
+
+    def _run(
+        self, run: dm.ScrapeRun, source: dm.SourceConfig, connector: Connector,
+        selector_config: SelectorConfig, selector_version: str, contract: dc.DataContract,
+    ) -> dm.ScrapeRun:
+        cp = self._checkpoint_repo.get(source.source_id)
+        raw, doc, not_mod, all_304, cursor = self._collect(source, connector, selector_config, cp)
+        win = contract.volume_rule.window_days
+        base = self._run_repo.get_volume_baseline(source.source_id, win)
+        report = self._contract_validator.validate(raw, contract, base, all_not_modified=all_304)
+        if not report.passed:
+            return self._quarantine(
+                run, source, selector_version, contract, report, doc, raw, not_mod
+            )
+        norm = self._normalizer.normalize(_filter_by_checkpoint(raw, cp), source)
+        matched = [m for m in norm.mentions if matches_source_keywords(m, source)]
+        dedupe = self._dedupe(matched)
+        tagged = tuple(self._tagger.tag(m, source) for m in dedupe.unique_mentions)
+        upserted = self._mention_repo.upsert_batch(tagged, run.run_id) if tagged else 0
+        self._save_checkpoint(source.source_id, raw, cp, cursor)
+        finished = run.model_copy(update={
+            "status": de.RunStatus.SUCCEEDED, "finished_at": self._clock(),
+            "items_fetched": len(raw), "items_upserted": upserted,
+            "items_deduped": dedupe.exact_duplicates_dropped, "http_not_modified": not_mod,
+            "items_dropped": norm.dropped_count + (len(norm.mentions) - len(matched)),
+            "null_rates": dict(report.null_rates), "contract_passed": True,
+        })
+        self._run_repo.finish_run(finished)
+        return finished
+
+    def _collect(
+        self, source: dm.SourceConfig, connector: Connector,
+        selector_config: SelectorConfig, checkpoint: dm.SourceCheckpoint | None,
+    ) -> tuple[list[dm.RawMention], dm.RawDocument | None, int, bool, str | None]:
+        docs, not_mod, first_doc, cursor = 0, 0, None, None
+        all_raw: list[dm.RawMention] = []
+        for doc in connector.collect(source, selector_config, checkpoint):
+            docs += 1
+            cursor = doc.next_cursor if doc.next_cursor is not None else cursor
+            if doc.not_modified:
+                not_mod += 1
+                continue
+            first_doc = first_doc or doc
+            all_raw.extend(connector.parser.parse(doc, source, selector_config))
+        return all_raw, first_doc, not_mod, docs > 0 and not_mod == docs, cursor
+
+    def _dedupe(self, matched: Sequence[dm.Mention]) -> dm.DedupeResult:
+        if not matched:
+            return dm.DedupeResult(
+                unique_mentions=(), exact_duplicates_dropped=0, near_duplicates_clustered=0
+            )
+        urls = self._mention_repo.find_existing_urls([m.canonical_url for m in matched])
+        since = self._clock() - timedelta(days=self._simhash_window_days)
+        return self._deduplicator.deduplicate(
+            matched, urls, self._mention_repo.find_recent_simhashes(since)
+        )
+
+    def _save_checkpoint(
+        self, source_id: str, all_raw: Sequence[dm.RawMention],
+        cp: dm.SourceCheckpoint | None, latest_cursor: str | None,
+    ) -> None:
+        max_pub = _max_published_at(all_raw, cp)
+        cursor = latest_cursor if latest_cursor is not None else (cp.cursor if cp else None)
+        if max_pub is None and cursor is None:
+            return
+        self._checkpoint_repo.save(dm.SourceCheckpoint(
+            source_id=source_id, cursor=cursor, last_published_at=max_pub, updated_at=self._clock()
+        ))
+
+    def _quarantine(
+        self, run: dm.ScrapeRun, source: dm.SourceConfig, selector_version: str,
+        contract: dc.DataContract, report: dc.ContractReport, doc: dm.RawDocument | None,
+        all_raw: Sequence[dm.RawMention], not_mod: int,
+    ) -> dm.ScrapeRun:
+        pol = contract.quarantine_policy
+        body = doc.body if doc else ""
+        payload, trunc = dh.truncate_utf8(body, pol.max_raw_payload_bytes) if doc else (None, False)
+        snippet = dh.truncate_utf8(body, pol.max_dom_snippet_bytes)[0] if doc else None
+        samples = tuple(rm.model_dump(mode="json") for rm in all_raw[: pol.sample_size])
+        batch = dh.QuarantinedBatch(
+            batch_id=uuid4(), run_id=run.run_id, source_id=source.source_id,
+            selector_version=selector_version, item_count=len(all_raw),
+            violations=report.violations, sample_mentions=samples,
+            source_url=doc.url if doc else None, content_type=doc.content_type if doc else None,
+            raw_payload=payload, raw_payload_truncated=trunc, dom_snippet=snippet,
+            created_at=self._clock(),
+        )
+        self._quarantine_repo.save_batch(batch)
+        summary = "; ".join(v.message for v in report.violations).strip() or "Contract failed"
+        finished = run.model_copy(update={
+            "status": de.RunStatus.QUARANTINED, "finished_at": self._clock(),
+            "items_fetched": len(all_raw), "http_not_modified": not_mod,
+            "null_rates": dict(report.null_rates), "contract_passed": False,
+            "error_message": summary,
+        })
+        self._run_repo.finish_run(finished)
+        self._emit_alert(
+            source.source_id, de.AlertSeverity.CRITICAL, f"Quarantined: {source.source_id}",
+            summary, run.run_id, {"batch_id": str(batch.batch_id)},
+        )
+        return finished
+
+    def _finish_error(
+        self, run: dm.ScrapeRun, status: de.RunStatus, severity: de.AlertSeverity,
+        title: str, message: str,
+    ) -> dm.ScrapeRun:
+        safe_msg = message.strip() or status.value
+        upd: dict[str, object] = {
+            "status": status, "finished_at": self._clock(), "error_message": safe_msg
+        }
+        finished = run.model_copy(update=upd)
+        self._run_repo.finish_run(finished)
+        self._emit_alert(run.source_id, severity, title, safe_msg, run.run_id)
+        return finished
+
+    def _emit_alert(
+        self, source_id: str, severity: de.AlertSeverity, title: str, message: str,
+        run_id: UUID, details: dict[str, str] | None = None,
+    ) -> None:
+        try:
+            self._alert_sink.send(dc.HealthAlert(
+                source_id=source_id, severity=severity, title=title,
+                message=message.strip() or title, created_at=self._clock(),
+                run_id=run_id, details=dict(details or {}),
+            ))
+        except Exception as exc:
+            _LOGGER.warning("Failed to dispatch alert %s: %s", title, exc)
