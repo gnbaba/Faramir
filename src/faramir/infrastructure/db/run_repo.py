@@ -1,10 +1,20 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 from psycopg.types.json import Jsonb
 
-from faramir.domain import ScrapeRun, VolumeBaseline
+from faramir.domain import ConnectorType, RunStatus, ScrapeRun, VolumeBaseline
 from faramir.infrastructure.db.pool import ConnectionPoolLike
 from faramir.infrastructure.db.sanitize import strip_nul_json, strip_nul_required, strip_nul_str
+
+_SELECT_RUN_COLS = (
+    "run_id, source_id, connector_type, selector_version, status, "
+    "started_at, finished_at, items_fetched, items_upserted, items_deduped, "
+    "items_dropped, http_not_modified, null_rates, contract_passed, "
+    "error_message, run_meta"
+)
 
 _INSERT_RUN_SQL = """
 INSERT INTO scrape_runs (
@@ -56,6 +66,31 @@ WHERE source_id = %s
   AND status = 'succeeded'
   AND started_at >= NOW() - make_interval(days => %s)
 """
+
+
+def _row_to_run(row: tuple[Any, ...]) -> ScrapeRun:
+    raw_null_rates = row[12]
+    raw_run_meta = row[15]
+    return ScrapeRun(
+        run_id=row[0],
+        source_id=str(row[1]),
+        connector_type=ConnectorType(str(row[2])),
+        selector_version=str(row[3]),
+        status=RunStatus(str(row[4])),
+        started_at=row[5],
+        finished_at=row[6],
+        items_fetched=int(row[7]),
+        items_upserted=int(row[8]),
+        items_deduped=int(row[9]),
+        items_dropped=int(row[10]),
+        http_not_modified=int(row[11]),
+        null_rates={str(k): float(v) for k, v in raw_null_rates.items()}
+        if raw_null_rates is not None
+        else {},
+        contract_passed=bool(row[13]) if row[13] is not None else None,
+        error_message=str(row[14]) if row[14] is not None else None,
+        run_meta=dict(raw_run_meta) if raw_run_meta is not None else {},
+    )
 
 
 class PostgresRunRepository:
@@ -130,3 +165,23 @@ class PostgresRunRepository:
             run_count=int(row[0]),
             median_items=float(row[1]),
         )
+
+    def get_latest_runs_by_source(self, source_id: str | None = None) -> Mapping[str, ScrapeRun]:
+        """Return the most recent ScrapeRun per source_id."""
+        if source_id is not None:
+            sql = (
+                f"SELECT DISTINCT ON (source_id) {_SELECT_RUN_COLS} FROM scrape_runs "
+                "WHERE source_id = %s ORDER BY source_id, started_at DESC"
+            )
+            params: tuple[Any, ...] = (source_id,)
+        else:
+            sql = (
+                f"SELECT DISTINCT ON (source_id) {_SELECT_RUN_COLS} FROM scrape_runs "
+                "ORDER BY source_id, started_at DESC"
+            )
+            params = ()
+
+        with self._pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return {run.source_id: run for run in (_row_to_run(row) for row in rows)}

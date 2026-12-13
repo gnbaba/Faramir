@@ -65,6 +65,11 @@ _SELECT_MENTION_COLS = (
 )
 
 
+def _escape_like(value: str) -> str:
+    """Escape LIKE/ILIKE metacharacters so user search text matches literally."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _row_to_mention(row: tuple[Any, ...]) -> Mention:
     raw_tags = row[10] or ()
     raw_meta = row[15]
@@ -174,11 +179,16 @@ class PostgresMentionRepository:
         *,
         source_id: str | None = None,
         since: datetime | None = None,
+        tag: str | None = None,
+        search: str | None = None,
         limit: int = 10_000,
+        offset: int = 0,
     ) -> Sequence[Mention]:
-        """Return persisted mentions filtered by optional source_id and fetched_at cutoff."""
+        """Return persisted mentions filtered by optional source, cutoff, tag, and search."""
         if isinstance(limit, bool) or limit < 1:
             raise ValueError("limit must be >= 1")
+        if isinstance(offset, bool) or offset < 0:
+            raise ValueError("offset must be >= 0")
 
         conditions: list[str] = []
         params: list[Any] = []
@@ -188,15 +198,52 @@ class PostgresMentionRepository:
         if since is not None:
             conditions.append("fetched_at >= %s")
             params.append(ensure_utc(since))
-        params.append(limit)
+        if tag is not None and tag.strip():
+            conditions.append("tags @> ARRAY[%s]::text[]")
+            params.append(tag.strip())
+        if search is not None and search.strip():
+            pattern = f"%{_escape_like(search.strip())}%"
+            conditions.append(
+                "(COALESCE(title, '') ILIKE %s ESCAPE '\\' OR body ILIKE %s ESCAPE '\\')"
+            )
+            params.extend((pattern, pattern))
+        params.extend((limit, offset))
 
         where_clause = f"WHERE {' AND '.join(conditions)} " if conditions else ""
         sql = (
             f"SELECT {_SELECT_MENTION_COLS} FROM mentions "
             f"{where_clause}"
-            "ORDER BY published_at DESC NULLS LAST, id DESC LIMIT %s"
+            "ORDER BY published_at DESC NULLS LAST, id DESC LIMIT %s OFFSET %s"
         )
         with self._pool.connection() as conn, conn.cursor() as cur:
             cur.execute(sql, tuple(params))
             rows = cur.fetchall()
         return tuple(_row_to_mention(row) for row in rows)
+
+    def get_by_key(self, source_id: str, external_id: str) -> Mention | None:
+        """Return a single persisted mention by natural key (source_id, external_id)."""
+        sql = (
+            f"SELECT {_SELECT_MENTION_COLS} FROM mentions "
+            "WHERE source_id = %s AND external_id = %s"
+        )
+        with self._pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, (source_id, external_id))
+            row = cur.fetchone()
+        return _row_to_mention(row) if row is not None else None
+
+    def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+        """Return persisted mention counts keyed by source_id."""
+        if source_id is not None:
+            sql = (
+                "SELECT source_id, COUNT(*)::INTEGER FROM mentions "
+                "WHERE source_id = %s GROUP BY source_id"
+            )
+            params: tuple[Any, ...] = (source_id,)
+        else:
+            sql = "SELECT source_id, COUNT(*)::INTEGER FROM mentions GROUP BY source_id"
+            params = ()
+
+        with self._pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return {str(row[0]): int(row[1]) for row in rows}

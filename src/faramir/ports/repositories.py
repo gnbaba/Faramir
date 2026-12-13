@@ -38,9 +38,20 @@ class MentionRepository(Protocol):
         *,
         source_id: str | None = None,
         since: datetime | None = None,
+        tag: str | None = None,
+        search: str | None = None,
         limit: int = 10_000,
+        offset: int = 0,
     ) -> Sequence[Mention]:
-        """Return persisted mentions filtered by optional source_id and fetched_at cutoff."""
+        """Return persisted mentions filtered by optional source, cutoff, tag, and search."""
+        ...
+
+    def get_by_key(self, source_id: str, external_id: str) -> Mention | None:
+        """Return a single persisted mention by natural key (source_id, external_id)."""
+        ...
+
+    def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+        """Return persisted mention counts keyed by source_id."""
         ...
 
 
@@ -58,6 +69,10 @@ class RunRepository(Protocol):
 
     def get_volume_baseline(self, source_id: str, window_days: int) -> VolumeBaseline:
         """Compute historical healthy volume baseline for source_id over window_days."""
+        ...
+
+    def get_latest_runs_by_source(self, source_id: str | None = None) -> Mapping[str, ScrapeRun]:
+        """Return the most recent ScrapeRun per source_id."""
         ...
 
 
@@ -121,10 +136,15 @@ class QuarantineRepository(Protocol):
         self,
         status: QuarantineStatus,
         source_id: str | None = None,
+        limit: int = 100,
     ) -> Sequence[QuarantinedBatch]:
         """Return quarantined batches matching status, optionally filtered by source_id."""
         ...
 
     def mark_resolved(self, batch_id: UUID, status: QuarantineStatus) -> None:
         """Transition a quarantined batch to a resolved status."""
+        ...
+
+    def count_pending_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+        """Return pending_review quarantined batch counts keyed by source_id."""
         ...

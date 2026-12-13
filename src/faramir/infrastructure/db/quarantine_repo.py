@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 from uuid import UUID
 
@@ -23,12 +23,12 @@ VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 
 _LIST_BY_STATUS_ALL_SQL = (
     f"SELECT {_SELECT_COLS} FROM quarantined_batches "
-    "WHERE status = %s ORDER BY created_at DESC"
+    "WHERE status = %s ORDER BY created_at DESC LIMIT %s"
 )
 
 _LIST_BY_STATUS_BY_SOURCE_SQL = (
     f"SELECT {_SELECT_COLS} FROM quarantined_batches "
-    "WHERE status = %s AND source_id = %s ORDER BY created_at DESC"
+    "WHERE status = %s AND source_id = %s ORDER BY created_at DESC LIMIT %s"
 )
 
 
@@ -90,13 +90,17 @@ class PostgresQuarantineRepository:
         self,
         status: QuarantineStatus,
         source_id: str | None = None,
+        limit: int = 100,
     ) -> Sequence[QuarantinedBatch]:
         """Return quarantined batches matching status, optionally filtered by source_id."""
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+
         with self._pool.connection() as conn, conn.cursor() as cur:
             if source_id is None:
-                cur.execute(_LIST_BY_STATUS_ALL_SQL, (status.value,))
+                cur.execute(_LIST_BY_STATUS_ALL_SQL, (status.value, limit))
             else:
-                cur.execute(_LIST_BY_STATUS_BY_SOURCE_SQL, (status.value, source_id))
+                cur.execute(_LIST_BY_STATUS_BY_SOURCE_SQL, (status.value, source_id, limit))
             rows = cur.fetchall()
         return tuple(_row_to_batch(row) for row in rows)
 
@@ -111,3 +115,23 @@ class PostgresQuarantineRepository:
                 "WHERE batch_id = %s",
                 (status.value, batch_id),
             )
+
+    def count_pending_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+        """Return pending_review quarantined batch counts keyed by source_id."""
+        if source_id is not None:
+            sql = (
+                "SELECT source_id, COUNT(*)::INTEGER FROM quarantined_batches "
+                "WHERE status = 'pending_review' AND source_id = %s GROUP BY source_id"
+            )
+            params: tuple[Any, ...] = (source_id,)
+        else:
+            sql = (
+                "SELECT source_id, COUNT(*)::INTEGER FROM quarantined_batches "
+                "WHERE status = 'pending_review' GROUP BY source_id"
+            )
+            params = ()
+
+        with self._pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return {str(row[0]): int(row[1]) for row in rows}
