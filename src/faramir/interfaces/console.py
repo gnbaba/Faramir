@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import IO
+
+import typer
+from rich import box
+from rich.console import Console
+from rich.markup import escape
+from rich.table import Table
+
+from faramir.domain.models import Mention, ScrapeRun
+from faramir.harness.fixture_runner import FixtureCaseResult
+
+_STATUS_STYLES: dict[str, str] = {
+    "succeeded": "bold green",
+    "running": "cyan",
+    "blocked_by_policy": "yellow",
+    "needs_paid_api": "yellow",
+    "quarantined": "bold red",
+    "failed": "bold red",
+    "never": "dim",
+}
+
+
+@dataclass(frozen=True)
+class SourceStatusRow:
+    """Presentation model for one row in the `faramir status` dashboard."""
+
+    source_id: str
+    connector: str
+    last_status: str
+    last_run: str
+    mentions: int
+    active_selector: str
+    pending_quarantine: int
+
+
+def is_rich_enabled(
+    *,
+    plain: bool = False,
+    environ: Mapping[str, str] | None = None,
+    is_tty: bool | None = None,
+) -> bool:
+    """Return True only when Rich output is permitted by flags, NO_COLOR, and TTY."""
+    if plain:
+        return False
+    env = os.environ if environ is None else environ
+    if env.get("NO_COLOR"):
+        return False
+    tty = sys.stdout.isatty() if is_tty is None else is_tty
+    return bool(tty)
+
+
+def build_console(
+    *,
+    stderr: bool = False,
+    plain: bool = False,
+    file: IO[str] | None = None,
+) -> Console:
+    """Build a Windows-safe Rich Console respecting plain/NO_COLOR/TTY settings."""
+    enabled = is_rich_enabled(plain=plain)
+    return Console(
+        stderr=stderr,
+        safe_box=True,
+        no_color=not enabled,
+        file=file,
+    )
+
+
+@contextmanager
+def status_spinner(message: str, *, enabled: bool) -> Iterator[None]:
+    """Run a transient ASCII-safe stderr spinner only when Rich mode is active."""
+    if not enabled:
+        yield
+        return
+    err_console = Console(stderr=True, safe_box=True)
+    with err_console.status(message, spinner="line"):
+        yield
+
+
+def _format_status_badge(status: str) -> str:
+    style = _STATUS_STYLES.get(status, "white")
+    return f"[{style}]{escape(status)}[/{style}]"
+
+
+def _truncate_excerpt(text: str, max_length: int = 100) -> str:
+    collapsed = " ".join(text.split())
+    if not collapsed:
+        return "-"
+    if len(collapsed) <= max_length:
+        return collapsed
+    if max_length <= 3:
+        return collapsed[:max_length]
+    return f"{collapsed[: max_length - 3].rstrip()}..."
+
+
+def _resolve_rich_console(console: Console | None) -> Console:
+    if console is not None:
+        return console
+    return Console(safe_box=True, no_color=False)
+
+
+def render_runs_summary(
+    runs: Sequence[ScrapeRun],
+    *,
+    rich_enabled: bool = False,
+    console: Console | None = None,
+) -> None:
+    """Render `faramir run` outcomes as exact plain text or a Rich table."""
+    if not rich_enabled:
+        for scrape_run in runs:
+            typer.echo(
+                f"{scrape_run.source_id}: status={scrape_run.status.value} "
+                f"fetched={scrape_run.items_fetched} upserted={scrape_run.items_upserted} "
+                f"deduped={scrape_run.items_deduped} dropped={scrape_run.items_dropped}"
+            )
+        return
+
+    table = Table(title="Scrape Run Summary", box=box.ROUNDED)
+    table.add_column("source_id", style="bold")
+    table.add_column("status")
+    table.add_column("fetched", justify="right")
+    table.add_column("upserted", justify="right")
+    table.add_column("deduped", justify="right")
+    table.add_column("dropped", justify="right")
+
+    for scrape_run in runs:
+        table.add_row(
+            escape(scrape_run.source_id),
+            _format_status_badge(scrape_run.status.value),
+            str(scrape_run.items_fetched),
+            str(scrape_run.items_upserted),
+            str(scrape_run.items_deduped),
+            str(scrape_run.items_dropped),
+        )
+    _resolve_rich_console(console).print(table)
+
+
+def render_verify_results(
+    results: Sequence[FixtureCaseResult],
+    *,
+    rich_enabled: bool = False,
+    console: Console | None = None,
+) -> None:
+    """Render `faramir verify` fixture results as exact plain text or a Rich table."""
+    if not rich_enabled:
+        for res in results:
+            label = "PASS" if res.passed else "FAIL"
+            typer.echo(f"[{label}] {res.name}: items={res.item_count}")
+            for err in res.errors:
+                typer.echo(f"  - {err}", err=True)
+        return
+
+    table = Table(title="Connector Verification", box=box.ROUNDED)
+    table.add_column("fixture", style="bold")
+    table.add_column("status")
+    table.add_column("items", justify="right")
+    table.add_column("errors")
+
+    for res in results:
+        badge = "[bold green]PASS[/bold green]" if res.passed else "[bold red]FAIL[/bold red]"
+        err_text = escape("; ".join(res.errors)) if res.errors else "-"
+        table.add_row(escape(res.name), badge, str(res.item_count), err_text)
+    _resolve_rich_console(console).print(table)
+
+
+def render_status_dashboard(
+    rows: Sequence[SourceStatusRow],
+    *,
+    rich_enabled: bool = False,
+    console: Console | None = None,
+) -> None:
+    """Render `faramir status` per-source operational dashboard."""
+    if not rows:
+        if rich_enabled:
+            _resolve_rich_console(console).print("No sources configured.")
+        else:
+            typer.echo("No sources configured.")
+        return
+
+    if not rich_enabled:
+        for row in rows:
+            typer.echo(
+                f"{row.source_id}: connector={row.connector} last_status={row.last_status} "
+                f"last_run={row.last_run} mentions={row.mentions} "
+                f"active_selector={row.active_selector} "
+                f"pending_quarantine={row.pending_quarantine}"
+            )
+        return
+
+    table = Table(title="Faramir Source Status", box=box.ROUNDED)
+    table.add_column("source_id", style="bold", overflow="fold")
+    table.add_column("connector", overflow="fold")
+    table.add_column("last_status", overflow="fold")
+    table.add_column("last_run", overflow="fold")
+    table.add_column("mentions", justify="right", overflow="fold")
+    table.add_column("active_selector", overflow="fold")
+    table.add_column("pending_quarantine", justify="right", overflow="fold")
+
+    for row in rows:
+        pending_text = (
+            f"[bold yellow]{row.pending_quarantine}[/bold yellow]"
+            if row.pending_quarantine > 0
+            else "0"
+        )
+        table.add_row(
+            escape(row.source_id),
+            escape(row.connector),
+            _format_status_badge(row.last_status),
+            escape(row.last_run),
+            str(row.mentions),
+            escape(row.active_selector),
+            pending_text,
+        )
+    _resolve_rich_console(console).print(table)
+
+
+def render_mentions_table(
+    mentions: Sequence[Mention],
+    *,
+    rich_enabled: bool = False,
+    console: Console | None = None,
+    excerpt_length: int = 100,
+) -> None:
+    """Render `faramir inspect` mentions as plain lines or a Rich table."""
+    if not mentions:
+        if rich_enabled:
+            _resolve_rich_console(console).print("No mentions found matching the given filters.")
+        else:
+            typer.echo("No mentions found matching the given filters.")
+        return
+
+    if not rich_enabled:
+        for mention in mentions:
+            published = (
+                mention.published_at.strftime("%Y-%m-%d %H:%M UTC")
+                if mention.published_at is not None
+                else "-"
+            )
+            author = mention.author_handle or "-"
+            tags = ",".join(mention.tags) if mention.tags else "-"
+            rating = f"{mention.rating:.1f}" if mention.rating is not None else "-"
+            excerpt = _truncate_excerpt(mention.body or mention.title or "", excerpt_length)
+            typer.echo(
+                f"{mention.source_id} | {published} | {author} | tags={tags} | "
+                f"rating={rating} | {excerpt} | {mention.canonical_url}"
+            )
+        return
+
+    table = Table(title="Persisted Mentions", box=box.ROUNDED)
+    table.add_column("source_id", style="bold", overflow="fold")
+    table.add_column("published_at", overflow="fold")
+    table.add_column("author", overflow="fold")
+    table.add_column("tags", overflow="fold")
+    table.add_column("rating", justify="right")
+    table.add_column("excerpt", overflow="fold")
+    table.add_column("url", overflow="fold")
+
+    for mention in mentions:
+        published = (
+            mention.published_at.strftime("%Y-%m-%d %H:%M UTC")
+            if mention.published_at is not None
+            else "-"
+        )
+        author = mention.author_handle or "-"
+        tags = ", ".join(mention.tags) if mention.tags else "-"
+        rating = f"{mention.rating:.1f}" if mention.rating is not None else "-"
+        excerpt = _truncate_excerpt(mention.body or mention.title or "", excerpt_length)
+        table.add_row(
+            escape(mention.source_id),
+            escape(published),
+            escape(author),
+            escape(tags),
+            rating,
+            escape(excerpt),
+            escape(mention.canonical_url),
+        )
+    _resolve_rich_console(console).print(table)
