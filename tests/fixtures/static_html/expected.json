@@ -1,0 +1,47 @@
+{
+  "source_url": "https://reviews.example.com/directory",
+  "content_type": "text/html; charset=utf-8",
+  "min_expected_items": 3,
+  "semantic_fields": [
+    "external_id",
+    "canonical_url",
+    "thread_id",
+    "author_handle",
+    "published_at",
+    "title",
+    "body",
+    "rating"
+  ],
+  "expected_items": [
+    {
+      "external_id": "rev-101",
+      "canonical_url": "https://reviews.example.com/reviews/primary-slug-without-id",
+      "thread_id": "faramir-engine",
+      "author_handle": "maya_eng",
+      "published_at": "2026-12-10T14:30:00Z",
+      "title": "Rock-solid PostgreSQL ingestion",
+      "body": "Deployed Faramir in staging. Zero-LLM default path kept costs flat.",
+      "rating": 4.5
+    },
+    {
+      "external_id": "rev-102",
+      "canonical_url": "https://reviews.example.com/reviews/rev-102",
+      "thread_id": "faramir-engine",
+      "author_handle": "liam_ops",
+      "published_at": "2026-12-09T09:00:00Z",
+      "title": "Fallback selectors work cleanly",
+      "body": "Handles relative links and RFC-2822 dates.",
+      "rating": 5.0
+    },
+    {
+      "external_id": "rev-103",
+      "canonical_url": "https://reviews.example.com/reviews/rev-103",
+      "thread_id": "faramir-engine",
+      "author_handle": "nora_qa",
+      "published_at": "2026-12-08T16:15:00Z",
+      "title": "Clear contract drift reporting",
+      "body": "Golden fixtures catch selector breakage offline.",
+      "rating": 3.0
+    }
+  ]
+}
