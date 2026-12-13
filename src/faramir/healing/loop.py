@@ -1,0 +1,313 @@
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Literal
+
+from faramir.domain.contracts import MAX_DOM_SNIPPET_BYTES, ContractViolation, DataContract
+from faramir.domain.enums import AlertSeverity, ParserEngine, QuarantineStatus, SelectorOrigin
+from faramir.domain.healing import FailureReport, QuarantinedBatch, truncate_utf8
+from faramir.domain.models import RawDocument, SourceConfig
+from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord, compute_spec_hash
+from faramir.harness.fixture_runner import GoldenFixtureRunner
+from faramir.healing.memory import (
+    FixtureCaseSpec,
+    SelectorMemoryReplayer,
+    build_quarantine_document,
+    verify_candidate_spec,
+)
+from faramir.ports.connectors import Parser
+from faramir.ports.healing import SelectorRepairer
+from faramir.ports.quality import ContractValidator
+from faramir.ports.repositories import QuarantineRepository, SelectorRepository
+
+_MAX_PATTERN_LENGTH = 256
+_MAX_FEEDBACK_CHARS = 300
+_NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*{][^)]*\)[+*?{]")
+_STRUCTURED_TOKENS = ("json", "xml", "rss", "atom")
+
+
+@dataclass(frozen=True, slots=True)
+class HealOutcome:
+    """Result of running bounded self-healing on a quarantined batch."""
+
+    status: Literal[
+        "healed_from_memory",
+        "healed_by_llm",
+        "needs_human_review",
+        "unhealed",
+        "skipped",
+    ]
+    activated_record: SelectorVersionRecord | None = None
+    draft_record: SelectorVersionRecord | None = None
+    attempts_used: int = 0
+    errors: tuple[str, ...] = ()
+
+
+def validate_repair_boundaries(
+    current_spec: SelectorConfig,
+    candidate_spec: SelectorConfig,
+) -> str | None:
+    """Reject scope tampering or unsafe regex patterns in candidate_spec."""
+    checks = (
+        (
+            candidate_spec.connector_type != current_spec.connector_type,
+            f"connector_type tampered: {candidate_spec.connector_type.value} "
+            f"!= {current_spec.connector_type.value}",
+        ),
+        (
+            candidate_spec.tier != current_spec.tier,
+            f"tier tampered: {int(candidate_spec.tier)} != {int(current_spec.tier)}",
+        ),
+        (
+            candidate_spec.engine != current_spec.engine,
+            f"engine tampered: {candidate_spec.engine.value} != {current_spec.engine.value}",
+        ),
+        (
+            candidate_spec.pagination.mode != current_spec.pagination.mode,
+            f"pagination.mode tampered: {candidate_spec.pagination.mode.value} "
+            f"!= {current_spec.pagination.mode.value}",
+        ),
+        (
+            candidate_spec.pagination.max_pages > current_spec.pagination.max_pages,
+            f"pagination.max_pages increased: {candidate_spec.pagination.max_pages} "
+            f"> {current_spec.pagination.max_pages}",
+        ),
+    )
+    for violated, message in checks:
+        if violated:
+            return message
+
+    for field_name, field_sel in candidate_spec.fields.items():
+        pattern = field_sel.pattern
+        if pattern is None:
+            continue
+        if len(pattern) > _MAX_PATTERN_LENGTH:
+            return f"field {field_name!r} pattern length exceeds {_MAX_PATTERN_LENGTH} chars"
+        if _NESTED_QUANTIFIER_RE.search(pattern) is not None:
+            return f"field {field_name!r} pattern contains nested quantifier (ReDoS risk)"
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            return f"field {field_name!r} has invalid regex pattern: {exc}"
+    return None
+
+
+def _is_truncated_structured_payload(batch: QuarantinedBatch, spec: SelectorConfig) -> bool:
+    if not batch.raw_payload_truncated:
+        return False
+    if spec.engine in (ParserEngine.JSON_PATH, ParserEngine.XML_FEED):
+        return True
+    content_type = (batch.content_type or "").lower()
+    return any(token in content_type for token in _STRUCTURED_TOKENS)
+
+
+def _feedback_violation(attempt: int, rule_name: str, detail: str) -> ContractViolation:
+    message = f"Attempt {attempt}: {detail}".strip()[:_MAX_FEEDBACK_CHARS]
+    return ContractViolation(rule_name=rule_name, message=message, severity=AlertSeverity.WARNING)
+
+
+def _build_report(
+    batch: QuarantinedBatch,
+    attempt: int,
+    prior_feedback: Sequence[ContractViolation],
+    dom_snippet: str,
+) -> FailureReport:
+    violations = (*batch.violations, *prior_feedback) or (
+        ContractViolation(rule_name="quarantined_batch", message="Batch quarantined for repair"),
+    )
+    return FailureReport(
+        source_id=batch.source_id,
+        run_id=batch.run_id,
+        selector_version=batch.selector_version,
+        attempt_number=attempt,
+        violations=violations,
+        source_url=batch.source_url,
+        content_type=batch.content_type,
+        dom_snippet=dom_snippet,
+        error_summary="; ".join(v.message for v in violations)[:500],
+    )
+
+
+class SelfHealingEngine:
+    """Bounded on-demand self-healing coordinator (memory first, then <=3 LLM tries)."""
+
+    def __init__(
+        self,
+        *,
+        selector_repo: SelectorRepository,
+        quarantine_repo: QuarantineRepository,
+        memory_replayer: SelectorMemoryReplayer,
+        spec_loader: Callable[[str], SelectorConfig],
+        validator: ContractValidator,
+        fixture_runner: GoldenFixtureRunner,
+        repairer: SelectorRepairer | None = None,
+        max_attempts: int = 3,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if not (1 <= max_attempts <= 3):
+            raise ValueError("max_attempts must be between 1 and 3")
+        self._selector_repo = selector_repo
+        self._quarantine_repo = quarantine_repo
+        self._memory_replayer = memory_replayer
+        self._spec_loader = spec_loader
+        self._validator = validator
+        self._fixture_runner = fixture_runner
+        self._repairer = repairer
+        self._max_attempts = max_attempts
+        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
+
+    def heal_batch(
+        self,
+        *,
+        batch: QuarantinedBatch,
+        parser: Parser,
+        source: SourceConfig,
+        current_spec: SelectorConfig,
+        current_spec_yaml: str,
+        contract: DataContract,
+        fixture_cases: Sequence[FixtureCaseSpec] = (),
+    ) -> HealOutcome:
+        """Attempt $0 memory replay, then bounded LLM repair gated by golden fixtures."""
+        if batch.source_id != source.source_id:
+            raise ValueError(
+                f"Batch source_id {batch.source_id!r} != source.source_id {source.source_id!r}"
+            )
+        if batch.status != QuarantineStatus.PENDING_REVIEW:
+            return HealOutcome(
+                status="skipped", errors=(f"invalid_batch_status:{batch.status.value}",)
+            )
+        doc = build_quarantine_document(batch)
+        if doc is None:
+            return HealOutcome(
+                status="skipped", errors=("missing_or_invalid_payload_or_source_url",)
+            )
+        if _is_truncated_structured_payload(batch, current_spec):
+            return HealOutcome(status="skipped", errors=("truncated_structured_payload",))
+
+        current_spec_hash = compute_spec_hash(current_spec_yaml)
+        memory_hit = self._memory_replayer.find_working_historical(
+            batch=batch, current_spec_hash=current_spec_hash, parser=parser,
+            source=source, contract=contract, fixture_cases=fixture_cases,
+        )
+        if memory_hit is not None:
+            record, _ = memory_hit
+            reactivated = record.model_copy(
+                update={
+                    "created_by": SelectorOrigin.SELF_HEAL_MEMORY,
+                    "is_active": True,
+                    "verified_at": self._clock(),
+                }
+            )
+            saved = self._selector_repo.save_version(reactivated, activate=True)
+            self._quarantine_repo.mark_resolved(batch.batch_id, QuarantineStatus.HEALED)
+            return HealOutcome(status="healed_from_memory", activated_record=saved)
+
+        if self._repairer is None:
+            return HealOutcome(status="unhealed", errors=("memory_miss_no_repairer_configured",))
+
+        return self._run_llm_repair_loop(
+            batch=batch, doc=doc, parser=parser, source=source, current_spec=current_spec,
+            current_spec_hash=current_spec_hash, contract=contract, fixture_cases=fixture_cases,
+        )
+
+    def _run_llm_repair_loop(
+        self,
+        *,
+        batch: QuarantinedBatch,
+        doc: RawDocument,
+        parser: Parser,
+        source: SourceConfig,
+        current_spec: SelectorConfig,
+        current_spec_hash: str,
+        contract: DataContract,
+        fixture_cases: Sequence[FixtureCaseSpec],
+    ) -> HealOutcome:
+        assert self._repairer is not None
+        prior_feedback: list[ContractViolation] = []
+        best_draft: tuple[int, SelectorConfig, str, tuple[str, ...]] | None = None
+        last_errors: tuple[str, ...] = ()
+        attempts_run = 0
+        dom_snippet = batch.dom_snippet or truncate_utf8(doc.body, MAX_DOM_SNIPPET_BYTES)[0]
+
+        for attempt in range(1, self._max_attempts + 1):
+            attempts_run = attempt
+            report = _build_report(batch, attempt, prior_feedback, dom_snippet)
+            candidate_spec, proposed_yaml, reject = self._request_and_check_proposal(
+                report, current_spec, current_spec_hash
+            )
+            if reject is not None:
+                rule_name, err = reject
+                last_errors = (err,)
+                prior_feedback.append(_feedback_violation(attempt, rule_name, err))
+                continue
+            assert candidate_spec is not None and proposed_yaml is not None
+
+            q_ok, f_ok, verify_errors = verify_candidate_spec(
+                candidate_spec=candidate_spec, doc=doc, parser=parser, source=source,
+                contract=contract, validator=self._validator,
+                fixture_runner=self._fixture_runner, fixture_cases=fixture_cases,
+            )
+            last_errors = verify_errors
+            if bool(fixture_cases) and q_ok and f_ok:
+                rec = SelectorVersionRecord.from_spec(
+                    source_id=source.source_id, spec=candidate_spec, spec_yaml=proposed_yaml,
+                    created_by=SelectorOrigin.SELF_HEAL_LLM, is_active=True,
+                    verified_at=self._clock(),
+                )
+                saved = self._selector_repo.save_version(rec, activate=True)
+                self._quarantine_repo.mark_resolved(batch.batch_id, QuarantineStatus.HEALED)
+                return HealOutcome(
+                    status="healed_by_llm", activated_record=saved, attempts_used=attempt
+                )
+
+            if q_ok:
+                if best_draft is None or len(verify_errors) < best_draft[0]:
+                    best_draft = (len(verify_errors), candidate_spec, proposed_yaml, verify_errors)
+                if not fixture_cases:
+                    break
+                msg = "; ".join(verify_errors) or "Golden fixture verification failed"
+                prior_feedback.append(_feedback_violation(attempt, "golden_fixture_failed", msg))
+                continue
+
+            msg = "; ".join(verify_errors) or "Candidate failed quarantine contract"
+            prior_feedback.append(_feedback_violation(attempt, "quarantine_contract_failed", msg))
+
+        if best_draft is not None:
+            _, draft_spec, draft_yaml, draft_errors = best_draft
+            draft = SelectorVersionRecord.from_spec(
+                source_id=source.source_id, spec=draft_spec, spec_yaml=draft_yaml,
+                created_by=SelectorOrigin.SELF_HEAL_LLM, is_active=False, verified_at=None,
+            )
+            saved_draft = self._selector_repo.save_version(draft, activate=False)
+            return HealOutcome(
+                status="needs_human_review", draft_record=saved_draft,
+                attempts_used=attempts_run, errors=draft_errors,
+            )
+        return HealOutcome(status="unhealed", attempts_used=attempts_run, errors=last_errors)
+
+    def _request_and_check_proposal(
+        self,
+        report: FailureReport,
+        current_spec: SelectorConfig,
+        current_spec_hash: str,
+    ) -> tuple[SelectorConfig | None, str | None, tuple[str, str] | None]:
+        assert self._repairer is not None
+        proposal = self._repairer.propose_repair(report, current_spec)
+        if proposal is None:
+            return None, None, ("repairer_no_proposal", "Repairer returned no proposal")
+        try:
+            candidate_spec = self._spec_loader(proposal.proposed_yaml)
+        except Exception as exc:
+            return None, None, ("invalid_proposed_yaml", f"Invalid proposed selector YAML: {exc}")
+        if (
+            compute_spec_hash(proposal.proposed_yaml) == current_spec_hash
+            or candidate_spec == current_spec
+        ):
+            return None, None, ("noop_proposal", "Proposal is identical to current broken selector")
+        boundary_err = validate_repair_boundaries(current_spec, candidate_spec)
+        if boundary_err is not None:
+            return None, None, ("boundary_violation", boundary_err)
+        return candidate_spec, proposal.proposed_yaml, None
