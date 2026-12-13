@@ -1,0 +1,43 @@
+{
+  "source_url": "https://forum.example.org/posts.json",
+  "content_type": "application/json",
+  "min_expected_items": 3,
+  "semantic_fields": [
+    "external_id",
+    "canonical_url",
+    "thread_id",
+    "author_handle",
+    "published_at",
+    "title",
+    "body"
+  ],
+  "expected_items": [
+    {
+      "external_id": "4012",
+      "canonical_url": "https://forum.example.org/t/faramir-v1-release-notes/880/3",
+      "thread_id": "880",
+      "author_handle": "alice_dev",
+      "published_at": "2025-01-15T10:30:00Z",
+      "title": "Faramir v1.0 Release Notes",
+      "body": "PostgreSQL ingestion is live & ready. Zero-LLM scraping by default."
+    },
+    {
+      "external_id": "4010",
+      "canonical_url": "https://forum.example.org/t/pg-simhash-bigint-mapping/875/1",
+      "thread_id": "875",
+      "author_handle": "bob_ops",
+      "published_at": "2025-01-15T09:15:00Z",
+      "title": "PG SimHash BIGINT mapping",
+      "body": "Handles unsigned 64-bit hashes safely &lt;3"
+    },
+    {
+      "external_id": "4005",
+      "canonical_url": "https://forum.example.org/t/contract-drift-alerts/870/2",
+      "thread_id": "870",
+      "author_handle": "carol_sre",
+      "published_at": "2025-01-15T00:00:00Z",
+      "title": "Contract Drift Alerts",
+      "body": "Quiet feeds do not trigger false alerts."
+    }
+  ]
+}

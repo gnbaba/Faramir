@@ -1,0 +1,53 @@
+{
+  "source_url": "https://hn.algolia.com/api/v1/search_by_date",
+  "content_type": "application/json",
+  "min_expected_items": 3,
+  "semantic_fields": [
+    "external_id",
+    "canonical_url",
+    "thread_id",
+    "author_handle",
+    "published_at",
+    "title",
+    "body",
+    "raw_meta"
+  ],
+  "expected_items": [
+    {
+      "external_id": "900100",
+      "canonical_url": "https://news.ycombinator.com/item?id=900100",
+      "thread_id": "900100",
+      "author_handle": "pg_builder",
+      "published_at": "2025-01-15T11:00:00Z",
+      "title": "Show HN: Faramir Headless Signal Engine",
+      "body": "PostgreSQL-native public ingestion.",
+      "raw_meta": {
+        "url": "https://faramir.example.dev/launch"
+      }
+    },
+    {
+      "external_id": "900101",
+      "canonical_url": "https://news.ycombinator.com/item?id=900101",
+      "thread_id": "900100",
+      "author_handle": "reviewer_one",
+      "published_at": "2025-01-15T11:20:00Z",
+      "title": "Show HN: Faramir Headless Signal Engine",
+      "body": "Love the strict data contracts & golden fixtures.",
+      "raw_meta": {
+        "story_url": "https://faramir.example.dev/launch"
+      }
+    },
+    {
+      "external_id": "900102",
+      "canonical_url": "https://news.ycombinator.com/item?id=900102",
+      "thread_id": "900100",
+      "author_handle": "reviewer_two",
+      "published_at": "2025-01-15T11:40:00Z",
+      "title": "Show HN: Faramir Headless Signal Engine",
+      "body": "Sync core makes testing super clean.",
+      "raw_meta": {
+        "story_url": "https://faramir.example.dev/launch"
+      }
+    }
+  ]
+}

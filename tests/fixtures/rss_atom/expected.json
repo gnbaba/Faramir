@@ -1,0 +1,39 @@
+{
+  "source_url": "https://blog.example.com/feed.xml",
+  "content_type": "application/rss+xml",
+  "min_expected_items": 3,
+  "semantic_fields": [
+    "external_id",
+    "canonical_url",
+    "author_handle",
+    "published_at",
+    "title",
+    "body"
+  ],
+  "expected_items": [
+    {
+      "external_id": "feed-item-001",
+      "canonical_url": "https://blog.example.com/posts/deterministic-pipelines",
+      "author_handle": "dana",
+      "published_at": "2025-01-15T10:30:00Z",
+      "title": "Deterministic Scraping Pipelines",
+      "body": "Always validate contracts before checkpoints."
+    },
+    {
+      "external_id": "/posts/relative-links",
+      "canonical_url": "https://blog.example.com/posts/relative-links",
+      "author_handle": "eli",
+      "published_at": "2025-01-15T12:00:00Z",
+      "title": "Relative Feed Links Work Too",
+      "body": "No guid present, falls back to link value"
+    },
+    {
+      "external_id": "feed-item-003",
+      "canonical_url": "https://blog.example.com/posts/html-entities",
+      "author_handle": "frank",
+      "published_at": "2025-01-16T08:45:00Z",
+      "title": "Safe HTML Entity Handling",
+      "body": "Entities stay &lt;safe&gt;."
+    }
+  ]
+}

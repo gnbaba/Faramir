@@ -1,0 +1,34 @@
+{
+  "nbPages": 1,
+  "page": 0,
+  "hits": [
+    {
+      "objectID": "900100",
+      "author": "pg_builder",
+      "created_at": "2025-01-15T11:00:00.000Z",
+      "created_at_i": 1736938800,
+      "title": "Show HN: Faramir Headless Signal Engine",
+      "story_text": "<p>PostgreSQL-native public ingestion.</p>",
+      "url": "https://faramir.example.dev/launch"
+    },
+    {
+      "objectID": "900101",
+      "story_id": 900100,
+      "author": "reviewer_one",
+      "created_at": "2025-01-15T11:20:00.000Z",
+      "created_at_i": 1736940000,
+      "story_title": "Show HN: Faramir Headless Signal Engine",
+      "story_url": "https://faramir.example.dev/launch",
+      "comment_text": "<p>Love the strict data contracts &amp; golden fixtures.</p>"
+    },
+    {
+      "objectID": "900102",
+      "story_id": 900100,
+      "author": "reviewer_two",
+      "created_at_i": 1736941200,
+      "story_title": "Show HN: Faramir Headless Signal Engine",
+      "story_url": "https://faramir.example.dev/launch",
+      "comment_text": "<p>Sync core makes testing super clean.</p>"
+    }
+  ]
+}

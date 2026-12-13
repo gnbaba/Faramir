@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>Faramir Engineering Blog</title>
+    <link>https://blog.example.com/</link>
+    <description>Public signal engineering notes</description>
+    <item>
+      <guid isPermaLink="false">feed-item-001</guid>
+      <title>Deterministic Scraping Pipelines</title>
+      <link>https://blog.example.com/posts/deterministic-pipelines</link>
+      <dc:creator>dana</dc:creator>
+      <pubDate>Wed, 15 Jan 2025 10:30:00 GMT</pubDate>
+      <description>&lt;p&gt;Always validate contracts before checkpoints.&lt;/p&gt;</description>
+    </item>
+    <item>
+      <title>Relative Feed Links Work Too</title>
+      <link>/posts/relative-links</link>
+      <dc:creator>eli</dc:creator>
+      <pubDate>2025-01-15T12:00:00Z</pubDate>
+      <description>&lt;div&gt;No guid present, falls back to &lt;strong&gt;link&lt;/strong&gt; value&lt;/div&gt;</description>
+    </item>
+    <item>
+      <guid isPermaLink="false">feed-item-003</guid>
+      <title>Safe HTML Entity Handling</title>
+      <link>https://blog.example.com/posts/html-entities</link>
+      <dc:creator>frank</dc:creator>
+      <pubDate>Thu, 16 Jan 2025 08:45:00 +0000</pubDate>
+      <description>&lt;p&gt;Entities stay &amp;amp;lt;safe&amp;amp;gt;.&lt;/p&gt;&lt;style&gt;body{color:red}&lt;/style&gt;</description>
+    </item>
+  </channel>
+</rss>
