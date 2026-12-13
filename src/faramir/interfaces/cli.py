@@ -10,7 +10,7 @@ import typer
 from pydantic import ValidationError
 
 from faramir.connectors.registry import build_default_registry
-from faramir.domain.enums import QuarantineStatus, RunStatus
+from faramir.domain.enums import ConnectorType, QuarantineStatus, RunStatus
 from faramir.domain.models import RawDocument, SourceConfig
 from faramir.domain.selectors import SelectorVersionRecord
 from faramir.harness.fixture_runner import (
@@ -29,6 +29,8 @@ from faramir.infrastructure.db import create_pool, run_migrations
 from faramir.infrastructure.exports import CsvExporter, JsonlExporter
 from faramir.interfaces.bootstrap import (
     build_container,
+    build_db_container,
+    build_initial_config_yaml,
     derive_fixture_base_url,
     discover_fixture_cases,
     format_selector_version,
@@ -36,10 +38,27 @@ from faramir.interfaces.bootstrap import (
     resolve_source_specs,
     run_configured_sources,
     seed_source_selectors,
+    write_config_safely,
+)
+from faramir.interfaces.console import (
+    SourceStatusRow,
+    is_rich_enabled,
+    render_mentions_table,
+    render_runs_summary,
+    render_status_dashboard,
+    render_verify_results,
+    status_spinner,
 )
 from faramir.interfaces.scheduler import SourceScheduler
 
 app = typer.Typer(name="faramir", no_args_is_help=True)
+
+_ALL_CONNECTOR_TYPES: tuple[ConnectorType, ...] = (
+    ConnectorType.DISCOURSE,
+    ConnectorType.HACKER_NEWS,
+    ConnectorType.RSS_ATOM,
+    ConnectorType.STATIC_HTML,
+)
 
 _SECRET_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+@)")
 _BEARER_RE = re.compile(r"(Bearer\s+)\S+", re.IGNORECASE)
@@ -112,8 +131,244 @@ def _parse_since_utc(raw_since: str | None) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
+def _use_rich(ctx: typer.Context) -> bool:
+    obj = ctx.obj if isinstance(ctx.obj, dict) else {}
+    return is_rich_enabled(plain=bool(obj.get("plain", False)))
+
+
+def _parse_connector_types(raw_sources: str) -> tuple[ConnectorType, ...]:
+    tokens = [token.strip().lower() for token in raw_sources.split(",") if token.strip()]
+    if not tokens:
+        raise typer.BadParameter("At least one connector type must be specified.")
+    valid_by_value = {ct.value: ct for ct in _ALL_CONNECTOR_TYPES}
+    parsed: list[ConnectorType] = []
+    for token in tokens:
+        connector = valid_by_value.get(token)
+        if connector is None:
+            valid_list = ", ".join(valid_by_value)
+            raise typer.BadParameter(
+                f"Unknown connector type {token!r}. Expected one of: {valid_list}."
+            )
+        if connector not in parsed:
+            parsed.append(connector)
+    return tuple(parsed)
+
+
+@app.callback()
+def main(
+    ctx: typer.Context,
+    plain: Annotated[
+        bool,
+        typer.Option("--plain", help="Disable Rich tables, colors, and spinners."),
+    ] = False,
+) -> None:
+    """Faramir - Public Signal Ingestion Engine."""
+    ctx.obj = {"plain": plain}
+
+
+@app.command()
+def init(
+    output: Annotated[
+        Path,
+        typer.Option("--output", help="Destination path for the generated config YAML."),
+    ] = Path("config.yaml"),
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Overwrite an existing config file."),
+    ] = False,
+    non_interactive: Annotated[
+        bool,
+        typer.Option("--non-interactive", help="Generate starter config without prompting."),
+    ] = False,
+    sources: Annotated[
+        str | None,
+        typer.Option(
+            "--sources",
+            help="Comma-separated starter connectors (discourse,hacker_news,rss_atom,static_html).",
+        ),
+    ] = None,
+) -> None:
+    """Generate a validated starter config.yaml using ${DATABASE_URL}."""
+    if output.exists() and not force:
+        typer.echo(
+            f"Config file already exists: {output} (use --force to overwrite)",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    default_sources_str = ",".join(ct.value for ct in _ALL_CONNECTOR_TYPES)
+    if sources is not None:
+        connector_types = _parse_connector_types(sources)
+    elif non_interactive:
+        connector_types = _ALL_CONNECTOR_TYPES
+    else:
+        raw_sources = typer.prompt(
+            "Starter connectors (comma-separated)",
+            default=default_sources_str,
+        )
+        connector_types = _parse_connector_types(raw_sources)
+
+    if non_interactive:
+        keywords: tuple[str, ...] = ("postgres", "reliability")
+        interval = 360
+        include_webhook = True
+    else:
+        raw_keywords = typer.prompt(
+            "Watchlist keywords (comma-separated, optional)",
+            default="postgres,reliability",
+        )
+        keywords = tuple(item.strip() for item in raw_keywords.split(",") if item.strip())
+        interval = int(typer.prompt("Schedule interval in minutes", default=360, type=int))
+        if interval < 1:
+            raise typer.BadParameter("Schedule interval must be >= 1.")
+        include_webhook = typer.confirm(
+            "Include commented webhook alert configuration?",
+            default=True,
+        )
+
+    yaml_text = build_initial_config_yaml(
+        connector_types=connector_types,
+        keywords=keywords,
+        schedule_interval_minutes=interval,
+        include_webhook_comment=include_webhook,
+    )
+    try:
+        written_path = write_config_safely(yaml_text, output, force=force)
+    except FileExistsError as exc:
+        typer.echo(_sanitize_error(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    except (OSError, ValueError, ValidationError) as exc:
+        typer.echo(f"Failed to write config: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(f"Wrote starter configuration to {written_path}")
+    typer.echo("Next steps:")
+    typer.echo(
+        '  1. Set DATABASE_URL (e.g. export DATABASE_URL="postgresql://user:pass@localhost:5432/faramir")'
+    )
+    typer.echo(f"  2. Run: faramir migrate --config {written_path}")
+    typer.echo(f"  3. Run: faramir run --config {written_path}")
+
+
+@app.command()
+def status(
+    ctx: typer.Context,
+    config: Annotated[
+        Path,
+        typer.Option("--config", help="Path to Faramir YAML config file."),
+    ] = Path("config.yaml"),
+    source: Annotated[
+        str | None,
+        typer.Option("--source", help="Show status only for the specified source_id."),
+    ] = None,
+) -> None:
+    """Show per-source operational status directly from PostgreSQL."""
+    app_config = _load_config_or_exit(config)
+    if source is not None:
+        matched = next((s for s in app_config.sources if s.source_id == source), None)
+        if matched is None:
+            typer.echo(f"Unknown source_id: {source}", err=True)
+            raise typer.Exit(code=2)
+        targets: tuple[SourceConfig, ...] = (matched,)
+    else:
+        targets = app_config.sources
+
+    rich_enabled = _use_rich(ctx)
+    try:
+        with (
+            status_spinner("Loading source status...", enabled=rich_enabled),
+            build_db_container(app_config) as db,
+        ):
+            latest_runs = db.run_repo.get_latest_runs_by_source(source_id=source)
+            mention_counts = db.mention_repo.count_by_source(source_id=source)
+            pending_counts = db.quarantine_repo.count_pending_by_source(source_id=source)
+            rows: list[SourceStatusRow] = []
+            for src in targets:
+                latest = latest_runs.get(src.source_id)
+                active_sel = db.selector_repo.get_active(src.source_id)
+                rows.append(
+                    SourceStatusRow(
+                        source_id=src.source_id,
+                        connector=src.connector_type.value,
+                        last_status=latest.status.value if latest is not None else "never",
+                        last_run=(
+                            latest.started_at.strftime("%Y-%m-%d %H:%M UTC")
+                            if latest is not None
+                            else "never"
+                        ),
+                        mentions=mention_counts.get(src.source_id, 0),
+                        active_selector=(
+                            format_selector_version(active_sel)
+                            if active_sel is not None
+                            else "unseeded"
+                        ),
+                        pending_quarantine=pending_counts.get(src.source_id, 0),
+                    )
+                )
+    except Exception as exc:
+        typer.echo(f"Status failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    render_status_dashboard(rows, rich_enabled=rich_enabled)
+
+
+@app.command()
+def inspect(
+    ctx: typer.Context,
+    config: Annotated[
+        Path,
+        typer.Option("--config", help="Path to Faramir YAML config file."),
+    ] = Path("config.yaml"),
+    source: Annotated[
+        str | None,
+        typer.Option("--source", help="Filter mentions by source_id."),
+    ] = None,
+    tag: Annotated[
+        str | None,
+        typer.Option("--tag", help="Filter mentions containing this tag."),
+    ] = None,
+    search: Annotated[
+        str | None,
+        typer.Option("--search", help="Case-insensitive text search over title and body."),
+    ] = None,
+    since: Annotated[
+        str | None,
+        typer.Option("--since", help="Filter mentions with fetched_at >= ISO-8601 timestamp."),
+    ] = None,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", help="Maximum number of mentions to display (>= 1)."),
+    ] = 20,
+) -> None:
+    """Inspect persisted mentions directly from PostgreSQL."""
+    if limit < 1:
+        raise typer.BadParameter("Expected --limit to be >= 1.")
+    since_utc = _parse_since_utc(since)
+
+    app_config = _load_config_or_exit(config)
+    rich_enabled = _use_rich(ctx)
+    try:
+        with (
+            status_spinner("Querying mentions...", enabled=rich_enabled),
+            build_db_container(app_config) as db,
+        ):
+            mentions = db.mention_repo.list_mentions(
+                source_id=source,
+                since=since_utc,
+                tag=tag,
+                search=search,
+                limit=limit,
+            )
+    except Exception as exc:
+        typer.echo(f"Inspect failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    render_mentions_table(mentions, rich_enabled=rich_enabled)
+
+
 @app.command()
 def migrate(
+    ctx: typer.Context,
     config: Annotated[
         Path | None,
         typer.Option("--config", help="Path to Faramir YAML config file."),
@@ -134,7 +389,10 @@ def migrate(
         raise typer.Exit(code=2)
 
     try:
-        with create_pool(resolved_db_url, min_size=1, max_size=2) as pool:
+        with (
+            status_spinner("Applying database migrations...", enabled=_use_rich(ctx)),
+            create_pool(resolved_db_url, min_size=1, max_size=2) as pool,
+        ):
             applied = run_migrations(pool, migrations_dir)
     except ValueError as exc:
         typer.echo(f"Migration parameter error: {_sanitize_error(exc)}", err=True)
@@ -152,6 +410,7 @@ def migrate(
 
 @app.command()
 def run(
+    ctx: typer.Context,
     config: Annotated[
         Path,
         typer.Option("--config", help="Path to Faramir YAML config file."),
@@ -167,19 +426,18 @@ def run(
         typer.echo(f"Unknown source_id: {source}", err=True)
         raise typer.Exit(code=2)
 
+    rich_enabled = _use_rich(ctx)
     try:
-        with build_container(app_config, include_healing=False, enable_llm=False) as container:
+        with (
+            status_spinner("Running configured sources...", enabled=rich_enabled),
+            build_container(app_config, include_healing=False, enable_llm=False) as container,
+        ):
             runs = run_configured_sources(container, source_id=source)
     except Exception as exc:
         typer.echo(f"Run failed: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
 
-    for scrape_run in runs:
-        typer.echo(
-            f"{scrape_run.source_id}: status={scrape_run.status.value} "
-            f"fetched={scrape_run.items_fetched} upserted={scrape_run.items_upserted} "
-            f"deduped={scrape_run.items_deduped} dropped={scrape_run.items_dropped}"
-        )
+    render_runs_summary(runs, rich_enabled=rich_enabled)
 
     if any(scrape_run.status in _FAILED_RUN_STATUSES for scrape_run in runs):
         raise typer.Exit(code=1)
@@ -187,6 +445,7 @@ def run(
 
 @app.command()
 def verify(
+    ctx: typer.Context,
     fixtures_dir: Annotated[
         Path | None,
         typer.Option("--fixtures-dir", help="Root directory containing golden fixtures."),
@@ -198,65 +457,63 @@ def verify(
     runner = GoldenFixtureRunner()
     offline_fetcher = _OfflineFetcher()
     results: list[FixtureCaseResult] = []
+    rich_enabled = _use_rich(ctx)
 
-    for connector_type in registry.registered_types():
-        cases = discover_fixture_cases(connector_type, fixtures_root)
-        if not cases:
-            results.append(
-                FixtureCaseResult(
-                    name=connector_type.value,
-                    passed=False,
-                    structural_passed=False,
-                    contract_passed=False,
-                    semantic_passed=False,
-                    item_count=0,
-                    errors=(f"missing_fixtures:{fixtures_root / connector_type.value}",),
+    with status_spinner("Verifying connectors against golden fixtures...", enabled=rich_enabled):
+        for connector_type in registry.registered_types():
+            cases = discover_fixture_cases(connector_type, fixtures_root)
+            if not cases:
+                results.append(
+                    FixtureCaseResult(
+                        name=connector_type.value,
+                        passed=False,
+                        structural_passed=False,
+                        contract_passed=False,
+                        semantic_passed=False,
+                        item_count=0,
+                        errors=(f"missing_fixtures:{fixtures_root / connector_type.value}",),
+                    )
                 )
+                continue
+
+            selector_config, _ = load_selector_config(
+                registry.get_default_selector_path(connector_type)
             )
-            continue
+            contract = load_data_contract(registry.get_default_contract_path(connector_type))
+            connector = registry.create(connector_type, offline_fetcher)
 
-        selector_config, _ = load_selector_config(
-            registry.get_default_selector_path(connector_type)
-        )
-        contract = load_data_contract(registry.get_default_contract_path(connector_type))
-        connector = registry.create(connector_type, offline_fetcher)
-
-        for case in cases:
-            try:
-                manifest = load_fixture_manifest(case.expected_path)
-                base_url = derive_fixture_base_url(connector_type, manifest.source_url)
-                source_cfg = SourceConfig(
-                    source_id=contract.source_id,
-                    connector_type=connector_type,
-                    base_url=base_url,
-                )
-                result = runner.verify_case(
-                    name=case.name,
-                    input_path=case.input_path,
-                    expected_path=case.expected_path,
-                    parser=connector.parser,
-                    source=source_cfg,
-                    selector_config=selector_config,
-                    contract=contract,
-                )
-            except Exception as exc:
-                result = FixtureCaseResult(
-                    name=case.name,
-                    passed=False,
-                    structural_passed=False,
-                    contract_passed=False,
-                    semantic_passed=False,
-                    item_count=0,
-                    errors=(f"verification_error:{_sanitize_error(exc)}",),
-                )
-            results.append(result)
+            for case in cases:
+                try:
+                    manifest = load_fixture_manifest(case.expected_path)
+                    base_url = derive_fixture_base_url(connector_type, manifest.source_url)
+                    source_cfg = SourceConfig(
+                        source_id=contract.source_id,
+                        connector_type=connector_type,
+                        base_url=base_url,
+                    )
+                    result = runner.verify_case(
+                        name=case.name,
+                        input_path=case.input_path,
+                        expected_path=case.expected_path,
+                        parser=connector.parser,
+                        source=source_cfg,
+                        selector_config=selector_config,
+                        contract=contract,
+                    )
+                except Exception as exc:
+                    result = FixtureCaseResult(
+                        name=case.name,
+                        passed=False,
+                        structural_passed=False,
+                        contract_passed=False,
+                        semantic_passed=False,
+                        item_count=0,
+                        errors=(f"verification_error:{_sanitize_error(exc)}",),
+                    )
+                results.append(result)
 
     suite = runner.verify_suite(results)
-    for res in suite.results:
-        label = "PASS" if res.passed else "FAIL"
-        typer.echo(f"[{label}] {res.name}: items={res.item_count}")
-        for err in res.errors:
-            typer.echo(f"  - {err}", err=True)
+    render_verify_results(suite.results, rich_enabled=rich_enabled)
 
     if not suite.passed:
         raise typer.Exit(code=1)
@@ -565,3 +822,28 @@ def schedule(
             run_on_start=run_on_start,
         )
         runner.start()
+
+
+@app.command()
+def mcp(
+    config: Annotated[
+        Path,
+        typer.Option("--config", help="Path to Faramir YAML config file."),
+    ] = Path("config.yaml"),
+) -> None:
+    """Run the read-only Faramir MCP server over stdio (requires faramir[mcp])."""
+    try:
+        from faramir.interfaces.mcp_server import run_mcp_stdio
+    except ImportError as exc:
+        typer.echo(
+            'MCP extra is not installed. Install with: pip install "faramir[mcp]"',
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+
+    app_config = _load_config_or_exit(config)
+    try:
+        run_mcp_stdio(app_config)
+    except Exception as exc:
+        typer.echo(f"MCP server failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
