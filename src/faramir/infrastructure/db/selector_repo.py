@@ -58,6 +58,10 @@ INSERT INTO selector_versions (
 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()))
 ON CONFLICT (source_id, spec_hash) DO UPDATE SET
     is_active = selector_versions.is_active OR EXCLUDED.is_active,
+    created_by = CASE
+        WHEN EXCLUDED.is_active THEN EXCLUDED.created_by
+        ELSE selector_versions.created_by
+    END,
     verified_at = COALESCE(EXCLUDED.verified_at, selector_versions.verified_at)
 RETURNING {_SELECT_COLS}
 """

@@ -90,6 +90,22 @@ def load_app_config(path: Path, *, environ: Mapping[str, str] | None = None) -> 
     return AppConfig.model_validate(expanded)
 
 
+def parse_selector_yaml(raw_yaml: str) -> SelectorConfig:
+    """Parse and validate raw selector YAML text into a SelectorConfig model."""
+    try:
+        raw = yaml.safe_load(raw_yaml)
+    except yaml.YAMLError as exc:
+        raise SelectorConfigError(f"Malformed selector YAML: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise SelectorConfigError("Selector YAML must be a mapping")
+
+    try:
+        return SelectorConfig.model_validate(raw)
+    except ValidationError as exc:
+        raise SelectorConfigError(f"Invalid selector config: {exc}") from exc
+
+
 def load_selector_config(path: Path) -> tuple[SelectorConfig, str]:
     """Load and validate a selector YAML file, returning the model and untouched raw text."""
     try:
@@ -97,20 +113,7 @@ def load_selector_config(path: Path) -> tuple[SelectorConfig, str]:
     except OSError as exc:
         raise SelectorConfigError(f"Failed to read selector config {path}: {exc}") from exc
 
-    try:
-        raw = yaml.safe_load(raw_text)
-    except yaml.YAMLError as exc:
-        raise SelectorConfigError(f"Malformed selector YAML in {path}: {exc}") from exc
-
-    if not isinstance(raw, dict):
-        raise SelectorConfigError(f"Selector YAML must be a mapping: {path}")
-
-    try:
-        selector_config = SelectorConfig.model_validate(raw)
-    except ValidationError as exc:
-        raise SelectorConfigError(f"Invalid selector config in {path}: {exc}") from exc
-
-    return selector_config, raw_text
+    return parse_selector_yaml(raw_text), raw_text
 
 
 def load_data_contract(path: Path, *, source_id: str | None = None) -> DataContract:
