@@ -3,7 +3,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -363,6 +364,55 @@ def test_mention_repo_find_existing_urls_and_recent_simhashes() -> None:
     assert candidates[0].near_dup_cluster_id == "cluster-1"
 
 
+def test_mention_repo_list_mentions_filters_hydration_and_validation() -> None:
+    now = datetime(2026, 2, 10, 12, 0, tzinfo=UTC)
+    high_bit = (1 << 63) + 555
+    row = (
+        "hn-main",
+        "ext-42",
+        "https://example.com/posts/42",
+        "thread-7",
+        "alice",
+        now,
+        now,
+        "Hello",
+        "Mention body",
+        Decimal("88.50"),
+        ["pricing", "bug"],
+        ("c" * 64) + " ",
+        to_pg_bigint(high_bit),
+        "cluster-9",
+        "1.0.0+12345678",
+        {"k": "v"},
+    )
+    pool = FakePool(results=[[row], [row]])
+    repo = PostgresMentionRepository(pool)
+
+    all_rows = repo.list_mentions()
+    assert len(all_rows) == 1
+    hydrated = all_rows[0]
+    assert hydrated.simhash == high_bit
+    assert hydrated.rating == 88.5
+    assert isinstance(hydrated.rating, float)
+    assert hydrated.tags == ("pricing", "bug")
+    assert hydrated.content_hash == "c" * 64
+    assert "WHERE" not in pool.executed[0].sql
+    assert "ORDER BY published_at DESC NULLS LAST, id DESC LIMIT %s" in pool.executed[0].sql
+    assert pool.executed[0].params == (10_000,)
+
+    tz_plus_2 = timezone(timedelta(hours=2))
+    since_local = datetime(2026, 2, 10, 10, 0, tzinfo=tz_plus_2)
+    filtered = repo.list_mentions(source_id="hn-main", since=since_local, limit=25)
+    assert len(filtered) == 1
+    assert "WHERE source_id = %s AND fetched_at >= %s" in pool.executed[1].sql
+    assert pool.executed[1].params == ("hn-main", datetime(2026, 2, 10, 8, 0, tzinfo=UTC), 25)
+
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        repo.list_mentions(limit=0)
+    with pytest.raises(ValueError, match="Naive datetime"):
+        repo.list_mentions(since=datetime(2026, 2, 10, 8, 0))
+
+
 def test_run_repo_lifecycle_and_volume_baseline() -> None:
     now = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
     run = ScrapeRun(
@@ -659,7 +709,24 @@ def test_quarantine_repo_serialization_list_and_resolve() -> None:
         now,
         None,
     )
-    pool = FakePool(results=[[], [db_row], [db_row], []])
+    healed_row = (
+        batch_id,
+        run_id,
+        "hn-main",
+        "1.0.0+12345678",
+        "healed",
+        2,
+        [violation.model_dump(mode="json")],
+        [{"external_id": "1", "body": "sample"}],
+        "https://news.ycombinator.com",
+        "text/html",
+        "<html></html>",
+        False,
+        "<div></div>",
+        now,
+        now,
+    )
+    pool = FakePool(results=[[], [db_row], [db_row], [healed_row], [healed_row], []])
     repo = PostgresQuarantineRepository(pool)
 
     repo.save_batch(batch)
@@ -672,14 +739,23 @@ def test_quarantine_repo_serialization_list_and_resolve() -> None:
     pending_all = repo.list_pending()
     assert len(pending_all) == 1
     assert pending_all[0] == batch
-    assert pool.executed[1].has_params is False
+    assert pool.executed[1].params == ("pending_review",)
 
     pending_filtered = repo.list_pending("hn-main")
     assert len(pending_filtered) == 1
-    assert pool.executed[2].params == ("hn-main",)
+    assert pool.executed[2].params == ("pending_review", "hn-main")
+
+    healed_all = repo.list_by_status(QuarantineStatus.HEALED)
+    assert len(healed_all) == 1
+    assert healed_all[0].status == QuarantineStatus.HEALED
+    assert pool.executed[3].params == ("healed",)
+
+    healed_filtered = repo.list_by_status(QuarantineStatus.HEALED, source_id="hn-main")
+    assert len(healed_filtered) == 1
+    assert pool.executed[4].params == ("healed", "hn-main")
 
     repo.mark_resolved(batch_id, QuarantineStatus.HEALED)
-    assert pool.executed[3].params == ("healed", batch_id)
+    assert pool.executed[5].params == ("healed", batch_id)
 
     with pytest.raises(ValueError):
         repo.mark_resolved(batch_id, QuarantineStatus.PENDING_REVIEW)

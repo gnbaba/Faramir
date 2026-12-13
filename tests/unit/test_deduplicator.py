@@ -32,6 +32,15 @@ class SpyMentionRepo:
         self.find_simhashes_calls.append(since)
         return self._recent_simhashes
 
+    def list_mentions(
+        self,
+        *,
+        source_id: str | None = None,
+        since: datetime | None = None,
+        limit: int = 10_000,
+    ) -> Sequence[Mention]:
+        return ()
+
 
 def _make_mention(
     external_id: str,

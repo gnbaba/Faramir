@@ -77,6 +77,15 @@ class FakeMentionRepo:
     def find_recent_simhashes(self, since: datetime) -> Sequence[SimHashCandidate]:
         return ()
 
+    def list_mentions(
+        self,
+        *,
+        source_id: str | None = None,
+        since: datetime | None = None,
+        limit: int = 10_000,
+    ) -> Sequence[Mention]:
+        return ()
+
 
 class FakeCheckpointRepo:
     def __init__(self, initial: SourceCheckpoint | None = None) -> None:
@@ -100,6 +109,17 @@ class FakeQuarantineRepo:
 
     def list_pending(self, source_id: str | None = None) -> Sequence[QuarantinedBatch]:
         return self.batches
+
+    def list_by_status(
+        self,
+        status: QuarantineStatus,
+        source_id: str | None = None,
+    ) -> Sequence[QuarantinedBatch]:
+        return tuple(
+            b
+            for b in self.batches
+            if b.status == status and (source_id is None or b.source_id == source_id)
+        )
 
     def mark_resolved(self, batch_id: UUID, status: QuarantineStatus) -> None:
         return None

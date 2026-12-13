@@ -1,0 +1,761 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from types import TracebackType
+from typing import Any
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from typer.testing import CliRunner
+
+from faramir.connectors.registry import build_default_registry
+from faramir.domain import (
+    ConnectorType,
+    HealthAlert,
+    HttpCacheEntry,
+    Mention,
+    QuarantinedBatch,
+    QuarantineStatus,
+    RawDocument,
+    RunStatus,
+    ScrapeRun,
+    SelectorOrigin,
+    SelectorVersionRecord,
+    SimHashCandidate,
+    SourceCheckpoint,
+    VolumeBaseline,
+)
+from faramir.harness.fixture_runner import GoldenFixtureRunner
+from faramir.harness.validator import DataContractValidator
+from faramir.healing.loop import HealOutcome
+from faramir.healing.replay import ReplayOutcome
+from faramir.infrastructure.config import AppConfig, load_app_config, load_selector_config
+from faramir.interfaces import bootstrap as bootstrap_mod
+from faramir.interfaces import cli as cli_mod
+from faramir.interfaces.bootstrap import (
+    AppContainer,
+    build_container,
+    derive_fixture_base_url,
+    format_selector_version,
+    resolve_default_fixtures_dir,
+)
+from faramir.pipeline.deduplicator import TwoStageDeduplicator
+from faramir.pipeline.normalizer import MentionNormalizer
+from faramir.pipeline.orchestrator import PipelineOrchestrator
+from faramir.pipeline.tagger import RuleBasedTagger
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_RUNNER = CliRunner()
+_NOW = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+
+
+class _FakePool:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def __enter__(self) -> _FakePool:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    @contextmanager
+    def connection(self) -> Iterator[Any]:
+        yield object()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeSelectorRepo:
+    def __init__(self, active_by_source: dict[str, SelectorVersionRecord] | None = None) -> None:
+        self.active: dict[str, SelectorVersionRecord] = dict(active_by_source or {})
+        self.seed_calls: list[SelectorVersionRecord] = []
+
+    def get_active(self, source_id: str) -> SelectorVersionRecord | None:
+        return self.active.get(source_id)
+
+    def list_history(self, source_id: str, limit: int = 10) -> Sequence[SelectorVersionRecord]:
+        rec = self.active.get(source_id)
+        return (rec,) if rec is not None else ()
+
+    def seed_from_yaml(
+        self,
+        record: SelectorVersionRecord,
+        *,
+        force_activate: bool = False,
+    ) -> SelectorVersionRecord:
+        self.seed_calls.append(record)
+        if force_activate or record.source_id not in self.active:
+            active_rec = record.model_copy(update={"is_active": True})
+            self.active[record.source_id] = active_rec
+            return active_rec
+        return self.active[record.source_id]
+
+    def save_version(
+        self,
+        record: SelectorVersionRecord,
+        *,
+        activate: bool = False,
+    ) -> SelectorVersionRecord:
+        saved = record.model_copy(update={"is_active": activate})
+        if activate:
+            self.active[record.source_id] = saved
+        return saved
+
+
+class _FakeQuarantineRepo:
+    def __init__(self, batches: Sequence[QuarantinedBatch] = ()) -> None:
+        self.batches = list(batches)
+
+    def save_batch(self, batch: QuarantinedBatch) -> None:
+        self.batches.append(batch)
+
+    def list_pending(self, source_id: str | None = None) -> Sequence[QuarantinedBatch]:
+        return self.list_by_status(QuarantineStatus.PENDING_REVIEW, source_id=source_id)
+
+    def list_by_status(
+        self,
+        status: QuarantineStatus,
+        source_id: str | None = None,
+    ) -> Sequence[QuarantinedBatch]:
+        return tuple(
+            b
+            for b in self.batches
+            if b.status == status and (source_id is None or b.source_id == source_id)
+        )
+
+    def mark_resolved(self, batch_id: UUID, status: QuarantineStatus) -> None:
+        self.batches = [
+            b.model_copy(update={"status": status}) if b.batch_id == batch_id else b
+            for b in self.batches
+        ]
+
+
+class _FakeMentionRepo:
+    def __init__(self, mentions: Sequence[Mention] = ()) -> None:
+        self.mentions = tuple(mentions)
+        self.list_calls: list[tuple[str | None, datetime | None, int]] = []
+
+    def upsert_batch(self, mentions: Sequence[Mention], run_id: UUID) -> int:
+        return len(mentions)
+
+    def find_existing_urls(self, urls: Sequence[str]) -> Mapping[str, tuple[str, str]]:
+        return {}
+
+    def find_recent_simhashes(self, since: datetime) -> Sequence[SimHashCandidate]:
+        return ()
+
+    def list_mentions(
+        self,
+        *,
+        source_id: str | None = None,
+        since: datetime | None = None,
+        limit: int = 10_000,
+    ) -> Sequence[Mention]:
+        self.list_calls.append((source_id, since, limit))
+        return self.mentions
+
+
+def _sample_config(tmp_path: Path) -> tuple[Path, AppConfig]:
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        """
+database_url: "postgresql://user:secret@localhost:5432/faramir"
+schedule_interval_minutes: 60
+sources:
+  - source_id: static-main
+    connector_type: static_html
+    base_url: "https://reviews.example.com/directory"
+""",
+        encoding="utf-8",
+    )
+    return cfg_path, load_app_config(cfg_path, environ={})
+
+
+class _NoopRunRepo:
+    def create_run(self, run: ScrapeRun) -> ScrapeRun:
+        return run
+
+    def finish_run(self, run: ScrapeRun) -> None:
+        return None
+
+    def get_volume_baseline(self, source_id: str, window_days: int) -> VolumeBaseline:
+        return VolumeBaseline(source_id=source_id, window_days=window_days)
+
+
+class _NoopCheckpointRepo:
+    def get(self, source_id: str) -> SourceCheckpoint | None:
+        return None
+
+    def save(self, checkpoint: SourceCheckpoint) -> None:
+        return None
+
+
+class _NoopHttpCache:
+    def get(self, url: str) -> HttpCacheEntry | None:
+        return None
+
+    def put(self, entry: HttpCacheEntry) -> None:
+        return None
+
+
+class _NoopFetcher:
+    def fetch(self, url: str, *, headers: Mapping[str, str] | None = None) -> RawDocument:
+        raise AssertionError(f"Unexpected HTTP fetch: {url}")
+
+
+class _NoopAlertSink:
+    def send(self, alert: HealthAlert) -> None:
+        return None
+
+
+def _make_fake_container(
+    config: AppConfig,
+    *,
+    selector_repo: _FakeSelectorRepo | None = None,
+    quarantine_repo: _FakeQuarantineRepo | None = None,
+    mention_repo: _FakeMentionRepo | None = None,
+    healing_engine: Any = None,
+    replayer: Any = None,
+) -> AppContainer:
+    pool = _FakePool()
+    http_client = httpx.Client()
+    m_repo = mention_repo or _FakeMentionRepo()
+    r_repo = _NoopRunRepo()
+    c_repo = _NoopCheckpointRepo()
+    q_repo = quarantine_repo or _FakeQuarantineRepo()
+    validator = DataContractValidator()
+    fixture_runner = GoldenFixtureRunner(validator=validator)
+    alert_sink = _NoopAlertSink()
+    orchestrator = PipelineOrchestrator(
+        run_repo=r_repo,
+        mention_repo=m_repo,
+        checkpoint_repo=c_repo,
+        quarantine_repo=q_repo,
+        contract_validator=validator,
+        normalizer=MentionNormalizer(),
+        deduplicator=TwoStageDeduplicator(m_repo),
+        tagger=RuleBasedTagger(),
+        alert_sink=alert_sink,
+    )
+    return AppContainer(
+        config=config,
+        pool=pool,
+        http_client=http_client,
+        webhook_client=None,
+        llm_client=None,
+        registry=build_default_registry(),
+        mention_repo=m_repo,
+        run_repo=r_repo,
+        checkpoint_repo=c_repo,
+        selector_repo=selector_repo or _FakeSelectorRepo(),
+        quarantine_repo=q_repo,
+        http_cache=_NoopHttpCache(),
+        fetcher=_NoopFetcher(),
+        alert_sink=alert_sink,
+        validator=validator,
+        fixture_runner=fixture_runner,
+        orchestrator=orchestrator,
+        healing_engine=healing_engine,
+        replayer=replayer,
+        llm_enabled=False,
+    )
+
+
+def _static_selector_record(source_id: str = "static-main") -> SelectorVersionRecord:
+    registry = build_default_registry()
+    spec, spec_yaml = load_selector_config(
+        registry.get_default_selector_path(ConnectorType.STATIC_HTML)
+    )
+    return SelectorVersionRecord.from_spec(
+        source_id=source_id,
+        spec=spec,
+        spec_yaml=spec_yaml,
+        created_by=SelectorOrigin.GIT_SEED,
+        is_active=True,
+    )
+
+
+def _make_batch(
+    source_id: str = "static-main",
+    status: QuarantineStatus = QuarantineStatus.PENDING_REVIEW,
+) -> QuarantinedBatch:
+    return QuarantinedBatch(
+        batch_id=uuid4(),
+        run_id=uuid4(),
+        source_id=source_id,
+        selector_version="1.0.0+12345678",
+        status=status,
+        item_count=0,
+        source_url="https://reviews.example.com/directory",
+        content_type="text/html",
+        raw_payload="<html></html>",
+        created_at=_NOW,
+    )
+
+
+def test_config_example_yaml_validates_all_four_connectors() -> None:
+    cfg = load_app_config(
+        _REPO_ROOT / "config.example.yaml",
+        environ={"DATABASE_URL": "postgresql://user:pass@localhost:5432/faramir"},
+    )
+    connector_types = {source.connector_type for source in cfg.sources}
+    assert connector_types == {
+        ConnectorType.DISCOURSE,
+        ConnectorType.HACKER_NEWS,
+        ConnectorType.RSS_ATOM,
+        ConnectorType.STATIC_HTML,
+    }
+    assert cfg.schedule_interval_minutes == 360
+    assert {rule.tag for rule in cfg.tag_rules} >= {"bug_report", "pricing", "competitor"}
+
+
+def test_bootstrap_container_lifecycle_zero_llm_default_and_opt_in_llm(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _, cfg = _sample_config(tmp_path)
+    created_pools: list[_FakePool] = []
+
+    def _fake_create_pool(
+        database_url: str,
+        *,
+        min_size: int = 1,
+        max_size: int = 5,
+        timeout: float = 15.0,
+    ) -> _FakePool:
+        pool = _FakePool()
+        created_pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(bootstrap_mod, "create_pool", _fake_create_pool)
+
+    llm_env = {
+        "FARAMIR_LLM_BASE_URL": "https://api.example.test/v1",
+        "FARAMIR_LLM_MODEL": "gpt-4o-mini",
+        "FARAMIR_LLM_API_KEY": "sk-test",
+    }
+
+    # Zero-LLM default path ignores FARAMIR_LLM_* completely
+    with build_container(cfg, include_healing=False, enable_llm=False, environ=llm_env) as c:
+        assert c.healing_engine is None
+        assert c.replayer is None
+        assert c.llm_client is None
+        assert c.llm_enabled is False
+        assert not c.http_client.is_closed
+    assert created_pools[-1].closed is True
+    assert c.http_client.is_closed is True
+    c.close()  # idempotent
+
+    # Healing with LLM enabled only wires repairer when both URL and model are present
+    with build_container(
+        cfg,
+        include_healing=True,
+        enable_llm=True,
+        environ={"FARAMIR_LLM_BASE_URL": "https://api.example.test/v1"},
+    ) as c_missing:
+        assert c_missing.healing_engine is not None
+        assert c_missing.replayer is not None
+        assert c_missing.llm_client is None
+        assert c_missing.llm_enabled is False
+
+    with build_container(cfg, include_healing=True, enable_llm=True, environ=llm_env) as c_llm:
+        assert c_llm.healing_engine is not None
+        assert c_llm.replayer is not None
+        assert c_llm.llm_client is not None
+        assert c_llm.llm_enabled is True
+    assert c_llm.llm_client.is_closed is True
+
+    # Partial-init failure closes pool and http_client cleanly
+    def _boom_registry() -> Any:
+        raise RuntimeError("registry boom")
+
+    monkeypatch.setattr(bootstrap_mod, "build_default_registry", _boom_registry)
+    with pytest.raises(RuntimeError, match="registry boom"):
+        build_container(cfg)
+    assert created_pools[-1].closed is True
+
+
+def test_fixture_helpers_discourse_origin_and_env_override(tmp_path: Path) -> None:
+    assert (
+        derive_fixture_base_url(ConnectorType.DISCOURSE, "https://forum.example.org/posts.json")
+        == "https://forum.example.org"
+    )
+    assert (
+        derive_fixture_base_url(
+            ConnectorType.RSS_ATOM, "https://blog.example.com/feed.xml"
+        )
+        == "https://blog.example.com/feed.xml"
+    )
+    assert resolve_default_fixtures_dir({"FARAMIR_FIXTURES_DIR": str(tmp_path)}) == tmp_path
+
+
+def test_cli_verify_passes_offline_and_fails_on_missing_connector_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    def _forbid_pool(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("faramir verify must never open a DB pool")
+
+    monkeypatch.setattr(cli_mod, "create_pool", _forbid_pool)
+    monkeypatch.setattr(bootstrap_mod, "create_pool", _forbid_pool)
+
+    ok_res = _RUNNER.invoke(
+        cli_mod.app,
+        ["verify", "--fixtures-dir", str(_REPO_ROOT / "tests" / "fixtures")],
+    )
+    assert ok_res.exit_code == 0, ok_res.output
+    assert "[PASS] discourse" in ok_res.output
+    assert "[PASS] static_html" in ok_res.output
+
+    # Missing fixture directory for connectors must fail explicitly (exit 1)
+    partial_dir = tmp_path / "empty_fixtures"
+    partial_dir.mkdir()
+    fail_res = _RUNNER.invoke(cli_mod.app, ["verify", "--fixtures-dir", str(partial_dir)])
+    assert fail_res.exit_code == 1
+    assert "[FAIL]" in fail_res.output
+
+
+def test_cli_migrate_explicit_missing_config_and_env_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    migrations_dir = tmp_path / "migrations"
+    migrations_dir.mkdir()
+
+    # Explicit missing --config MUST fail fast with exit 2 even if DATABASE_URL is set
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost:5432/faramir")
+    bad_cfg = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "migrate",
+            "--config",
+            str(tmp_path / "missing.yaml"),
+            "--migrations-dir",
+            str(migrations_dir),
+        ],
+    )
+    assert bad_cfg.exit_code == 2
+
+    # Omitted --config falls back to DATABASE_URL and closes pool cleanly
+    monkeypatch.chdir(tmp_path)
+    created_pools: list[_FakePool] = []
+
+    def _fake_create_pool(url: str, **kwargs: Any) -> _FakePool:
+        assert url == "postgresql://u:p@localhost:5432/faramir"
+        pool = _FakePool()
+        created_pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(cli_mod, "create_pool", _fake_create_pool)
+    monkeypatch.setattr(cli_mod, "run_migrations", lambda pool, mdir: ("001_init.sql",))
+
+    ok_res = _RUNNER.invoke(cli_mod.app, ["migrate", "--migrations-dir", str(migrations_dir)])
+    assert ok_res.exit_code == 0, ok_res.output
+    assert "001_init.sql" in ok_res.output
+    assert created_pools[-1].closed is True
+
+
+def test_cli_run_exit_codes_and_zero_llm_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg_path, cfg = _sample_config(tmp_path)
+    build_kwargs: list[dict[str, Any]] = []
+
+    def _fake_build_container(app_cfg: AppConfig, **kwargs: Any) -> AppContainer:
+        build_kwargs.append(kwargs)
+        return _make_fake_container(app_cfg)
+
+    monkeypatch.setattr(cli_mod, "build_container", _fake_build_container)
+
+    def _make_run(status: RunStatus) -> ScrapeRun:
+        return ScrapeRun(
+            run_id=uuid4(),
+            source_id="static-main",
+            connector_type=ConnectorType.STATIC_HTML,
+            selector_version="1.0.0+12345678",
+            status=status,
+            started_at=_NOW,
+            finished_at=_NOW,
+        )
+
+    for ok_status in (RunStatus.SUCCEEDED, RunStatus.BLOCKED_BY_POLICY, RunStatus.NEEDS_PAID_API):
+        monkeypatch.setattr(
+            cli_mod,
+            "run_configured_sources",
+            lambda _c, source_id=None, s=ok_status: (_make_run(s),),
+        )
+        res = _RUNNER.invoke(cli_mod.app, ["run", "--config", str(cfg_path)])
+        assert res.exit_code == 0, res.output
+        assert build_kwargs[-1] == {"include_healing": False, "enable_llm": False}
+
+    for bad_status in (RunStatus.QUARANTINED, RunStatus.FAILED):
+        monkeypatch.setattr(
+            cli_mod,
+            "run_configured_sources",
+            lambda _c, source_id=None, s=bad_status: (_make_run(s),),
+        )
+        res = _RUNNER.invoke(cli_mod.app, ["run", "--config", str(cfg_path)])
+        assert res.exit_code == 1
+
+
+def test_cli_heal_multi_batch_dedup_orphan_warning_and_llm_env_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg_path, cfg = _sample_config(tmp_path)
+    active_rec = _static_selector_record("static-main")
+    repaired_rec = active_rec.model_copy(update={"created_by": SelectorOrigin.SELF_HEAL_MEMORY})
+
+    orphan = _make_batch(source_id="deleted-source")
+    batch_1 = _make_batch(source_id="static-main")
+    batch_2 = _make_batch(source_id="static-main")
+
+    heal_calls: list[UUID] = []
+    replay_calls: list[tuple[UUID, str | None]] = []
+
+    class _StubHealingEngine:
+        def heal_batch(self, *, batch: QuarantinedBatch, **kwargs: Any) -> HealOutcome:
+            heal_calls.append(batch.batch_id)
+            return HealOutcome(status="healed_from_memory", activated_record=repaired_rec)
+
+    class _StubReplayer:
+        def replay_batch(
+            self,
+            *,
+            batch: QuarantinedBatch,
+            selector_version: str | None = None,
+            **kwargs: Any,
+        ) -> ReplayOutcome:
+            replay_calls.append((batch.batch_id, selector_version))
+            return ReplayOutcome(
+                replayed=True,
+                items_parsed=3,
+                items_upserted=3,
+                items_deduped=0,
+                items_dropped=0,
+            )
+
+    selector_repo = _FakeSelectorRepo({"static-main": active_rec})
+    quarantine_repo = _FakeQuarantineRepo([orphan, batch_1, batch_2])
+    monkeypatch.delenv("FARAMIR_LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("FARAMIR_LLM_MODEL", raising=False)
+    monkeypatch.setattr(
+        cli_mod,
+        "build_container",
+        lambda app_cfg, **kwargs: _make_fake_container(
+            app_cfg,
+            selector_repo=selector_repo,
+            quarantine_repo=quarantine_repo,
+            healing_engine=_StubHealingEngine(),
+            replayer=_StubReplayer(),
+        ),
+    )
+
+    res = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "heal",
+            "--config",
+            str(cfg_path),
+            "--fixtures-dir",
+            str(_REPO_ROOT / "tests" / "fixtures"),
+            "--use-llm",
+            "--replay",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "FARAMIR_LLM_BASE_URL" in res.output
+    assert "skipping orphaned quarantined batch" in res.output
+    # Only healed once for static-main, but replayed BOTH batches against repaired selector
+    assert heal_calls == [batch_1.batch_id]
+    expected_ver = format_selector_version(repaired_rec)
+    assert replay_calls == [
+        (batch_1.batch_id, expected_ver),
+        (batch_2.batch_id, expected_ver),
+    ]
+
+    # needs_human_review or unhealed exits 1
+    class _UnhealedEngine:
+        def heal_batch(self, **kwargs: Any) -> HealOutcome:
+            return HealOutcome(status="needs_human_review", attempts_used=3)
+
+    monkeypatch.setattr(
+        cli_mod,
+        "build_container",
+        lambda app_cfg, **kwargs: _make_fake_container(
+            app_cfg,
+            selector_repo=_FakeSelectorRepo({"static-main": active_rec}),
+            quarantine_repo=_FakeQuarantineRepo([batch_1]),
+            healing_engine=_UnhealedEngine(),
+            replayer=_StubReplayer(),
+        ),
+    )
+    fail_res = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "heal",
+            "--config",
+            str(cfg_path),
+            "--fixtures-dir",
+            str(_REPO_ROOT / "tests" / "fixtures"),
+        ],
+    )
+    assert fail_res.exit_code == 1
+
+
+def test_cli_replay_status_validation_and_guards(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg_path, cfg = _sample_config(tmp_path)
+    bad_status = _RUNNER.invoke(
+        cli_mod.app, ["replay", "--config", str(cfg_path), "--status", "discarded"]
+    )
+    assert bad_status.exit_code == 2
+
+    orphan = _make_batch(source_id="ghost-source", status=QuarantineStatus.HEALED)
+    valid_batch = _make_batch(source_id="static-main", status=QuarantineStatus.HEALED)
+
+    replay_versions: list[str | None] = []
+
+    class _StubReplayer:
+        def replay_batch(
+            self,
+            *,
+            selector_version: str | None = None,
+            **kwargs: Any,
+        ) -> ReplayOutcome:
+            replay_versions.append(selector_version)
+            return ReplayOutcome(
+                replayed=True, items_parsed=2, items_upserted=2, items_deduped=0, items_dropped=0
+            )
+
+    # Missing active selector skips cleanly with warning
+    monkeypatch.setattr(
+        cli_mod,
+        "build_container",
+        lambda app_cfg, **kwargs: _make_fake_container(
+            app_cfg,
+            selector_repo=_FakeSelectorRepo({}),
+            quarantine_repo=_FakeQuarantineRepo([orphan, valid_batch]),
+            replayer=_StubReplayer(),
+        ),
+    )
+    skip_res = _RUNNER.invoke(cli_mod.app, ["replay", "--config", str(cfg_path)])
+    assert skip_res.exit_code == 0, skip_res.output
+    assert "no active selector" in skip_res.output
+    assert replay_versions == []
+
+    # Active selector present -> replays with canonical selector_version
+    active_rec = _static_selector_record("static-main")
+    monkeypatch.setattr(
+        cli_mod,
+        "build_container",
+        lambda app_cfg, **kwargs: _make_fake_container(
+            app_cfg,
+            selector_repo=_FakeSelectorRepo({"static-main": active_rec}),
+            quarantine_repo=_FakeQuarantineRepo([valid_batch]),
+            replayer=_StubReplayer(),
+        ),
+    )
+    ok_res = _RUNNER.invoke(cli_mod.app, ["replay", "--config", str(cfg_path)])
+    assert ok_res.exit_code == 0, ok_res.output
+    assert replay_versions == [format_selector_version(active_rec)]
+
+
+def test_cli_export_jsonl_csv_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg_path, _ = _sample_config(tmp_path)
+    sample_mention = Mention(
+        source_id="static-main",
+        external_id="rev-101",
+        canonical_url="https://reviews.example.com/reviews/101",
+        fetched_at=_NOW,
+        published_at=_NOW,
+        title="Great",
+        body="Works smoothly",
+        tags=("bug_report",),
+        content_hash="a" * 64,
+        simhash=42,
+        selector_version="1.0.0+12345678",
+    )
+    mention_repo = _FakeMentionRepo([sample_mention])
+    monkeypatch.setattr(
+        cli_mod,
+        "build_container",
+        lambda app_cfg, **kwargs: _make_fake_container(app_cfg, mention_repo=mention_repo),
+    )
+
+    jsonl_out = tmp_path / "mentions.jsonl"
+    res_jsonl = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "export",
+            "--config",
+            str(cfg_path),
+            "--output",
+            str(jsonl_out),
+            "--format",
+            "jsonl",
+            "--since",
+            "2026-12-13T00:00:00Z",
+            "--limit",
+            "50",
+        ],
+    )
+    assert res_jsonl.exit_code == 0, res_jsonl.output
+    parsed_line = json.loads(jsonl_out.read_text(encoding="utf-8").strip())
+    assert parsed_line["external_id"] == "rev-101"
+    assert mention_repo.list_calls[-1] == (None, datetime(2026, 12, 13, 0, 0, tzinfo=UTC), 50)
+
+    csv_out = tmp_path / "mentions.csv"
+    res_csv = _RUNNER.invoke(
+        cli_mod.app,
+        ["export", "--config", str(cfg_path), "--output", str(csv_out), "--format", "csv"],
+    )
+    assert res_csv.exit_code == 0, res_csv.output
+    assert "rev-101" in csv_out.read_text(encoding="utf-8")
+
+    # Invalid --since and --limit 0 -> exit 2
+    bad_since = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "export",
+            "--config",
+            str(cfg_path),
+            "--output",
+            str(jsonl_out),
+            "--since",
+            "not-a-timestamp",
+        ],
+    )
+    assert bad_since.exit_code == 2
+
+    bad_limit = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "export",
+            "--config",
+            str(cfg_path),
+            "--output",
+            str(jsonl_out),
+            "--limit",
+            "0",
+        ],
+    )
+    assert bad_limit.exit_code == 2
