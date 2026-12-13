@@ -1,0 +1,567 @@
+from __future__ import annotations
+
+import os
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from pydantic import ValidationError
+
+from faramir.connectors.registry import build_default_registry
+from faramir.domain.enums import QuarantineStatus, RunStatus
+from faramir.domain.models import RawDocument, SourceConfig
+from faramir.domain.selectors import SelectorVersionRecord
+from faramir.harness.fixture_runner import (
+    FixtureCaseResult,
+    GoldenFixtureRunner,
+    load_fixture_manifest,
+)
+from faramir.infrastructure.config import (
+    AppConfig,
+    load_app_config,
+    load_data_contract,
+    load_selector_config,
+    parse_selector_yaml,
+)
+from faramir.infrastructure.db import create_pool, run_migrations
+from faramir.infrastructure.exports import CsvExporter, JsonlExporter
+from faramir.interfaces.bootstrap import (
+    build_container,
+    derive_fixture_base_url,
+    discover_fixture_cases,
+    format_selector_version,
+    resolve_default_fixtures_dir,
+    resolve_source_specs,
+    run_configured_sources,
+    seed_source_selectors,
+)
+from faramir.interfaces.scheduler import SourceScheduler
+
+app = typer.Typer(name="faramir", no_args_is_help=True)
+
+_SECRET_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+@)")
+_BEARER_RE = re.compile(r"(Bearer\s+)\S+", re.IGNORECASE)
+_FAILED_RUN_STATUSES = frozenset({RunStatus.FAILED, RunStatus.QUARANTINED})
+_REPLAY_STATUS_MAP: dict[str, QuarantineStatus] = {
+    "healed": QuarantineStatus.HEALED,
+    "pending_review": QuarantineStatus.PENDING_REVIEW,
+}
+
+
+class _OfflineFetcher:
+    def fetch(self, url: str, *, headers: object = None) -> RawDocument:
+        raise RuntimeError(f"faramir verify is strictly offline; attempted fetch: {url}")
+
+
+def _sanitize_error(exc: Exception) -> str:
+    text = str(exc).strip() or type(exc).__name__
+    text = _SECRET_URL_RE.sub(r"\1***@", text)
+    text = _BEARER_RE.sub(r"\1***", text)
+    return text
+
+
+def _load_config_or_exit(config_path: Path) -> AppConfig:
+    if not config_path.is_file():
+        typer.echo(f"Config file not found: {config_path}", err=True)
+        raise typer.Exit(code=2)
+    try:
+        return load_app_config(config_path)
+    except (OSError, ValueError, ValidationError) as exc:
+        typer.echo(f"Invalid configuration ({config_path}): {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=2) from exc
+
+
+def _resolve_migrate_database_url(config: Path | None, database_url: str | None) -> str:
+    if config is not None:
+        if not config.is_file():
+            typer.echo(f"Config file not found: {config}", err=True)
+            raise typer.Exit(code=2)
+        app_config = _load_config_or_exit(config)
+        return database_url or app_config.database_url
+
+    if database_url:
+        return database_url
+
+    env_cfg = os.environ.get("FARAMIR_CONFIG_PATH", "").strip()
+    candidate = Path(env_cfg) if env_cfg else Path("config.yaml")
+    if candidate.is_file():
+        return _load_config_or_exit(candidate).database_url
+
+    env_db = os.environ.get("DATABASE_URL", "").strip()
+    if env_db:
+        return env_db
+
+    typer.echo(
+        "No database URL configured. Provide --database-url, --config, or DATABASE_URL.",
+        err=True,
+    )
+    raise typer.Exit(code=2)
+
+
+def _parse_since_utc(raw_since: str | None) -> datetime | None:
+    if raw_since is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw_since.strip())
+    except ValueError as exc:
+        raise typer.BadParameter(f"Invalid ISO-8601 timestamp: {raw_since!r}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+@app.command()
+def migrate(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Path to Faramir YAML config file."),
+    ] = None,
+    database_url: Annotated[
+        str | None,
+        typer.Option("--database-url", help="PostgreSQL connection URL override."),
+    ] = None,
+    migrations_dir: Annotated[
+        Path,
+        typer.Option("--migrations-dir", help="Directory containing SQL migrations."),
+    ] = Path("migrations"),
+) -> None:
+    """Apply pending PostgreSQL SQL migrations idempotently."""
+    resolved_db_url = _resolve_migrate_database_url(config, database_url)
+    if not migrations_dir.is_dir():
+        typer.echo(f"Migrations directory not found: {migrations_dir}", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        with create_pool(resolved_db_url, min_size=1, max_size=2) as pool:
+            applied = run_migrations(pool, migrations_dir)
+    except ValueError as exc:
+        typer.echo(f"Migration parameter error: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=2) from exc
+    except Exception as exc:
+        typer.echo(f"Migration failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if not applied:
+        typer.echo("Database schema is up to date (0 migrations applied).")
+        return
+    for filename in applied:
+        typer.echo(f"Applied migration: {filename}")
+
+
+@app.command()
+def run(
+    config: Annotated[
+        Path,
+        typer.Option("--config", help="Path to Faramir YAML config file."),
+    ] = Path("config.yaml"),
+    source: Annotated[
+        str | None,
+        typer.Option("--source", help="Run only the specified source_id."),
+    ] = None,
+) -> None:
+    """Run configured sources once using the deterministic zero-LLM pipeline."""
+    app_config = _load_config_or_exit(config)
+    if source is not None and not any(s.source_id == source for s in app_config.sources):
+        typer.echo(f"Unknown source_id: {source}", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        with build_container(app_config, include_healing=False, enable_llm=False) as container:
+            runs = run_configured_sources(container, source_id=source)
+    except Exception as exc:
+        typer.echo(f"Run failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    for scrape_run in runs:
+        typer.echo(
+            f"{scrape_run.source_id}: status={scrape_run.status.value} "
+            f"fetched={scrape_run.items_fetched} upserted={scrape_run.items_upserted} "
+            f"deduped={scrape_run.items_deduped} dropped={scrape_run.items_dropped}"
+        )
+
+    if any(scrape_run.status in _FAILED_RUN_STATUSES for scrape_run in runs):
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def verify(
+    fixtures_dir: Annotated[
+        Path | None,
+        typer.Option("--fixtures-dir", help="Root directory containing golden fixtures."),
+    ] = None,
+) -> None:
+    """Verify all registered connectors offline against golden fixtures (zero DB/network)."""
+    fixtures_root = fixtures_dir if fixtures_dir is not None else resolve_default_fixtures_dir()
+    registry = build_default_registry()
+    runner = GoldenFixtureRunner()
+    offline_fetcher = _OfflineFetcher()
+    results: list[FixtureCaseResult] = []
+
+    for connector_type in registry.registered_types():
+        cases = discover_fixture_cases(connector_type, fixtures_root)
+        if not cases:
+            results.append(
+                FixtureCaseResult(
+                    name=connector_type.value,
+                    passed=False,
+                    structural_passed=False,
+                    contract_passed=False,
+                    semantic_passed=False,
+                    item_count=0,
+                    errors=(f"missing_fixtures:{fixtures_root / connector_type.value}",),
+                )
+            )
+            continue
+
+        selector_config, _ = load_selector_config(
+            registry.get_default_selector_path(connector_type)
+        )
+        contract = load_data_contract(registry.get_default_contract_path(connector_type))
+        connector = registry.create(connector_type, offline_fetcher)
+
+        for case in cases:
+            try:
+                manifest = load_fixture_manifest(case.expected_path)
+                base_url = derive_fixture_base_url(connector_type, manifest.source_url)
+                source_cfg = SourceConfig(
+                    source_id=contract.source_id,
+                    connector_type=connector_type,
+                    base_url=base_url,
+                )
+                result = runner.verify_case(
+                    name=case.name,
+                    input_path=case.input_path,
+                    expected_path=case.expected_path,
+                    parser=connector.parser,
+                    source=source_cfg,
+                    selector_config=selector_config,
+                    contract=contract,
+                )
+            except Exception as exc:
+                result = FixtureCaseResult(
+                    name=case.name,
+                    passed=False,
+                    structural_passed=False,
+                    contract_passed=False,
+                    semantic_passed=False,
+                    item_count=0,
+                    errors=(f"verification_error:{_sanitize_error(exc)}",),
+                )
+            results.append(result)
+
+    suite = runner.verify_suite(results)
+    for res in suite.results:
+        label = "PASS" if res.passed else "FAIL"
+        typer.echo(f"[{label}] {res.name}: items={res.item_count}")
+        for err in res.errors:
+            typer.echo(f"  - {err}", err=True)
+
+    if not suite.passed:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def heal(
+    config: Annotated[
+        Path,
+        typer.Option("--config", help="Path to Faramir YAML config file."),
+    ] = Path("config.yaml"),
+    source: Annotated[
+        str | None,
+        typer.Option("--source", help="Heal pending batches only for source_id."),
+    ] = None,
+    fixtures_dir: Annotated[
+        Path | None,
+        typer.Option("--fixtures-dir", help="Root directory containing golden fixtures."),
+    ] = None,
+    use_llm: Annotated[
+        bool,
+        typer.Option("--use-llm/--no-llm", help="Enable opt-in OpenAI-compatible LLM repair."),
+    ] = False,
+    replay: Annotated[
+        bool,
+        typer.Option("--replay", help="Replay batches immediately after selector activation."),
+    ] = False,
+    allow_truncated: Annotated[
+        bool,
+        typer.Option("--allow-truncated", help="Allow replaying truncated raw payloads."),
+    ] = False,
+) -> None:
+    """Run bounded self-healing on pending quarantined batches (memory first, optional LLM)."""
+    app_config = _load_config_or_exit(config)
+    fixtures_root = fixtures_dir if fixtures_dir is not None else resolve_default_fixtures_dir()
+
+    if use_llm:
+        llm_url = os.environ.get("FARAMIR_LLM_BASE_URL", "").strip()
+        llm_model = os.environ.get("FARAMIR_LLM_MODEL", "").strip()
+        if not llm_url or not llm_model:
+            typer.echo(
+                "Warning: --use-llm requested but FARAMIR_LLM_BASE_URL or "
+                "FARAMIR_LLM_MODEL is not set; falling back to memory-only healing.",
+                err=True,
+            )
+
+    sources_by_id = {src.source_id: src for src in app_config.sources}
+    healed_records_by_source: dict[str, SelectorVersionRecord] = {}
+    had_failure = False
+
+    with build_container(app_config, include_healing=True, enable_llm=use_llm) as container:
+        assert container.healing_engine is not None
+        assert container.replayer is not None
+        seed_source_selectors(container)
+        batches = container.quarantine_repo.list_pending(source_id=source)
+        if not batches:
+            typer.echo("No pending quarantined batches found.")
+            return
+
+        for batch in batches:
+            src = sources_by_id.get(batch.source_id)
+            if src is None:
+                typer.echo(
+                    f"Warning: skipping orphaned quarantined batch {batch.batch_id} "
+                    f"for unknown source_id={batch.source_id}",
+                    err=True,
+                )
+                continue
+
+            connector = container.registry.create(src.connector_type, container.fetcher)
+            _, _, contract = resolve_source_specs(src, container.registry)
+
+            prior_record = healed_records_by_source.get(batch.source_id)
+            if prior_record is not None:
+                typer.echo(
+                    f"{batch.batch_id} ({batch.source_id}): reused_healed_selector="
+                    f"{format_selector_version(prior_record)}"
+                )
+                if replay:
+                    replay_outcome = container.replayer.replay_batch(
+                        batch=batch,
+                        parser=connector.parser,
+                        source=src,
+                        selector_config=parse_selector_yaml(prior_record.spec_yaml),
+                        contract=contract,
+                        selector_version=format_selector_version(prior_record),
+                        allow_truncated_replay=allow_truncated,
+                    )
+                    typer.echo(
+                        f"  replay={replay_outcome.replayed} "
+                        f"upserted={replay_outcome.items_upserted}"
+                    )
+                    if not replay_outcome.replayed:
+                        had_failure = True
+                continue
+
+            active_record = container.selector_repo.get_active(batch.source_id)
+            if active_record is None:
+                typer.echo(
+                    f"Warning: no active selector found for source_id={batch.source_id}",
+                    err=True,
+                )
+                had_failure = True
+                continue
+
+            fixture_cases = discover_fixture_cases(src.connector_type, fixtures_root)
+            outcome = container.healing_engine.heal_batch(
+                batch=batch,
+                parser=connector.parser,
+                source=src,
+                current_spec=parse_selector_yaml(active_record.spec_yaml),
+                current_spec_yaml=active_record.spec_yaml,
+                contract=contract,
+                fixture_cases=fixture_cases,
+            )
+            typer.echo(
+                f"{batch.batch_id} ({batch.source_id}): status={outcome.status} "
+                f"attempts={outcome.attempts_used}"
+            )
+            if outcome.status in {"unhealed", "needs_human_review"}:
+                had_failure = True
+                continue
+
+            if outcome.activated_record is not None:
+                healed_records_by_source[batch.source_id] = outcome.activated_record
+                if replay:
+                    repaired_spec = parse_selector_yaml(outcome.activated_record.spec_yaml)
+                    repaired_version = format_selector_version(outcome.activated_record)
+                    replay_outcome = container.replayer.replay_batch(
+                        batch=batch.model_copy(update={"status": QuarantineStatus.HEALED}),
+                        parser=connector.parser,
+                        source=src,
+                        selector_config=repaired_spec,
+                        contract=contract,
+                        selector_version=repaired_version,
+                        allow_truncated_replay=allow_truncated,
+                    )
+                    typer.echo(
+                        f"  replay={replay_outcome.replayed} "
+                        f"upserted={replay_outcome.items_upserted}"
+                    )
+                    if not replay_outcome.replayed:
+                        had_failure = True
+
+    if had_failure:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def replay(
+    config: Annotated[
+        Path,
+        typer.Option("--config", help="Path to Faramir YAML config file."),
+    ] = Path("config.yaml"),
+    source: Annotated[
+        str | None,
+        typer.Option("--source", help="Replay batches only for source_id."),
+    ] = None,
+    status: Annotated[
+        str,
+        typer.Option("--status", help="Quarantine status to replay (healed|pending_review)."),
+    ] = "healed",
+    allow_truncated: Annotated[
+        bool,
+        typer.Option("--allow-truncated", help="Allow replaying truncated raw payloads."),
+    ] = False,
+) -> None:
+    """Replay quarantined batches offline against the current active selector version."""
+    target_status = _REPLAY_STATUS_MAP.get(status.strip().lower())
+    if target_status is None:
+        raise typer.BadParameter("Expected --status to be 'healed' or 'pending_review'.")
+
+    app_config = _load_config_or_exit(config)
+    sources_by_id = {src.source_id: src for src in app_config.sources}
+    had_failure = False
+
+    with build_container(app_config, include_healing=True, enable_llm=False) as container:
+        assert container.replayer is not None
+        batches = container.quarantine_repo.list_by_status(target_status, source_id=source)
+        if not batches:
+            typer.echo(f"No quarantined batches with status={target_status.value}.")
+            return
+
+        for batch in batches:
+            src = sources_by_id.get(batch.source_id)
+            if src is None:
+                typer.echo(
+                    f"Warning: skipping orphaned quarantined batch {batch.batch_id} "
+                    f"for unknown source_id={batch.source_id}",
+                    err=True,
+                )
+                continue
+
+            active_record = container.selector_repo.get_active(batch.source_id)
+            if active_record is None:
+                typer.echo(
+                    f"Warning: skipping batch {batch.batch_id}; no active selector for "
+                    f"source_id={batch.source_id}",
+                    err=True,
+                )
+                continue
+
+            connector = container.registry.create(src.connector_type, container.fetcher)
+            _, _, contract = resolve_source_specs(src, container.registry)
+            outcome = container.replayer.replay_batch(
+                batch=batch,
+                parser=connector.parser,
+                source=src,
+                selector_config=parse_selector_yaml(active_record.spec_yaml),
+                contract=contract,
+                selector_version=format_selector_version(active_record),
+                allow_truncated_replay=allow_truncated,
+            )
+            typer.echo(
+                f"{batch.batch_id} ({batch.source_id}): replayed={outcome.replayed} "
+                f"upserted={outcome.items_upserted} reason={outcome.reason or 'ok'}"
+            )
+            if not outcome.replayed:
+                had_failure = True
+
+    if had_failure:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def export(
+    output: Annotated[
+        Path,
+        typer.Option("--output", help="Destination file path for exported mentions."),
+    ],
+    fmt: Annotated[
+        str,
+        typer.Option("--format", help="Output format: jsonl or csv."),
+    ] = "jsonl",
+    config: Annotated[
+        Path,
+        typer.Option("--config", help="Path to Faramir YAML config file."),
+    ] = Path("config.yaml"),
+    source: Annotated[
+        str | None,
+        typer.Option("--source", help="Filter exported mentions by source_id."),
+    ] = None,
+    since: Annotated[
+        str | None,
+        typer.Option("--since", help="Filter mentions with fetched_at >= ISO-8601 timestamp."),
+    ] = None,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", help="Maximum number of mentions to export (>= 1)."),
+    ] = 10_000,
+) -> None:
+    """Export persisted mentions to JSONL or formula-safe CSV."""
+    normalized_fmt = fmt.strip().lower()
+    if normalized_fmt not in {"jsonl", "csv"}:
+        raise typer.BadParameter("Expected --format to be 'jsonl' or 'csv'.")
+    if limit < 1:
+        raise typer.BadParameter("Expected --limit to be >= 1.")
+    since_utc = _parse_since_utc(since)
+
+    app_config = _load_config_or_exit(config)
+    try:
+        with build_container(app_config, include_healing=False, enable_llm=False) as container:
+            mentions = container.mention_repo.list_mentions(
+                source_id=source,
+                since=since_utc,
+                limit=limit,
+            )
+            exporter = JsonlExporter() if normalized_fmt == "jsonl" else CsvExporter()
+            written = exporter.export(mentions, str(output))
+    except Exception as exc:
+        typer.echo(f"Export failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(f"Exported {written} mentions ({normalized_fmt}) to {output}")
+
+
+@app.command()
+def schedule(
+    config: Annotated[
+        Path,
+        typer.Option("--config", help="Path to Faramir YAML config file."),
+    ] = Path("config.yaml"),
+    health_host: Annotated[
+        str | None,
+        typer.Option("--health-host", help="Bind host for /health HTTP server."),
+    ] = None,
+    health_port: Annotated[
+        int | None,
+        typer.Option("--health-port", help="Bind port for /health HTTP server."),
+    ] = None,
+    run_on_start: Annotated[
+        bool,
+        typer.Option("--run-on-start", help="Execute one immediate pass before interval loop."),
+    ] = False,
+) -> None:
+    """Run the unattended APScheduler loop with /health endpoint (zero-LLM default path)."""
+    if health_port is not None and not (1 <= health_port <= 65535):
+        raise typer.BadParameter("Expected --health-port between 1 and 65535.")
+
+    app_config = _load_config_or_exit(config)
+    with build_container(app_config, include_healing=False, enable_llm=False) as container:
+        runner = SourceScheduler(
+            container,
+            health_host=health_host,
+            health_port=health_port,
+            run_on_start=run_on_start,
+        )
+        runner.start()

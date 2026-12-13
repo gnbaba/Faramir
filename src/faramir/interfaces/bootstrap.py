@@ -1,0 +1,442 @@
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import TracebackType
+from typing import Protocol, runtime_checkable
+from urllib.parse import urlsplit
+
+import httpx
+
+from faramir.connectors.registry import ConnectorRegistry, build_default_registry
+from faramir.domain.contracts import DataContract
+from faramir.domain.enums import ConnectorType, SelectorOrigin
+from faramir.domain.models import ScrapeRun, SourceConfig
+from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord, build_versioned_id
+from faramir.harness.fixture_runner import GoldenFixtureRunner
+from faramir.harness.validator import DataContractValidator
+from faramir.healing.loop import SelfHealingEngine
+from faramir.healing.memory import FixtureCaseSpec, SelectorMemoryReplayer
+from faramir.healing.replay import QuarantineReplayer
+from faramir.infrastructure.alerts import LoggingAlertSink, WebhookAlertSink
+from faramir.infrastructure.config import (
+    AppConfig,
+    load_data_contract,
+    load_selector_config,
+    parse_selector_yaml,
+)
+from faramir.infrastructure.db import (
+    ConnectionPoolLike,
+    PostgresCheckpointRepository,
+    PostgresHttpCache,
+    PostgresMentionRepository,
+    PostgresQuarantineRepository,
+    PostgresRunRepository,
+    PostgresSelectorRepository,
+    create_pool,
+)
+from faramir.infrastructure.http import (
+    CompliantHttpFetcher,
+    DomainRateLimiter,
+    ProtegoRobotsPolicy,
+)
+from faramir.infrastructure.llm import OpenAICompatibleRepairer
+from faramir.pipeline.deduplicator import TwoStageDeduplicator
+from faramir.pipeline.normalizer import MentionNormalizer
+from faramir.pipeline.orchestrator import PipelineOrchestrator
+from faramir.pipeline.tagger import RuleBasedTagger, matches_source_keywords
+from faramir.ports.fetching import Fetcher, HttpCache
+from faramir.ports.quality import AlertSink
+from faramir.ports.repositories import (
+    CheckpointRepository,
+    MentionRepository,
+    QuarantineRepository,
+    RunRepository,
+    SelectorRepository,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class ClosablePool(ConnectionPoolLike, Protocol):
+    """Synchronous database connection pool contract supporting explicit shutdown."""
+
+    def close(self) -> None:
+        """Close all pooled connections and background pool workers."""
+        ...
+
+
+def resolve_source_specs(
+    source: SourceConfig,
+    registry: ConnectorRegistry,
+) -> tuple[SelectorConfig, str, DataContract]:
+    """Load selector YAML, raw spec text, and DataContract for a configured source."""
+    selector_path = (
+        Path(source.selector_path)
+        if source.selector_path
+        else registry.get_default_selector_path(source.connector_type)
+    )
+    contract_path = (
+        Path(source.contract_path)
+        if source.contract_path
+        else registry.get_default_contract_path(source.connector_type)
+    )
+    selector_config, spec_yaml = load_selector_config(selector_path)
+    contract = load_data_contract(contract_path, source_id=source.source_id)
+    return selector_config, spec_yaml, contract
+
+
+def format_selector_version(record: SelectorVersionRecord) -> str:
+    """Return canonical `<base_version>+<spec_hash[:8]>` version identifier."""
+    return build_versioned_id(record.version, record.spec_hash)
+
+
+def _find_fixture_input(directory: Path) -> Path | None:
+    candidates = sorted(
+        path
+        for path in directory.iterdir()
+        if path.is_file() and path.name != "expected.json" and not path.name.startswith(".")
+    )
+    return candidates[0] if candidates else None
+
+
+def discover_fixture_cases(
+    connector_type: ConnectorType,
+    fixtures_root: Path,
+) -> tuple[FixtureCaseSpec, ...]:
+    """Discover golden fixture (input, expected.json) pairs for connector_type."""
+    connector_dir = fixtures_root / connector_type.value
+    if not connector_dir.is_dir():
+        return ()
+
+    cases: list[FixtureCaseSpec] = []
+    root_expected = connector_dir / "expected.json"
+    if root_expected.is_file():
+        root_input = _find_fixture_input(connector_dir)
+        if root_input is not None:
+            cases.append(
+                FixtureCaseSpec(
+                    name=connector_type.value,
+                    input_path=root_input,
+                    expected_path=root_expected,
+                )
+            )
+
+    for sub in sorted(connector_dir.iterdir(), key=lambda p: p.name):
+        if not sub.is_dir() or sub.name.startswith("."):
+            continue
+        sub_expected = sub / "expected.json"
+        if not sub_expected.is_file():
+            continue
+        sub_input = _find_fixture_input(sub)
+        if sub_input is not None:
+            cases.append(
+                FixtureCaseSpec(
+                    name=f"{connector_type.value}/{sub.name}",
+                    input_path=sub_input,
+                    expected_path=sub_expected,
+                )
+            )
+
+    return tuple(cases)
+
+
+def derive_fixture_base_url(connector_type: ConnectorType, source_url: str) -> str:
+    """Derive SourceConfig.base_url from a golden fixture manifest source_url."""
+    if connector_type == ConnectorType.DISCOURSE:
+        parsed = urlsplit(source_url)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+    return source_url
+
+
+def resolve_default_fixtures_dir(environ: Mapping[str, str] | None = None) -> Path:
+    """Resolve golden fixtures root from env var, local repo, or container image."""
+    env = os.environ if environ is None else environ
+    configured = env.get("FARAMIR_FIXTURES_DIR", "").strip()
+    if configured:
+        return Path(configured)
+    local_path = Path("tests/fixtures")
+    if local_path.is_dir():
+        return local_path
+    container_path = Path("/app/fixtures")
+    if container_path.is_dir():
+        return container_path
+    return local_path
+
+
+def _close_quietly(resource: object | None, name: str) -> None:
+    if resource is None:
+        return
+    close_fn = getattr(resource, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception as exc:
+            logger.warning("Error closing %s: %s", name, type(exc).__name__)
+
+
+@dataclass
+class AppContainer:
+    """Composition root container managing synchronous adapters and lifecycle."""
+
+    config: AppConfig
+    pool: ClosablePool
+    http_client: httpx.Client
+    webhook_client: httpx.Client | None
+    llm_client: httpx.Client | None
+    registry: ConnectorRegistry
+    mention_repo: MentionRepository
+    run_repo: RunRepository
+    checkpoint_repo: CheckpointRepository
+    selector_repo: SelectorRepository
+    quarantine_repo: QuarantineRepository
+    http_cache: HttpCache
+    fetcher: Fetcher
+    alert_sink: AlertSink
+    validator: DataContractValidator
+    fixture_runner: GoldenFixtureRunner
+    orchestrator: PipelineOrchestrator
+    healing_engine: SelfHealingEngine | None = None
+    replayer: QuarantineReplayer | None = None
+    llm_enabled: bool = False
+    _closed: bool = field(default=False, init=False, repr=False)
+
+    def __enter__(self) -> AppContainer:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Idempotently close all open HTTP clients and the database connection pool."""
+        if self._closed:
+            return
+        self._closed = True
+        _close_quietly(self.llm_client, "llm_client")
+        _close_quietly(self.webhook_client, "webhook_client")
+        _close_quietly(self.http_client, "http_client")
+        _close_quietly(self.pool, "pool")
+
+
+def build_container(
+    config: AppConfig,
+    *,
+    include_healing: bool = False,
+    enable_llm: bool = False,
+    environ: Mapping[str, str] | None = None,
+) -> AppContainer:
+    """Wire all synchronous ports and adapters with cleanup on partial-init error."""
+    pool: ClosablePool | None = None
+    http_client: httpx.Client | None = None
+    webhook_client: httpx.Client | None = None
+    llm_client: httpx.Client | None = None
+
+    try:
+        pool_max_size = max(5, len(config.sources) + 2)
+        pool = create_pool(config.database_url, min_size=1, max_size=pool_max_size)
+        http_client = httpx.Client(timeout=30.0)
+        if config.alert_webhook_url is not None:
+            webhook_client = httpx.Client(timeout=10.0)
+
+        registry = build_default_registry()
+        mention_repo = PostgresMentionRepository(pool)
+        run_repo = PostgresRunRepository(pool)
+        checkpoint_repo = PostgresCheckpointRepository(pool)
+        selector_repo = PostgresSelectorRepository(pool)
+        quarantine_repo = PostgresQuarantineRepository(pool)
+        http_cache = PostgresHttpCache(pool)
+
+        robots = ProtegoRobotsPolicy(http_client, user_agent=config.user_agent)
+        rate_limiter = DomainRateLimiter(
+            default_interval_seconds=config.default_rate_limit_seconds
+        )
+        fetcher = CompliantHttpFetcher(
+            http_client,
+            robots,
+            rate_limiter,
+            http_cache=http_cache,
+            user_agent=config.user_agent,
+        )
+
+        alert_sink: AlertSink
+        if config.alert_webhook_url is not None and webhook_client is not None:
+            alert_sink = WebhookAlertSink(
+                config.alert_webhook_url,
+                client=webhook_client,
+                payload_format=config.alert_webhook_format,
+            )
+        else:
+            alert_sink = LoggingAlertSink()
+
+        validator = DataContractValidator()
+        fixture_runner = GoldenFixtureRunner(validator=validator)
+        normalizer = MentionNormalizer()
+        deduplicator = TwoStageDeduplicator(mention_repo)
+        tagger = RuleBasedTagger(tuple(rule.to_tag_rule() for rule in config.tag_rules))
+        orchestrator = PipelineOrchestrator(
+            run_repo=run_repo,
+            mention_repo=mention_repo,
+            checkpoint_repo=checkpoint_repo,
+            quarantine_repo=quarantine_repo,
+            contract_validator=validator,
+            normalizer=normalizer,
+            deduplicator=deduplicator,
+            tagger=tagger,
+            alert_sink=alert_sink,
+        )
+
+        healing_engine: SelfHealingEngine | None = None
+        replayer: QuarantineReplayer | None = None
+        llm_enabled = False
+
+        if include_healing:
+            repairer: OpenAICompatibleRepairer | None = None
+            if enable_llm:
+                env = os.environ if environ is None else environ
+                llm_base_url = env.get("FARAMIR_LLM_BASE_URL", "").strip()
+                llm_model = env.get("FARAMIR_LLM_MODEL", "").strip()
+                llm_api_key = env.get("FARAMIR_LLM_API_KEY", "").strip() or None
+                if llm_base_url and llm_model:
+                    llm_client = httpx.Client(timeout=30.0)
+                    repairer = OpenAICompatibleRepairer(
+                        base_url=llm_base_url,
+                        model=llm_model,
+                        client=llm_client,
+                        api_key=llm_api_key,
+                    )
+                    llm_enabled = True
+
+            memory_replayer = SelectorMemoryReplayer(
+                selector_repo=selector_repo,
+                spec_loader=parse_selector_yaml,
+                validator=validator,
+                fixture_runner=fixture_runner,
+            )
+            healing_engine = SelfHealingEngine(
+                selector_repo=selector_repo,
+                quarantine_repo=quarantine_repo,
+                memory_replayer=memory_replayer,
+                spec_loader=parse_selector_yaml,
+                validator=validator,
+                fixture_runner=fixture_runner,
+                repairer=repairer,
+            )
+            replayer = QuarantineReplayer(
+                mention_repo=mention_repo,
+                quarantine_repo=quarantine_repo,
+                validator=validator,
+                normalizer=normalizer,
+                deduplicator=deduplicator,
+                tagger=tagger,
+                keyword_matcher=matches_source_keywords,
+            )
+
+        return AppContainer(
+            config=config,
+            pool=pool,
+            http_client=http_client,
+            webhook_client=webhook_client,
+            llm_client=llm_client,
+            registry=registry,
+            mention_repo=mention_repo,
+            run_repo=run_repo,
+            checkpoint_repo=checkpoint_repo,
+            selector_repo=selector_repo,
+            quarantine_repo=quarantine_repo,
+            http_cache=http_cache,
+            fetcher=fetcher,
+            alert_sink=alert_sink,
+            validator=validator,
+            fixture_runner=fixture_runner,
+            orchestrator=orchestrator,
+            healing_engine=healing_engine,
+            replayer=replayer,
+            llm_enabled=llm_enabled,
+        )
+    except Exception:
+        _close_quietly(llm_client, "llm_client")
+        _close_quietly(webhook_client, "webhook_client")
+        _close_quietly(http_client, "http_client")
+        _close_quietly(pool, "pool")
+        raise
+
+
+def seed_source_selectors(
+    container: AppContainer,
+    *,
+    force_activate: bool = False,
+) -> dict[str, SelectorVersionRecord]:
+    """Idempotently seed every configured source's selector YAML into selector_versions."""
+    seeded: dict[str, SelectorVersionRecord] = {}
+    for source in container.config.sources:
+        selector_config, spec_yaml, _ = resolve_source_specs(source, container.registry)
+        record = SelectorVersionRecord.from_spec(
+            source_id=source.source_id,
+            spec=selector_config,
+            spec_yaml=spec_yaml,
+            created_by=SelectorOrigin.GIT_SEED,
+        )
+        seeded[source.source_id] = container.selector_repo.seed_from_yaml(
+            record,
+            force_activate=force_activate,
+        )
+    return seeded
+
+
+def run_single_source(container: AppContainer, source: SourceConfig) -> ScrapeRun:
+    """Execute one scrape run using the freshest active selector version from DB."""
+    selector_config, spec_yaml, contract = resolve_source_specs(source, container.registry)
+    active_record = container.selector_repo.get_active(source.source_id)
+    if active_record is None:
+        seed_record = SelectorVersionRecord.from_spec(
+            source_id=source.source_id,
+            spec=selector_config,
+            spec_yaml=spec_yaml,
+            created_by=SelectorOrigin.GIT_SEED,
+        )
+        active_record = container.selector_repo.seed_from_yaml(seed_record)
+
+    active_spec = parse_selector_yaml(active_record.spec_yaml)
+    selector_version = format_selector_version(active_record)
+    effective_spec = active_spec.model_copy(update={"version": selector_version})
+    connector = container.registry.create(source.connector_type, container.fetcher)
+    return container.orchestrator.run_source(
+        source=source,
+        connector=connector,
+        selector_config=effective_spec,
+        selector_version=selector_version,
+        contract=contract,
+    )
+
+
+def run_configured_sources(
+    container: AppContainer,
+    *,
+    source_id: str | None = None,
+) -> tuple[ScrapeRun, ...]:
+    """Seed selectors once and execute all enabled configured sources (or one source_id)."""
+    seed_source_selectors(container)
+    if source_id is not None:
+        matched = next(
+            (src for src in container.config.sources if src.source_id == source_id),
+            None,
+        )
+        if matched is None:
+            raise ValueError(f"Unknown source_id: {source_id}")
+        targets: tuple[SourceConfig, ...] = (matched,)
+    else:
+        targets = tuple(
+            src for src in container.config.sources if bool(getattr(src, "enabled", True))
+        )
+
+    return tuple(run_single_source(container, source) for source in targets)
