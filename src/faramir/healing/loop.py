@@ -268,7 +268,11 @@ class SelfHealingEngine:
                     best_draft = (len(verify_errors), candidate_spec, proposed_yaml, verify_errors)
                 if not fixture_cases:
                     break
-                msg = "; ".join(verify_errors) or "Golden fixture verification failed"
+                details = "; ".join(verify_errors) or "Golden fixture verification failed"
+                msg = (
+                    "Legacy golden fixtures failed; keep previous selectors alongside new ones "
+                    f"(CSS comma union or field expr fallbacks): {details}"
+                )
                 prior_feedback.append(_feedback_violation(attempt, "golden_fixture_failed", msg))
                 continue
 

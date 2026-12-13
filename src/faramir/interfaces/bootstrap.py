@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -169,6 +170,32 @@ def resolve_default_fixtures_dir(environ: Mapping[str, str] | None = None) -> Pa
     return local_path
 
 
+def _parse_positive_int_env(env: Mapping[str, str], name: str, default: int) -> int:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if value < 1:
+        raise ValueError(f"{name} must be >= 1")
+    return value
+
+
+def _parse_positive_float_env(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive number") from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{name} must be > 0")
+    return value
+
+
 def _close_quietly(resource: object | None, name: str) -> None:
     if resource is None:
         return
@@ -307,12 +334,24 @@ def build_container(
                 llm_model = env.get("FARAMIR_LLM_MODEL", "").strip()
                 llm_api_key = env.get("FARAMIR_LLM_API_KEY", "").strip() or None
                 if llm_base_url and llm_model:
-                    llm_client = httpx.Client(timeout=30.0)
+                    llm_max_tokens = _parse_positive_int_env(
+                        env, "FARAMIR_LLM_MAX_TOKENS", 8192
+                    )
+                    llm_timeout_seconds = _parse_positive_float_env(
+                        env, "FARAMIR_LLM_TIMEOUT_SECONDS", 90.0
+                    )
+                    llm_reasoning_effort = (
+                        env.get("FARAMIR_LLM_REASONING_EFFORT", "").strip() or None
+                    )
+                    llm_client = httpx.Client(timeout=llm_timeout_seconds)
                     repairer = OpenAICompatibleRepairer(
                         base_url=llm_base_url,
                         model=llm_model,
                         client=llm_client,
                         api_key=llm_api_key,
+                        max_tokens=llm_max_tokens,
+                        timeout_seconds=llm_timeout_seconds,
+                        reasoning_effort=llm_reasoning_effort,
                     )
                     llm_enabled = True
 

@@ -35,6 +35,7 @@ from faramir.harness.validator import DataContractValidator
 from faramir.healing.loop import HealOutcome
 from faramir.healing.replay import ReplayOutcome
 from faramir.infrastructure.config import AppConfig, load_app_config, load_selector_config
+from faramir.infrastructure.llm import OpenAICompatibleRepairer
 from faramir.interfaces import bootstrap as bootstrap_mod
 from faramir.interfaces import cli as cli_mod
 from faramir.interfaces.bootstrap import (
@@ -385,6 +386,87 @@ def test_bootstrap_container_lifecycle_zero_llm_default_and_opt_in_llm(
     with pytest.raises(RuntimeError, match="registry boom"):
         build_container(cfg)
     assert created_pools[-1].closed is True
+
+
+def test_bootstrap_parses_llm_thinking_env_vars_and_validates_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _, cfg = _sample_config(tmp_path)
+    created_pools: list[_FakePool] = []
+    captured_repairer_kwargs: list[dict[str, Any]] = []
+    real_repairer_cls = OpenAICompatibleRepairer
+
+    def _fake_create_pool(
+        database_url: str,
+        *,
+        min_size: int = 1,
+        max_size: int = 5,
+        timeout: float = 15.0,
+    ) -> _FakePool:
+        pool = _FakePool()
+        created_pools.append(pool)
+        return pool
+
+    def _spy_repairer(*args: Any, **kwargs: Any) -> Any:
+        captured_repairer_kwargs.append(dict(kwargs))
+        return real_repairer_cls(*args, **kwargs)
+
+    monkeypatch.setattr(bootstrap_mod, "create_pool", _fake_create_pool)
+    monkeypatch.setattr(bootstrap_mod, "OpenAICompatibleRepairer", _spy_repairer)
+
+    base_env = {
+        "FARAMIR_LLM_BASE_URL": "https://api.example.test/v1",
+        "FARAMIR_LLM_MODEL": "gemini-3.8-flash",
+    }
+
+    # Defaults when optional env vars are omitted or blank
+    with build_container(
+        cfg,
+        include_healing=True,
+        enable_llm=True,
+        environ={**base_env, "FARAMIR_LLM_REASONING_EFFORT": "   "},
+    ) as c_default:
+        assert c_default.llm_enabled is True
+        assert c_default.llm_client is not None
+        assert c_default.llm_client.timeout.read == 90.0
+    assert captured_repairer_kwargs[-1]["max_tokens"] == 8192
+    assert captured_repairer_kwargs[-1]["timeout_seconds"] == 90.0
+    assert captured_repairer_kwargs[-1]["reasoning_effort"] is None
+
+    # Explicit overrides parsed and forwarded to both httpx.Client and repairer
+    with build_container(
+        cfg,
+        include_healing=True,
+        enable_llm=True,
+        environ={
+            **base_env,
+            "FARAMIR_LLM_MAX_TOKENS": "16384",
+            "FARAMIR_LLM_TIMEOUT_SECONDS": "120.5",
+            "FARAMIR_LLM_REASONING_EFFORT": " medium ",
+        },
+    ) as c_custom:
+        assert c_custom.llm_enabled is True
+        assert c_custom.llm_client is not None
+        assert c_custom.llm_client.timeout.read == 120.5
+    assert captured_repairer_kwargs[-1]["max_tokens"] == 16384
+    assert captured_repairer_kwargs[-1]["timeout_seconds"] == 120.5
+    assert captured_repairer_kwargs[-1]["reasoning_effort"] == "medium"
+
+    # Invalid values raise ValueError and close pool cleanly
+    for bad_env in (
+        {**base_env, "FARAMIR_LLM_MAX_TOKENS": "not-an-int"},
+        {**base_env, "FARAMIR_LLM_MAX_TOKENS": "0"},
+        {**base_env, "FARAMIR_LLM_MAX_TOKENS": "-10"},
+        {**base_env, "FARAMIR_LLM_TIMEOUT_SECONDS": "not-a-float"},
+        {**base_env, "FARAMIR_LLM_TIMEOUT_SECONDS": "0"},
+        {**base_env, "FARAMIR_LLM_TIMEOUT_SECONDS": "-5.0"},
+        {**base_env, "FARAMIR_LLM_TIMEOUT_SECONDS": "nan"},
+        {**base_env, "FARAMIR_LLM_TIMEOUT_SECONDS": "inf"},
+    ):
+        with pytest.raises(ValueError):
+            build_container(cfg, include_healing=True, enable_llm=True, environ=bad_env)
+        assert created_pools[-1].closed is True
 
 
 def test_fixture_helpers_discourse_origin_and_env_override(tmp_path: Path) -> None:

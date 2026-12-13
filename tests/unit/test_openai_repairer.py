@@ -103,6 +103,10 @@ def test_protocol_compliance_and_init_validation() -> None:
         OpenAICompatibleRepairer("https://api.example.com/v1", "m", client, temperature=-0.1)
     with pytest.raises(ValueError, match="timeout_seconds"):
         OpenAICompatibleRepairer("https://api.example.com/v1", "m", client, timeout_seconds=0.0)
+    with pytest.raises(ValueError, match="reasoning_effort"):
+        OpenAICompatibleRepairer("https://api.example.com/v1", "m", client, reasoning_effort="")
+    with pytest.raises(ValueError, match="reasoning_effort"):
+        OpenAICompatibleRepairer("https://api.example.com/v1", "m", client, reasoning_effort="   ")
 
 
 @pytest.mark.parametrize(
@@ -185,6 +189,9 @@ def test_request_payload_yaml_auth_header_timeout_and_dom_truncation() -> None:
     user_msg = body["messages"][1]["content"]
     assert "untrusted" in system_msg.lower()
     assert "css:" in system_msg and "xpath:" in system_msg and "json:" in system_msg
+    assert "backward compatibility" in system_msg.lower()
+    assert "comma union" in system_msg.lower()
+    assert "'expr' list" in system_msg
 
     # Verify current_spec is serialized as valid YAML inside user prompt
     yaml_start = user_msg.index("```yaml\n") + len("```yaml\n")
@@ -288,3 +295,70 @@ def test_error_and_malformed_responses_return_none_and_never_leak_api_key(
 
     assert result is None
     assert secret_key not in caplog.text
+
+
+def test_thinking_model_defaults_reasoning_effort_and_finish_reason_logging(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    captured: list[httpx.Request] = []
+    secret_key = "sk-thinking-secret-777"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return _chat_response(
+            json.dumps({"proposed_yaml": PROPOSED_YAML, "rationale": "Repaired cleanly"})
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    default_repairer = OpenAICompatibleRepairer(
+        base_url="https://api.example.com/v1",
+        model="gemini-3.8-flash",
+        client=client,
+        api_key=secret_key,
+    )
+    assert default_repairer.propose_repair(_report(), _current_spec()) is not None
+
+    default_req = captured[0]
+    default_body = json.loads(default_req.content.decode("utf-8"))
+    assert default_body["max_tokens"] == 8192
+    assert default_req.extensions["timeout"]["read"] == 90.0
+    assert "reasoning_effort" not in default_body
+
+    effort_repairer = OpenAICompatibleRepairer(
+        base_url="https://api.example.com/v1",
+        model="gemini-3.8-flash",
+        client=client,
+        reasoning_effort="  low  ",
+    )
+    assert effort_repairer.propose_repair(_report(), _current_spec()) is not None
+    effort_body = json.loads(captured[1].content.decode("utf-8"))
+    assert effort_body["reasoning_effort"] == "low"
+
+    # finish_reason="length" logged cleanly on both empty and truncated non-JSON content
+    for choice_content in (None, "", '{"proposed_yaml": "truncated'):
+        caplog.clear()
+        caplog.set_level(logging.WARNING)
+        trunc_client = httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req, c=choice_content: httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "finish_reason": "length",
+                                "message": {"role": "assistant", "content": c},
+                            }
+                        ]
+                    },
+                )
+            )
+        )
+        trunc_repairer = OpenAICompatibleRepairer(
+            base_url="https://api.example.com/v1",
+            model="gemini-3.8-flash",
+            client=trunc_client,
+            api_key=secret_key,
+        )
+        assert trunc_repairer.propose_repair(_report(), _current_spec()) is None
+        assert "finish_reason=length" in caplog.text
+        assert secret_key not in caplog.text

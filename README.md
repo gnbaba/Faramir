@@ -71,6 +71,9 @@ faramir run --config config.yaml
 | `FARAMIR_LLM_BASE_URL` | Opt-in only | OpenAI-compatible API base URL used only by `faramir heal --use-llm`. |
 | `FARAMIR_LLM_MODEL` | Opt-in only | Model identifier used only by `faramir heal --use-llm`. |
 | `FARAMIR_LLM_API_KEY` | Opt-in only | Optional bearer token for the LLM endpoint. |
+| `FARAMIR_LLM_MAX_TOKENS` | Opt-in only | Optional max completion tokens for `faramir heal --use-llm` (positive integer, default `8192`). |
+| `FARAMIR_LLM_TIMEOUT_SECONDS` | Opt-in only | Optional HTTP timeout in seconds for `faramir heal --use-llm` (positive number, default `90.0`). |
+| `FARAMIR_LLM_REASONING_EFFORT` | Opt-in only | Optional `reasoning_effort` value passed to thinking-capable endpoints (omitted when unset or blank). |
 
 ## Adding a Connector (OCP)
 

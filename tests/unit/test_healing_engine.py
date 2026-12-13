@@ -726,8 +726,13 @@ def test_case_b_fixture_failure_feedback_and_fewest_error_tie_break(tmp_path: Pa
     assert selector_repo.saved_calls[-1][1] is False
     assert quarantine_repo.resolved == []
     # Attempt 2 received explicit golden fixture failure feedback from Attempt 1
-    assert any(v.rule_name == "golden_fixture_failed" for v in repairer.reports[1].violations)
-    assert any("fixture[case1]" in v.message for v in repairer.reports[1].violations)
+    golden_msgs = [
+        v.message for v in repairer.reports[1].violations if v.rule_name == "golden_fixture_failed"
+    ]
+    assert len(golden_msgs) == 1
+    assert "fixture[case1]" in golden_msgs[0]
+    assert "legacy golden fixtures failed" in golden_msgs[0].lower()
+    assert "keep previous selectors alongside new ones" in golden_msgs[0].lower()
 
 
 def test_precondition_status_and_truncation_guards() -> None:

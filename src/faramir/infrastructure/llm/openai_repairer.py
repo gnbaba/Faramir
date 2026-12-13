@@ -34,7 +34,13 @@ _SYSTEM_PROMPT = (
     "2. Never increase pagination.max_pages above the current value.\n"
     "3. Every selector expression (item_selector, fields.*.expr, pagination.next_selector) MUST "
     "start with an explicit prefix: 'css:', 'xpath:', or 'json:'.\n"
-    "4. Return ONLY a single JSON object with string keys 'proposed_yaml' and 'rationale'."
+    "4. Preserve backward compatibility with the current selectors so both the quarantined DOM "
+    "and legacy golden fixtures continue to match: for CSS item_selector changes, combine old "
+    "and new selectors with a CSS comma union (e.g., 'css:article.review-card, "
+    "section.customer-review') instead of deleting the old selector; for changed fields, keep "
+    "existing selectors alongside new selectors via CSS comma union or additional fallback "
+    "entries in the field's 'expr' list (do not add unknown YAML keys).\n"
+    "5. Return ONLY a single JSON object with string keys 'proposed_yaml' and 'rationale'."
 )
 
 
@@ -119,9 +125,10 @@ class OpenAICompatibleRepairer:
         model: str,
         client: httpx.Client,
         api_key: str | None = None,
-        max_tokens: int = 1500,
+        max_tokens: int = 8192,
         temperature: float = 0.0,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 90.0,
+        reasoning_effort: str | None = None,
     ) -> None:
         self._endpoint = _normalize_endpoint(base_url)
         cleaned_model = model.strip()
@@ -141,6 +148,11 @@ class OpenAICompatibleRepairer:
             or timeout_seconds <= 0.0
         ):
             raise ValueError("timeout_seconds must be > 0")
+        cleaned_reasoning_effort: str | None = None
+        if reasoning_effort is not None:
+            cleaned_reasoning_effort = reasoning_effort.strip()
+            if not cleaned_reasoning_effort:
+                raise ValueError("reasoning_effort must not be blank")
 
         self._model = cleaned_model
         self._client = client
@@ -148,6 +160,7 @@ class OpenAICompatibleRepairer:
         self._max_tokens = max_tokens
         self._temperature = float(temperature)
         self._timeout_seconds = float(timeout_seconds)
+        self._reasoning_effort = cleaned_reasoning_effort
 
     def propose_repair(
         self,
@@ -173,6 +186,8 @@ class OpenAICompatibleRepairer:
             "max_tokens": self._max_tokens,
             "temperature": self._temperature,
         }
+        if self._reasoning_effort is not None:
+            payload["reasoning_effort"] = self._reasoning_effort
 
         try:
             response = self._client.post(
@@ -218,16 +233,26 @@ class OpenAICompatibleRepairer:
         first_choice = choices[0]
         if not isinstance(first_choice, dict):
             return None
+        finish_reason = first_choice.get("finish_reason")
         message = first_choice.get("message")
         if not isinstance(message, dict):
             return None
         content = message.get("content")
         if not isinstance(content, str) or not content.strip():
+            logger.warning(
+                "LLM repair returned empty content for %s (finish_reason=%s)",
+                source_id,
+                finish_reason,
+            )
             return None
 
         parsed = _extract_json_object(content)
         if parsed is None:
-            logger.warning("LLM repair content did not contain a JSON object for %s", source_id)
+            logger.warning(
+                "LLM repair content did not contain a JSON object for %s (finish_reason=%s)",
+                source_id,
+                finish_reason,
+            )
             return None
 
         raw_yaml = parsed.get("proposed_yaml")
