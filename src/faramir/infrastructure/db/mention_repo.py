@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
 from psycopg.types.json import Jsonb
@@ -54,6 +55,36 @@ ON CONFLICT (source_id, external_id) DO UPDATE SET
         ELSE mentions.updated_at
     END
 """
+
+
+_SELECT_MENTION_COLS = (
+    "source_id, external_id, canonical_url, thread_id, author_handle, "
+    "published_at, fetched_at, title, body, rating, tags, content_hash, "
+    "simhash, near_dup_cluster_id, selector_version, raw_meta"
+)
+
+
+def _row_to_mention(row: tuple[Any, ...]) -> Mention:
+    raw_tags = row[10] or ()
+    raw_meta = row[15]
+    return Mention(
+        source_id=str(row[0]),
+        external_id=str(row[1]),
+        canonical_url=str(row[2]),
+        thread_id=str(row[3]) if row[3] is not None else None,
+        author_handle=str(row[4]) if row[4] is not None else None,
+        published_at=row[5],
+        fetched_at=row[6],
+        title=str(row[7]) if row[7] is not None else None,
+        body=str(row[8]),
+        rating=float(row[9]) if row[9] is not None else None,
+        tags=tuple(str(tag) for tag in raw_tags),
+        content_hash=str(row[11]).strip(),
+        simhash=from_pg_bigint(int(row[12])),
+        near_dup_cluster_id=str(row[13]) if row[13] is not None else None,
+        selector_version=str(row[14]),
+        raw_meta=dict(raw_meta) if raw_meta is not None else {},
+    )
 
 
 class PostgresMentionRepository:
@@ -136,3 +167,35 @@ class PostgresMentionRepository:
             )
             for row in rows
         )
+
+    def list_mentions(
+        self,
+        *,
+        source_id: str | None = None,
+        since: datetime | None = None,
+        limit: int = 10_000,
+    ) -> Sequence[Mention]:
+        """Return persisted mentions filtered by optional source_id and fetched_at cutoff."""
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+
+        conditions: list[str] = []
+        params: list[Any] = []
+        if source_id is not None:
+            conditions.append("source_id = %s")
+            params.append(source_id)
+        if since is not None:
+            conditions.append("fetched_at >= %s")
+            params.append(ensure_utc(since))
+        params.append(limit)
+
+        where_clause = f"WHERE {' AND '.join(conditions)} " if conditions else ""
+        sql = (
+            f"SELECT {_SELECT_MENTION_COLS} FROM mentions "
+            f"{where_clause}"
+            "ORDER BY published_at DESC NULLS LAST, id DESC LIMIT %s"
+        )
+        with self._pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            rows = cur.fetchall()
+        return tuple(_row_to_mention(row) for row in rows)

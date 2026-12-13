@@ -20,14 +20,14 @@ INSERT INTO quarantined_batches ({_SELECT_COLS})
 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
 
-_LIST_PENDING_ALL_SQL = (
+_LIST_BY_STATUS_ALL_SQL = (
     f"SELECT {_SELECT_COLS} FROM quarantined_batches "
-    "WHERE status = 'pending_review' ORDER BY created_at DESC"
+    "WHERE status = %s ORDER BY created_at DESC"
 )
 
-_LIST_PENDING_BY_SOURCE_SQL = (
+_LIST_BY_STATUS_BY_SOURCE_SQL = (
     f"SELECT {_SELECT_COLS} FROM quarantined_batches "
-    "WHERE status = 'pending_review' AND source_id = %s ORDER BY created_at DESC"
+    "WHERE status = %s AND source_id = %s ORDER BY created_at DESC"
 )
 
 
@@ -83,11 +83,19 @@ class PostgresQuarantineRepository:
 
     def list_pending(self, source_id: str | None = None) -> Sequence[QuarantinedBatch]:
         """Return pending-review quarantined batches, optionally filtered by source_id."""
+        return self.list_by_status(QuarantineStatus.PENDING_REVIEW, source_id=source_id)
+
+    def list_by_status(
+        self,
+        status: QuarantineStatus,
+        source_id: str | None = None,
+    ) -> Sequence[QuarantinedBatch]:
+        """Return quarantined batches matching status, optionally filtered by source_id."""
         with self._pool.connection() as conn, conn.cursor() as cur:
             if source_id is None:
-                cur.execute(_LIST_PENDING_ALL_SQL)
+                cur.execute(_LIST_BY_STATUS_ALL_SQL, (status.value,))
             else:
-                cur.execute(_LIST_PENDING_BY_SOURCE_SQL, (source_id,))
+                cur.execute(_LIST_BY_STATUS_BY_SOURCE_SQL, (status.value, source_id))
             rows = cur.fetchall()
         return tuple(_row_to_batch(row) for row in rows)
 

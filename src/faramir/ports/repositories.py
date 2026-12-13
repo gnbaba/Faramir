@@ -26,11 +26,21 @@ class MentionRepository(Protocol):
         ...
 
     def find_existing_urls(self, urls: Sequence[str]) -> Mapping[str, tuple[str, str]]:
-        """Map known canonical URLs to (content_hash, external_id)."""
+        """Map known canonical URLs to (source_id, external_id)."""
         ...
 
     def find_recent_simhashes(self, since: datetime) -> Sequence[SimHashCandidate]:
         """Return SimHash candidates fetched since the given UTC timestamp."""
+        ...
+
+    def list_mentions(
+        self,
+        *,
+        source_id: str | None = None,
+        since: datetime | None = None,
+        limit: int = 10_000,
+    ) -> Sequence[Mention]:
+        """Return persisted mentions filtered by optional source_id and fetched_at cutoff."""
         ...
 
 
@@ -105,6 +115,14 @@ class QuarantineRepository(Protocol):
 
     def list_pending(self, source_id: str | None = None) -> Sequence[QuarantinedBatch]:
         """Return pending-review quarantined batches, optionally filtered by source_id."""
+        ...
+
+    def list_by_status(
+        self,
+        status: QuarantineStatus,
+        source_id: str | None = None,
+    ) -> Sequence[QuarantinedBatch]:
+        """Return quarantined batches matching status, optionally filtered by source_id."""
         ...
 
     def mark_resolved(self, batch_id: UUID, status: QuarantineStatus) -> None:
