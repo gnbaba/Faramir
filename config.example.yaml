@@ -1,0 +1,71 @@
+# Faramir example configuration
+# Copy to config.yaml and set DATABASE_URL in your environment before running.
+
+database_url: "${DATABASE_URL}"
+schedule_interval_minutes: 360
+
+# Optional webhook alerting (supported formats: generic, slack, discord)
+# alert_webhook_url: "${ALERT_WEBHOOK_URL}"
+# alert_webhook_format: "generic"
+
+user_agent: "FaramirBot/0.1 (+https://example.org/faramir)"
+default_rate_limit_seconds: 1.0
+health_host: "127.0.0.1"
+health_port: 8080
+
+# Deterministic keyword/regex enrichment rules (zero LLM calls)
+tag_rules:
+  - tag: bug_report
+    keywords:
+      - "bug"
+      - "regression"
+      - "crash"
+    patterns:
+      - "\\b(500|502|503)\\s+error\\b"
+  - tag: pricing
+    keywords:
+      - "pricing"
+      - "expensive"
+      - "billing"
+    patterns:
+      - "\\$\\d+(/mo|/month)?"
+  - tag: competitor
+    keywords:
+      - "alternative"
+      - "switched to"
+      - "migration"
+
+# Configured public ingestion sources (all 4 launch connectors)
+sources:
+  - source_id: discourse-community
+    connector_type: discourse
+    base_url: "https://meta.discourse.org"
+    keywords:
+      - "postgres"
+      - "webhook"
+    require_keyword_match: false
+
+  - source_id: hn-search
+    connector_type: hacker_news
+    base_url: "https://hn.algolia.com/api/v1/search_by_date"
+    keywords:
+      - "postgresql"
+      - "scraper"
+    require_keyword_match: false
+    extra_params:
+      tags: "story,comment"
+
+  - source_id: engineering-rss
+    connector_type: rss_atom
+    base_url: "https://blog.example.com/feed.xml"
+    keywords:
+      - "release"
+      - "outage"
+    require_keyword_match: false
+
+  - source_id: product-directory
+    connector_type: static_html
+    base_url: "https://reviews.example.com/directory"
+    keywords:
+      - "reliability"
+    require_keyword_match: false

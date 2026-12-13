@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-faramir}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-faramir}
+      POSTGRES_DB: ${POSTGRES_DB:-faramir}
+    volumes:
+      - faramir_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-faramir} -d ${POSTGRES_DB:-faramir}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  faramir:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-faramir}:${POSTGRES_PASSWORD:-faramir}@postgres:5432/${POSTGRES_DB:-faramir}
+      FARAMIR_FIXTURES_DIR: /app/fixtures
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+    volumes:
+      - ${FARAMIR_CONFIG_FILE:-./config.example.yaml}:/app/config.yaml:ro
+    ports:
+      - "8080:8080"
+    command:
+      - sh
+      - -c
+      - "faramir migrate --config /app/config.yaml --migrations-dir /app/migrations && exec faramir schedule --config /app/config.yaml --health-host 0.0.0.0 --health-port 8080"
+
+volumes:
+  faramir_pgdata:
