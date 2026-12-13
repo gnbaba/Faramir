@@ -9,6 +9,7 @@ from psycopg.types.json import Jsonb
 
 from faramir.domain import Mention, SimHashCandidate, ensure_utc, from_pg_bigint, to_pg_bigint
 from faramir.infrastructure.db.pool import ConnectionPoolLike
+from faramir.infrastructure.db.sanitize import strip_nul_json, strip_nul_required, strip_nul_str
 
 _UPSERT_MENTION_SQL = """
 INSERT INTO mentions (
@@ -104,23 +105,23 @@ class PostgresMentionRepository:
 
         rows = [
             (
-                m.source_id,
-                m.external_id,
-                m.canonical_url,
-                m.thread_id,
-                m.author_handle,
+                strip_nul_required(m.source_id),
+                strip_nul_required(m.external_id),
+                strip_nul_required(m.canonical_url),
+                strip_nul_str(m.thread_id),
+                strip_nul_str(m.author_handle),
                 m.published_at,
                 m.fetched_at,
-                m.title,
-                m.body,
+                strip_nul_str(m.title),
+                strip_nul_required(m.body),
                 m.rating,
-                list(m.tags),
-                m.content_hash,
+                [strip_nul_required(tag) for tag in m.tags],
+                strip_nul_required(m.content_hash),
                 to_pg_bigint(m.simhash),
-                m.near_dup_cluster_id,
-                m.selector_version,
+                strip_nul_str(m.near_dup_cluster_id),
+                strip_nul_required(m.selector_version),
                 run_id,
-                Jsonb(m.raw_meta),
+                Jsonb(strip_nul_json(m.raw_meta)),
             )
             for m in deduped.values()
         ]

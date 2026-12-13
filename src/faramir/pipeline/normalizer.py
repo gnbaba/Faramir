@@ -3,7 +3,8 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from faramir.domain.models import (
@@ -40,8 +41,32 @@ def _is_tracking_param(key: str) -> bool:
 def _clean_optional(value: str | None) -> str | None:
     if value is None:
         return None
-    cleaned = value.strip()
+    cleaned = value.replace("\x00", "").strip()
     return cleaned or None
+
+
+def _strip_nul_json_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, Mapping):
+        result: dict[Any, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or "\x00" not in key:
+                result[key] = _strip_nul_json_value(item)
+        for key, item in value.items():
+            if isinstance(key, str) and "\x00" in key:
+                clean_key = key.replace("\x00", "")
+                if clean_key not in result:
+                    result[clean_key] = _strip_nul_json_value(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_strip_nul_json_value(item) for item in value]
+    return value
+
+
+def _sanitize_raw_meta(raw_meta: Mapping[str, Any]) -> dict[str, Any]:
+    cleaned: dict[str, Any] = _strip_nul_json_value(raw_meta)
+    return cleaned
 
 
 def _is_valid_rating(rating: float | None) -> bool:
@@ -94,8 +119,8 @@ def canonicalize_url(raw_url: str) -> str | None:
 
 
 def normalize_text(text: str) -> str:
-    """Collapse internal whitespace runs and strip outer whitespace."""
-    return " ".join(text.split())
+    """Strip NUL bytes, collapse internal whitespace runs, and strip outer whitespace."""
+    return " ".join(text.replace("\x00", "").split())
 
 
 def compute_content_hash(title: str | None, body: str) -> str:
@@ -130,7 +155,8 @@ def hamming_distance(a: int, b: int) -> int:
 
 
 def _normalize_single(raw: RawMention, source: SourceConfig) -> tuple[Mention | None, str | None]:
-    if raw.external_id is None or not raw.external_id.strip():
+    external_id = raw.external_id.replace("\x00", "").strip() if raw.external_id is not None else ""
+    if not external_id:
         return None, "missing_external_id"
     if raw.canonical_url is None or not raw.canonical_url.strip():
         return None, "missing_canonical_url"
@@ -150,7 +176,7 @@ def _normalize_single(raw: RawMention, source: SourceConfig) -> tuple[Mention | 
     title = cleaned_title or None
     mention = Mention(
         source_id=source.source_id,
-        external_id=raw.external_id.strip(),
+        external_id=external_id,
         canonical_url=canonical_url,
         thread_id=_clean_optional(raw.thread_id),
         author_handle=_clean_optional(raw.author_handle),
@@ -162,7 +188,7 @@ def _normalize_single(raw: RawMention, source: SourceConfig) -> tuple[Mention | 
         content_hash=compute_content_hash(title, body),
         simhash=compute_simhash(f"{title or ''} {body}"),
         selector_version=raw.selector_version,
-        raw_meta=dict(raw.raw_meta),
+        raw_meta=_sanitize_raw_meta(raw.raw_meta),
     )
     return mention, None
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from faramir.domain import SourceCheckpoint
 from faramir.infrastructure.db.pool import ConnectionPoolLike
+from faramir.infrastructure.db.sanitize import strip_nul_required, strip_nul_str
 
 _UPSERT_CHECKPOINT_SQL = """
 INSERT INTO source_checkpoints (source_id, cursor, last_published_at, updated_at)
@@ -42,8 +43,8 @@ class PostgresCheckpointRepository:
     def save(self, checkpoint: SourceCheckpoint) -> None:
         """Persist or update a source checkpoint."""
         params = (
-            checkpoint.source_id,
-            checkpoint.cursor,
+            strip_nul_required(checkpoint.source_id),
+            strip_nul_str(checkpoint.cursor),
             checkpoint.last_published_at,
             checkpoint.updated_at,
         )

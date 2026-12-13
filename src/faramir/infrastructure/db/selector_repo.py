@@ -67,6 +67,11 @@ RETURNING {_SELECT_COLS}
 """
 
 
+def _validate_no_nul_bytes(record: SelectorVersionRecord) -> None:
+    if any("\x00" in field for field in (record.source_id, record.version, record.spec_yaml)):
+        raise ValueError("selector_versions fields cannot contain NUL bytes")
+
+
 def _row_to_record(row: tuple[Any, ...]) -> SelectorVersionRecord:
     return SelectorVersionRecord(
         source_id=str(row[0]),
@@ -199,6 +204,7 @@ class PostgresSelectorRepository:
         force_activate: bool = False,
     ) -> SelectorVersionRecord:
         """Insert a git-seeded selector version idempotently, protecting self-healed specs."""
+        _validate_no_nul_bytes(record)
         with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             cur.execute(
                 "SELECT pg_advisory_xact_lock(hashtext(%s))",
@@ -222,6 +228,7 @@ class PostgresSelectorRepository:
         activate: bool = False,
     ) -> SelectorVersionRecord:
         """Persist a selector version and optionally promote it to active."""
+        _validate_no_nul_bytes(record)
         with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             cur.execute(
                 "SELECT pg_advisory_xact_lock(hashtext(%s))",

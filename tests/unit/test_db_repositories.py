@@ -40,6 +40,11 @@ from faramir.infrastructure.db import (
     create_pool,
     run_migrations,
 )
+from faramir.infrastructure.db.sanitize import (
+    strip_nul_json,
+    strip_nul_required,
+    strip_nul_str,
+)
 from faramir.ports import (
     CheckpointRepository,
     HttpCache,
@@ -759,3 +764,158 @@ def test_quarantine_repo_serialization_list_and_resolve() -> None:
 
     with pytest.raises(ValueError):
         repo.mark_resolved(batch_id, QuarantineStatus.PENDING_REVIEW)
+
+
+def test_sanitize_nul_helpers_collision_priority_and_non_string_keys() -> None:
+    assert strip_nul_required("a\x00b") == "ab"
+    assert strip_nul_str("a\x00b") == "ab"
+    assert strip_nul_str(None) is None
+
+    assert strip_nul_json({"foo": "good", "foo\x00": "evil"}) == {"foo": "good"}
+    assert strip_nul_json({"foo\x00": "evil", "foo": "good"}) == {"foo": "good"}
+    assert strip_nul_json(
+        {
+            1: "a\x00b",
+            "k\x00": ["x\x00y", ("z\x00", 2, True, None)],
+            "nested": {"inner\x00": "bad", "inner": "clean\x00val"},
+        }
+    ) == {
+        1: "ab",
+        "k": ["xy", ["z", 2, True, None]],
+        "nested": {"inner": "cleanval"},
+    }
+
+
+def test_non_selector_repositories_strip_nul_bytes_before_cursor_execution() -> None:
+    now = datetime(2026, 2, 1, 12, 0, tzinfo=UTC)
+    pool = FakePool()
+    mention_repo = PostgresMentionRepository(pool)
+    quarantine_repo = PostgresQuarantineRepository(pool)
+    run_repo = PostgresRunRepository(pool)
+    cp_repo = PostgresCheckpointRepository(pool)
+    cache_repo = PostgresHttpCache(pool)
+
+    # 1. MentionRepository
+    tainted_mention = _make_mention(
+        external_id="ext-1",
+        body="hello\x00world",
+        near_dup_cluster_id="cluster\x00-1",
+    ).model_copy(
+        update={
+            "external_id": "ext\x00-1",
+            "thread_id": "th\x00-1",
+            "author_handle": "al\x00ice",
+            "title": "Ti\x00tle",
+            "tags": ("tag\x00one",),
+            "selector_version": "1.0\x00.0",
+            "raw_meta": {"foo": "good", "foo\x00": "evil", "url": "https://ex.com/\x00a"},
+        }
+    )
+    assert mention_repo.upsert_batch([tainted_mention], uuid4()) == 1
+    m_row = pool.executemany_calls[0].params_seq[0]
+    assert m_row[1] == "ext-1"
+    assert m_row[3] == "th-1"
+    assert m_row[4] == "alice"
+    assert m_row[7] == "Title"
+    assert m_row[8] == "helloworld"
+    assert m_row[10] == ["tagone"]
+    assert m_row[13] == "cluster-1"
+    assert m_row[14] == "1.0.0"
+    assert isinstance(m_row[16], Jsonb)
+    assert m_row[16].obj == {"foo": "good", "url": "https://ex.com/a"}
+
+    # 2. QuarantineRepository
+    violation = ContractViolation(
+        rule_name="bad\x00rule",
+        message="msg\x00nul",
+        field_name="body\x00",
+        observed="val\x00",
+    )
+    tainted_batch = QuarantinedBatch(
+        batch_id=uuid4(),
+        run_id=uuid4(),
+        source_id="hn-main",
+        selector_version="1.0\x00.0",
+        item_count=1,
+        violations=(violation,),
+        sample_mentions=({"title": "Br\x00oken", "k\x00": "v\x00"},),
+        source_url="https://example.com/\x00p",
+        content_type="text/html\x00",
+        raw_payload="<p>raw\x00html</p>",
+        dom_snippet="<div>dom\x00</div>",
+        created_at=now,
+    )
+    quarantine_repo.save_batch(tainted_batch)
+    q_params = pool.executed[0].params
+    assert q_params[3] == "1.0.0"
+    assert isinstance(q_params[6], Jsonb)
+    assert "\x00" not in str(q_params[6].obj)
+    assert isinstance(q_params[7], Jsonb)
+    assert q_params[7].obj == [{"title": "Broken", "k": "v"}]
+    assert q_params[8] == "https://example.com/p"
+    assert q_params[9] == "text/html"
+    assert q_params[10] == "<p>rawhtml</p>"
+    assert q_params[12] == "<div>dom</div>"
+
+    # 3. RunRepository (create_run & finish_run)
+    tainted_run = ScrapeRun(
+        run_id=uuid4(),
+        source_id="hn-main",
+        connector_type=ConnectorType.HACKER_NEWS,
+        selector_version="1.0\x00.0",
+        status=RunStatus.RUNNING,
+        started_at=now,
+        null_rates={"body\x00": 0.5},
+        error_message="err\x00msg",
+        run_meta={"detail": "bad\x00meta"},
+    )
+    run_repo.create_run(tainted_run)
+    c_params = pool.executed[1].params
+    assert c_params[3] == "1.0.0"
+    assert isinstance(c_params[12], Jsonb) and c_params[12].obj == {"body": 0.5}
+    assert c_params[14] == "errmsg"
+    assert isinstance(c_params[15], Jsonb) and c_params[15].obj == {"detail": "badmeta"}
+
+    run_repo.finish_run(tainted_run.model_copy(update={"status": RunStatus.FAILED}))
+    f_params = pool.executed[2].params
+    assert isinstance(f_params[7], Jsonb) and f_params[7].obj == {"body": 0.5}
+    assert f_params[9] == "errmsg"
+    assert isinstance(f_params[10], Jsonb) and f_params[10].obj == {"detail": "badmeta"}
+
+    # 4. CheckpointRepository
+    cp_repo.save(SourceCheckpoint(source_id="hn-main", cursor="cur\x00-1", updated_at=now))
+    assert pool.executed[3].params[:2] == ("hn-main", "cur-1")
+
+    # 5. HttpCache
+    cache_repo.put(
+        HttpCacheEntry(
+            url="https://example.com/feed",
+            etag='"et\x00ag"',
+            last_modified="Mon\x00, 01 Jan 2026",
+            status_code=200,
+            updated_at=now,
+        )
+    )
+    assert pool.executed[4].params[:3] == (
+        "https://example.com/feed",
+        '"etag"',
+        "Mon, 01 Jan 2026",
+    )
+
+
+def test_selector_repo_rejects_nul_bytes_without_mutating_spec_yaml() -> None:
+    pool = FakePool()
+    repo = PostgresSelectorRepository(pool)
+    tainted_yaml_rec = _make_selector_record().model_copy(
+        update={"spec_yaml": "version: '1.0\x00.0'\n"}
+    )
+    tainted_ver_rec = _make_selector_record(version="1.0\x00.0")
+
+    for rec in (tainted_yaml_rec, tainted_ver_rec):
+        with pytest.raises(ValueError, match="selector_versions fields cannot contain NUL bytes"):
+            repo.save_version(rec, activate=True)
+        with pytest.raises(ValueError, match="selector_versions fields cannot contain NUL bytes"):
+            repo.seed_from_yaml(rec)
+
+    assert pool.executed == []
+    assert pool.transactions_started == 0

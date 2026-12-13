@@ -4,6 +4,7 @@ from psycopg.types.json import Jsonb
 
 from faramir.domain import ScrapeRun, VolumeBaseline
 from faramir.infrastructure.db.pool import ConnectionPoolLike
+from faramir.infrastructure.db.sanitize import strip_nul_json, strip_nul_required, strip_nul_str
 
 _INSERT_RUN_SQL = """
 INSERT INTO scrape_runs (
@@ -67,10 +68,10 @@ class PostgresRunRepository:
         """Persist a new ScrapeRun record."""
         params = (
             run.run_id,
-            run.source_id,
-            run.connector_type.value,
-            run.selector_version,
-            run.status.value,
+            strip_nul_required(run.source_id),
+            strip_nul_required(run.connector_type.value),
+            strip_nul_required(run.selector_version),
+            strip_nul_required(run.status.value),
             run.started_at,
             run.finished_at,
             run.items_fetched,
@@ -78,10 +79,10 @@ class PostgresRunRepository:
             run.items_deduped,
             run.items_dropped,
             run.http_not_modified,
-            Jsonb(run.null_rates),
+            Jsonb(strip_nul_json(run.null_rates)),
             run.contract_passed,
-            run.error_message,
-            Jsonb(run.run_meta),
+            strip_nul_str(run.error_message),
+            Jsonb(strip_nul_json(run.run_meta)),
         )
         with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             cur.execute(_INSERT_RUN_SQL, params)
@@ -90,17 +91,17 @@ class PostgresRunRepository:
     def finish_run(self, run: ScrapeRun) -> None:
         """Update an existing ScrapeRun with completion metrics and status."""
         params = (
-            run.status.value,
+            strip_nul_required(run.status.value),
             run.finished_at,
             run.items_fetched,
             run.items_upserted,
             run.items_deduped,
             run.items_dropped,
             run.http_not_modified,
-            Jsonb(run.null_rates),
+            Jsonb(strip_nul_json(run.null_rates)),
             run.contract_passed,
-            run.error_message,
-            Jsonb(run.run_meta),
+            strip_nul_str(run.error_message),
+            Jsonb(strip_nul_json(run.run_meta)),
             run.run_id,
         )
         with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:

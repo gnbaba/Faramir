@@ -179,3 +179,68 @@ def test_mention_normalizer_drops_invalid_rows_without_raising() -> None:
         "missing_body": 2,
         "invalid_rating": 5,
     }
+
+
+def test_mention_normalizer_strips_nul_bytes_before_hashing_and_drops_invalid() -> None:
+    normalizer = MentionNormalizer()
+    source = _make_source()
+
+    clean = _make_raw(
+        external_id="post-77",
+        title="helloworld",
+        body="helloworld",
+        author_handle="@alice",
+        thread_id="thread-77",
+        raw_meta={"url": "https://example.com/ab", "nested": {"foo": "good", "items": ["xy"]}},
+    )
+    tainted = _make_raw(
+        external_id="post\x00-77",
+        title="hello\x00world",
+        body="hello\x00world",
+        author_handle="@al\x00ice",
+        thread_id="thread\x00-77",
+        raw_meta={
+            "url": "https://example.com/a\x00b",
+            "nested": {
+                "foo\x00": "evil",
+                "foo": "good",
+                "items": ["x\x00y"],
+            },
+        },
+    )
+
+    clean_res = normalizer.normalize([clean], source)
+    tainted_res = normalizer.normalize([tainted], source)
+
+    assert len(clean_res.mentions) == 1
+    assert len(tainted_res.mentions) == 1
+    m_clean = clean_res.mentions[0]
+    m_tainted = tainted_res.mentions[0]
+
+    assert m_tainted.external_id == "post-77"
+    assert m_tainted.title == "helloworld"
+    assert m_tainted.body == "helloworld"
+    assert m_tainted.author_handle == "@alice"
+    assert m_tainted.thread_id == "thread-77"
+    assert m_tainted.raw_meta == m_clean.raw_meta
+    assert m_tainted.content_hash == m_clean.content_hash
+    assert m_tainted.simhash == m_clean.simhash
+    assert normalize_text("hello\x00world") == "helloworld"
+
+    assert canonicalize_url("https://example.com/a\x00b") is None
+
+    drop_res = normalizer.normalize(
+        [
+            _make_raw(external_id="\x00 \x00"),
+            _make_raw(body="\x00\x00"),
+            _make_raw(canonical_url="https://example.com/nul\x00path"),
+        ],
+        source,
+    )
+    assert drop_res.mentions == ()
+    assert drop_res.dropped_count == 3
+    assert drop_res.dropped_reasons == {
+        "missing_external_id": 1,
+        "missing_body": 1,
+        "invalid_canonical_url": 1,
+    }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from faramir.domain import HttpCacheEntry
 from faramir.infrastructure.db.pool import ConnectionPoolLike
+from faramir.infrastructure.db.sanitize import strip_nul_required, strip_nul_str
 
 _UPSERT_CACHE_SQL = """
 INSERT INTO http_cache_entries (url, etag, last_modified, status_code, updated_at)
@@ -44,9 +45,9 @@ class PostgresHttpCache:
     def put(self, entry: HttpCacheEntry) -> None:
         """Persist updated conditional HTTP cache metadata."""
         params = (
-            entry.url,
-            entry.etag,
-            entry.last_modified,
+            strip_nul_required(entry.url),
+            strip_nul_str(entry.etag),
+            strip_nul_str(entry.last_modified),
             entry.status_code,
             entry.updated_at,
         )

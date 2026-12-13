@@ -8,6 +8,7 @@ from psycopg.types.json import Jsonb
 
 from faramir.domain import ContractViolation, QuarantinedBatch, QuarantineStatus
 from faramir.infrastructure.db.pool import ConnectionPoolLike
+from faramir.infrastructure.db.sanitize import strip_nul_json, strip_nul_required, strip_nul_str
 
 _SELECT_COLS = (
     "batch_id, run_id, source_id, selector_version, status, item_count, "
@@ -64,17 +65,17 @@ class PostgresQuarantineRepository:
         params = (
             batch.batch_id,
             batch.run_id,
-            batch.source_id,
-            batch.selector_version,
-            batch.status.value,
+            strip_nul_required(batch.source_id),
+            strip_nul_required(batch.selector_version),
+            strip_nul_required(batch.status.value),
             batch.item_count,
-            Jsonb([v.model_dump(mode="json") for v in batch.violations]),
-            Jsonb(list(batch.sample_mentions)),
-            batch.source_url,
-            batch.content_type,
-            batch.raw_payload,
+            Jsonb(strip_nul_json([v.model_dump(mode="json") for v in batch.violations])),
+            Jsonb(strip_nul_json(list(batch.sample_mentions))),
+            strip_nul_str(batch.source_url),
+            strip_nul_str(batch.content_type),
+            strip_nul_str(batch.raw_payload),
             batch.raw_payload_truncated,
-            batch.dom_snippet,
+            strip_nul_str(batch.dom_snippet),
             batch.created_at,
             batch.resolved_at,
         )
