@@ -1,0 +1,54 @@
+version: "1.0.0"
+connector_type: static_html
+tier: 2
+engine: parsel_html
+item_selector: "css:article.review-card"
+pagination:
+  mode: next_link
+  next_selector: "css:a.pagination-next::attr(href)"
+  max_pages: 5
+fields:
+  external_id:
+    expr:
+      - "xpath:./@data-review-id"
+      - "css:a.permalink::attr(href)"
+    transform: regex_group
+    pattern: "(rev-[0-9]+)"
+    required: true
+  canonical_url:
+    expr:
+      - "css:a.permalink::attr(href)"
+    transform: resolve_relative_url
+    required: true
+  thread_id:
+    expr:
+      - "xpath:./@data-product-slug"
+    transform: strip
+    required: false
+  author_handle:
+    expr:
+      - "css:span.author-name::text"
+      - "css:a.user-profile::text"
+    transform: strip
+    required: false
+  published_at:
+    expr:
+      - "css:time.review-date::attr(datetime)"
+      - "css:time.review-date::text"
+    transform: parse_iso_or_fuzzy_utc
+    required: false
+  title:
+    expr:
+      - "css:h3.review-title::text"
+    transform: strip
+    required: false
+  body:
+    expr:
+      - "css:div.review-body ::text"
+    transform: join_whitespace
+    required: true
+  rating:
+    expr:
+      - "css:div.star-rating::attr(data-score)"
+    transform: to_float
+    required: false
