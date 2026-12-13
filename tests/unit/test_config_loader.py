@@ -1,0 +1,292 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from faramir.domain.contracts import DataContract
+from faramir.domain.enums import (
+    ConnectorTier,
+    ConnectorType,
+    ExpectedFieldType,
+    PaginationMode,
+    ParserEngine,
+)
+from faramir.domain.exceptions import SelectorConfigError
+from faramir.domain.selectors import SelectorConfig
+from faramir.infrastructure.config import (
+    AppConfig,
+    TagRuleConfig,
+    expand_env_vars,
+    load_app_config,
+    load_data_contract,
+    load_selector_config,
+)
+from faramir.pipeline.tagger import TagRule
+
+
+def test_expand_env_vars_resolves_nested_values_and_preserves_non_matches() -> None:
+    environ = {"HOST": "db.internal", "PORT": "5432", "TOKEN": "secret-123"}
+    raw: dict[str, object] = {
+        "dsn": "postgresql://${HOST}:${PORT}/faramir",
+        "untouched_dollar": "$HOST",
+        "untouched_digits": "${123}",
+        "items": ["prefix-${TOKEN}", 42, 3.14, True, None, {"nested": "${HOST}"}],
+    }
+
+    expanded = expand_env_vars(raw, environ)
+
+    assert expanded == {
+        "dsn": "postgresql://db.internal:5432/faramir",
+        "untouched_dollar": "$HOST",
+        "untouched_digits": "${123}",
+        "items": ["prefix-secret-123", 42, 3.14, True, None, {"nested": "db.internal"}],
+    }
+
+
+def test_expand_env_vars_missing_var_raises_value_error_naming_var() -> None:
+    with pytest.raises(ValueError, match="MISSING_DB_PASS"):
+        expand_env_vars({"url": "postgresql://user:${MISSING_DB_PASS}@localhost/db"}, {})
+
+
+def test_tag_rule_config_to_tag_rule() -> None:
+    cfg = TagRuleConfig(
+        tag="incident",
+        keywords=("outage", "downtime"),
+        patterns=(r"sev-[01]",),
+    )
+    assert cfg.to_tag_rule() == TagRule(
+        tag="incident",
+        keywords=("outage", "downtime"),
+        patterns=(r"sev-[01]",),
+    )
+
+
+def test_load_app_config_expands_env_vars_and_validates_fields(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        """
+database_url: "postgresql://faramir:${DB_PASSWORD}@localhost:5432/faramir"
+schedule_interval_minutes: 120
+alert_webhook_url: "https://hooks.example.com/services/${WEBHOOK_TOKEN}"
+alert_webhook_format: slack
+tag_rules:
+  - tag: reliability
+    keywords: ["outage"]
+    patterns: ["5xx"]
+sources:
+  - source_id: hn-main
+    connector_type: hacker_news
+    base_url: "https://${HN_HOST}/v0"
+    keywords: ["faramir"]
+    extra_params:
+      api_key: "${API_KEY}"
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    cfg = load_app_config(
+        config_file,
+        environ={
+            "DB_PASSWORD": "pw",
+            "WEBHOOK_TOKEN": "abc/xyz",
+            "HN_HOST": "hacker-news.firebaseio.com",
+            "API_KEY": "k123",
+        },
+    )
+
+    assert isinstance(cfg, AppConfig)
+    assert cfg.database_url == "postgresql://faramir:pw@localhost:5432/faramir"
+    assert cfg.schedule_interval_minutes == 120
+    assert cfg.alert_webhook_url == "https://hooks.example.com/services/abc/xyz"
+    assert cfg.alert_webhook_format == "slack"
+    assert cfg.tag_rules[0].to_tag_rule() == TagRule(
+        tag="reliability",
+        keywords=("outage",),
+        patterns=("5xx",),
+    )
+    assert cfg.sources[0].source_id == "hn-main"
+    assert cfg.sources[0].base_url == "https://hacker-news.firebaseio.com/v0"
+    assert cfg.sources[0].extra_params == {"api_key": "k123"}
+
+
+def test_load_app_config_rejects_missing_env_var(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text('database_url: "${REQUIRED_DSN}"\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="REQUIRED_DSN"):
+        load_app_config(config_file, environ={})
+
+
+@pytest.mark.parametrize("yaml_text", ["- item1\n- item2\n", "just a scalar\n", ""])
+def test_load_app_config_rejects_non_dict_yaml(tmp_path: Path, yaml_text: str) -> None:
+    config_file = tmp_path / "bad.yaml"
+    config_file.write_text(yaml_text, encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        load_app_config(config_file, environ={})
+
+
+def test_load_app_config_rejects_invalid_webhook_url(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        """
+database_url: "postgresql://localhost/faramir"
+alert_webhook_url: "ftp://hooks.example.com/alert"
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValidationError):
+        load_app_config(config_file, environ={})
+
+
+def test_load_app_config_rejects_duplicate_source_ids(tmp_path: Path) -> None:
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        """
+database_url: "postgresql://localhost/faramir"
+sources:
+  - source_id: hn-dup
+    connector_type: hacker_news
+    base_url: "https://news.ycombinator.com"
+  - source_id: hn-dup
+    connector_type: rss_atom
+    base_url: "https://example.com/feed.xml"
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValidationError, match="hn-dup"):
+        load_app_config(config_file, environ={})
+
+
+def test_load_app_config_uses_os_environ_when_environ_is_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FARAMIR_TEST_DSN", "postgresql://localhost:5432/faramir")
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text('database_url: "${FARAMIR_TEST_DSN}"\n', encoding="utf-8")
+
+    cfg = load_app_config(config_file)
+    assert cfg.database_url == "postgresql://localhost:5432/faramir"
+
+
+def test_load_selector_config_returns_validated_model_and_untouched_raw_text(
+    tmp_path: Path,
+) -> None:
+    raw_yaml = (
+        "version: '1.0.0'\n"
+        "connector_type: static_html\n"
+        "engine: parsel_html\n"
+        "tier: 2\n"
+        "item_selector: 'css:article.post'\n"
+        "fields:\n"
+        "  title:\n"
+        "    expr:\n"
+        "      - 'css:h2::text'\n"
+        "    required: true\n"
+        "  body:\n"
+        "    expr:\n"
+        "      - 'json:$.raw_${UNTOUCHED}'\n"
+        "pagination:\n"
+        "  mode: next_link\n"
+        "  next_selector: 'css:a.next::attr(href)'\n"
+        "  max_pages: 3\n"
+    )
+    selector_file = tmp_path / "selectors.yaml"
+    selector_file.write_text(raw_yaml, encoding="utf-8")
+
+    spec, returned_raw = load_selector_config(selector_file)
+
+    assert isinstance(spec, SelectorConfig)
+    assert spec.version == "1.0.0"
+    assert spec.connector_type == ConnectorType.STATIC_HTML
+    assert spec.engine == ParserEngine.PARSEL_HTML
+    assert spec.tier == ConnectorTier.STATIC_HTML
+    assert spec.item_selector == "css:article.post"
+    assert spec.fields["title"].required is True
+    assert spec.fields["body"].expr == ("json:$.raw_${UNTOUCHED}",)
+    assert spec.pagination.mode == PaginationMode.NEXT_LINK
+    assert spec.pagination.max_pages == 3
+    assert returned_raw == raw_yaml
+
+
+def test_load_selector_config_error_cases(tmp_path: Path) -> None:
+    missing = tmp_path / "does_not_exist.yaml"
+    with pytest.raises(SelectorConfigError):
+        load_selector_config(missing)
+
+    malformed = tmp_path / "malformed.yaml"
+    malformed.write_text("version: [unclosed\n", encoding="utf-8")
+    with pytest.raises(SelectorConfigError):
+        load_selector_config(malformed)
+
+    non_dict = tmp_path / "list.yaml"
+    non_dict.write_text("- css:div\n", encoding="utf-8")
+    with pytest.raises(SelectorConfigError):
+        load_selector_config(non_dict)
+
+    invalid_schema = tmp_path / "invalid_schema.yaml"
+    invalid_schema.write_text(
+        """
+version: "1.0.0"
+connector_type: static_html
+engine: parsel_html
+item_selector: "article.post"
+""".lstrip(),
+        encoding="utf-8",
+    )
+    with pytest.raises(SelectorConfigError):
+        load_selector_config(invalid_schema)
+
+
+def test_load_data_contract_loads_and_applies_source_id_override(tmp_path: Path) -> None:
+    with_id = tmp_path / "contract_with_id.yaml"
+    with_id.write_text(
+        """
+source_id: original-source
+version: "2.0.0"
+field_rules:
+  - field_name: body
+    expected_type: str
+    required: true
+    max_null_rate: 0.05
+volume_rule:
+  window_days: 14
+  min_baseline_runs: 5
+  min_ratio_to_baseline: 0.3
+  allow_zero_items: false
+quarantine_policy:
+  max_raw_payload_bytes: 65536
+  max_dom_snippet_bytes: 4096
+  sample_size: 5
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    loaded = load_data_contract(with_id)
+    assert isinstance(loaded, DataContract)
+    assert loaded.source_id == "original-source"
+    assert loaded.version == "2.0.0"
+    assert loaded.field_rules[0].expected_type == ExpectedFieldType.STR
+    assert loaded.volume_rule.window_days == 14
+    assert loaded.quarantine_policy.sample_size == 5
+
+    overridden = load_data_contract(with_id, source_id="override-source")
+    assert overridden.source_id == "override-source"
+
+    without_id = tmp_path / "contract_without_id.yaml"
+    without_id.write_text('version: "1.1.0"\n', encoding="utf-8")
+    supplied = load_data_contract(without_id, source_id="supplied-source")
+    assert supplied.source_id == "supplied-source"
+    assert supplied.version == "1.1.0"
+
+
+def test_load_data_contract_rejects_non_dict_yaml(tmp_path: Path) -> None:
+    bad_contract = tmp_path / "bad_contract.yaml"
+    bad_contract.write_text("- not_a_dict\n", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        load_data_contract(bad_contract)
