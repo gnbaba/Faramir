@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from faramir.domain.contracts import DataContract
+from faramir.domain.exceptions import SelectorConfigError
+from faramir.domain.models import HttpUrlStr, SourceConfig
+from faramir.domain.selectors import SelectorConfig
+from faramir.pipeline.tagger import TagRule
+
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _expand_str(text: str, environ: Mapping[str, str]) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        var_name = match.group(1)
+        if var_name not in environ:
+            raise ValueError(f"Missing required environment variable: {var_name}")
+        return environ[var_name]
+
+    return _ENV_VAR_RE.sub(_replace, text)
+
+
+def expand_env_vars(value: Any, environ: Mapping[str, str]) -> Any:
+    """Recursively resolve ${VAR_NAME} placeholders in strings, lists, and dicts."""
+    if isinstance(value, str):
+        return _expand_str(value, environ)
+    if not isinstance(value, (list, dict)):
+        return value
+    if isinstance(value, list):
+        return [expand_env_vars(item, environ) for item in value]
+    return {key: expand_env_vars(val, environ) for key, val in value.items()}
+
+
+class TagRuleConfig(BaseModel):
+    """Declarative YAML configuration for a deterministic tagger rule."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tag: str = Field(min_length=1)
+    keywords: tuple[str, ...] = ()
+    patterns: tuple[str, ...] = ()
+
+    def to_tag_rule(self) -> TagRule:
+        """Convert this config entry into a domain pipeline TagRule."""
+        return TagRule(tag=self.tag, keywords=self.keywords, patterns=self.patterns)
+
+
+class AppConfig(BaseModel):
+    """Top-level validated application configuration loaded from YAML."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    database_url: str = Field(min_length=1)
+    schedule_interval_minutes: int = Field(default=360, ge=1)
+    alert_webhook_url: HttpUrlStr | None = None
+    alert_webhook_format: Literal["generic", "slack", "discord"] = "generic"
+    user_agent: str = "FaramirBot/0.1"
+    default_rate_limit_seconds: float = Field(default=1.0, ge=0.0)
+    health_host: str = "127.0.0.1"
+    health_port: int = Field(default=8080, ge=1, le=65535)
+    tag_rules: tuple[TagRuleConfig, ...] = ()
+    sources: tuple[SourceConfig, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_unique_source_ids(self) -> AppConfig:
+        seen: set[str] = set()
+        for source in self.sources:
+            if source.source_id in seen:
+                raise ValueError(f"Duplicate source_id in app config: {source.source_id}")
+            seen.add(source.source_id)
+        return self
+
+
+def load_app_config(path: Path, *, environ: Mapping[str, str] | None = None) -> AppConfig:
+    """Load, env-expand, and validate an AppConfig YAML file."""
+    raw_text = path.read_text(encoding="utf-8")
+    raw = yaml.safe_load(raw_text)
+    if not isinstance(raw, dict):
+        raise ValueError(f"App config YAML must be a mapping: {path}")
+    active_environ = os.environ if environ is None else environ
+    expanded = expand_env_vars(raw, active_environ)
+    return AppConfig.model_validate(expanded)
+
+
+def load_selector_config(path: Path) -> tuple[SelectorConfig, str]:
+    """Load and validate a selector YAML file, returning the model and untouched raw text."""
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SelectorConfigError(f"Failed to read selector config {path}: {exc}") from exc
+
+    try:
+        raw = yaml.safe_load(raw_text)
+    except yaml.YAMLError as exc:
+        raise SelectorConfigError(f"Malformed selector YAML in {path}: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise SelectorConfigError(f"Selector YAML must be a mapping: {path}")
+
+    try:
+        selector_config = SelectorConfig.model_validate(raw)
+    except ValidationError as exc:
+        raise SelectorConfigError(f"Invalid selector config in {path}: {exc}") from exc
+
+    return selector_config, raw_text
+
+
+def load_data_contract(path: Path, *, source_id: str | None = None) -> DataContract:
+    """Load and validate a DataContract YAML file with optional source_id override."""
+    raw_text = path.read_text(encoding="utf-8")
+    raw = yaml.safe_load(raw_text)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Data contract YAML must be a mapping: {path}")
+    payload = {**raw, "source_id": source_id} if source_id is not None else raw
+    return DataContract.model_validate(payload)
