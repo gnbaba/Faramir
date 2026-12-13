@@ -168,6 +168,17 @@ def test_postgres_repositories_live_round_trip() -> None:
         }
         simhashes = mention_repo.find_recent_simhashes(now - timedelta(minutes=5))
         assert any(c.simhash == high_bit_simhash for c in simhashes)
+        listed = mention_repo.list_mentions(
+            source_id=source_id,
+            since=now - timedelta(minutes=5),
+            limit=10,
+        )
+        assert len(listed) == 1
+        assert listed[0].external_id == "item-1"
+        assert listed[0].simhash == high_bit_simhash
+        assert listed[0].rating == pytest.approx(90.0)
+        assert listed[0].tags == ("tag-a",)
+        assert listed[0].near_dup_cluster_id == "cluster-1"
 
         # 3. CheckpointRepository
         cp = SourceCheckpoint(source_id=source_id, cursor="next-2", updated_at=now)
@@ -206,6 +217,19 @@ def test_postgres_repositories_live_round_trip() -> None:
         # Re-seeding old YAML hash keeps self-healed active unless force_activate=True
         assert selector_repo.seed_from_yaml(seed_1).version == healed.version
         assert selector_repo.seed_from_yaml(seed_1, force_activate=True).version == seed_1.version
+        # Milestone 5A conflict activation updates created_by to SELF_HEAL_MEMORY
+        memory_reactivated = selector_repo.save_version(
+            seed_1.model_copy(
+                update={
+                    "created_by": SelectorOrigin.SELF_HEAL_MEMORY,
+                    "is_active": True,
+                    "verified_at": now,
+                }
+            ),
+            activate=True,
+        )
+        assert memory_reactivated.is_active is True
+        assert memory_reactivated.created_by == SelectorOrigin.SELF_HEAL_MEMORY
         assert len(selector_repo.list_history(source_id, limit=10)) == 2
 
         # 5. QuarantineRepository
@@ -232,8 +256,12 @@ def test_postgres_repositories_live_round_trip() -> None:
         pending = quarantine_repo.list_pending(source_id)
         assert len(pending) == 1
         assert pending[0].batch_id == batch.batch_id
+        assert len(quarantine_repo.list_by_status(QuarantineStatus.PENDING_REVIEW, source_id)) == 1
         quarantine_repo.mark_resolved(batch.batch_id, QuarantineStatus.HEALED)
         assert quarantine_repo.list_pending(source_id) == ()
+        healed_batches = quarantine_repo.list_by_status(QuarantineStatus.HEALED, source_id)
+        assert len(healed_batches) == 1
+        assert healed_batches[0].batch_id == batch.batch_id
 
         # 6. HttpCache
         cache_entry = HttpCacheEntry(
