@@ -569,6 +569,50 @@ def test_selector_repo_save_version_and_history_validation() -> None:
         repo.list_history("hn-main", limit=0)
 
 
+def test_selector_repo_save_version_updates_created_by_only_when_activating() -> None:
+    reactivated = _make_selector_record(
+        is_active=True,
+        created_by=SelectorOrigin.SELF_HEAL_MEMORY,
+    )
+    inactive_draft = _make_selector_record(
+        is_active=False,
+        created_by=SelectorOrigin.SELF_HEAL_LLM,
+    )
+    preserved_existing = _make_selector_record(
+        is_active=False,
+        created_by=SelectorOrigin.GIT_SEED,
+    )
+    pool = FakePool(
+        results=[
+            [],
+            [],
+            [_selector_row(reactivated)],
+            [],
+            [_selector_row(preserved_existing)],
+        ]
+    )
+    repo = PostgresSelectorRepository(pool)
+
+    saved_active = repo.save_version(reactivated, activate=True)
+    assert saved_active.is_active is True
+    assert saved_active.created_by == SelectorOrigin.SELF_HEAL_MEMORY
+    active_exec = pool.executed[2]
+    active_sql = " ".join(active_exec.sql.split())
+    assert (
+        "created_by = CASE WHEN EXCLUDED.is_active THEN EXCLUDED.created_by "
+        "ELSE selector_versions.created_by END"
+    ) in active_sql
+    assert active_exec.params[6] is True
+    assert active_exec.params[7] == SelectorOrigin.SELF_HEAL_MEMORY.value
+
+    saved_inactive = repo.save_version(inactive_draft, activate=False)
+    assert saved_inactive.is_active is False
+    assert saved_inactive.created_by == SelectorOrigin.GIT_SEED
+    inactive_exec = pool.executed[4]
+    assert inactive_exec.params[6] is False
+    assert inactive_exec.params[7] == SelectorOrigin.SELF_HEAL_LLM.value
+
+
 def test_quarantine_repo_serialization_list_and_resolve() -> None:
     now = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
     batch_id = UUID("11111111-1111-1111-1111-111111111111")

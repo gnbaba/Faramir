@@ -1,0 +1,1039 @@
+from __future__ import annotations
+
+import ast
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+import yaml
+
+from faramir.connectors.static_html.parser import StaticHtmlParser
+from faramir.domain.contracts import (
+    ContractViolation,
+    DataContract,
+    FieldRule,
+    VolumeRule,
+)
+from faramir.domain.enums import (
+    ConnectorTier,
+    ConnectorType,
+    ExpectedFieldType,
+    PaginationMode,
+    ParserEngine,
+    QuarantineStatus,
+    SelectorOrigin,
+)
+from faramir.domain.healing import FailureReport, QuarantinedBatch, RepairProposal
+from faramir.domain.models import (
+    Mention,
+    RawDocument,
+    RawMention,
+    SimHashCandidate,
+    SourceConfig,
+)
+from faramir.domain.selectors import (
+    FieldSelector,
+    PaginationSpec,
+    SelectorConfig,
+    SelectorVersionRecord,
+    build_versioned_id,
+    compute_spec_hash,
+)
+from faramir.harness.fixture_runner import GoldenFixtureRunner
+from faramir.harness.validator import DataContractValidator
+from faramir.healing import (
+    FixtureCaseSpec,
+    QuarantineReplayer,
+    SelectorMemoryReplayer,
+    SelfHealingEngine,
+    validate_repair_boundaries,
+)
+from faramir.infrastructure.config import parse_selector_yaml
+from faramir.pipeline.deduplicator import TwoStageDeduplicator
+from faramir.pipeline.normalizer import MentionNormalizer
+from faramir.pipeline.tagger import RuleBasedTagger, matches_source_keywords
+
+NOW = datetime(2026, 3, 21, 12, 0, tzinfo=UTC)
+
+GOOD_HTML = """
+<html><body>
+  <article class="card-v2" data-id="post-1">
+    <a class="link-v2" href="/posts/1">First title</a>
+    <p class="body-v2">Faramir signal body one</p>
+  </article>
+  <article class="card-v2" data-id="post-2">
+    <a class="link-v2" href="/posts/2">Second title</a>
+    <p class="body-v2">Other signal body two</p>
+  </article>
+</body></html>
+""".strip()
+
+
+def _spec_yaml(
+    *,
+    version: str = "1.0.0",
+    item_selector: str = "css:article.card-v2",
+    ext_expr: str = "xpath:@data-id",
+    url_expr: str = "css:a.link-v2::attr(href)",
+    title_expr: str = "css:a.link-v2::text",
+    body_expr: str = "css:p.body-v2::text",
+    connector_type: str = "static_html",
+    tier: int = 2,
+    engine: str = "parsel_html",
+    pagination_mode: str = "none",
+    next_selector: str | None = None,
+    max_pages: int = 1,
+    body_pattern: str | None = None,
+    body_transform: str | None = None,
+    extra_comment: str = "",
+) -> str:
+    body_field: dict[str, object] = {"expr": [body_expr], "required": True}
+    if body_transform is not None:
+        body_field["transform"] = body_transform
+    if body_pattern is not None:
+        body_field["pattern"] = body_pattern
+    pagination: dict[str, object] = {"mode": pagination_mode, "max_pages": max_pages}
+    if next_selector is not None:
+        pagination["next_selector"] = next_selector
+    payload: dict[str, object] = {
+        "version": version,
+        "connector_type": connector_type,
+        "engine": engine,
+        "tier": tier,
+        "item_selector": item_selector,
+        "fields": {
+            "external_id": {"expr": [ext_expr], "required": True},
+            "canonical_url": {
+                "expr": [url_expr],
+                "transform": "resolve_relative_url",
+                "required": True,
+            },
+            "title": {"expr": [title_expr]},
+            "body": body_field,
+        },
+        "pagination": pagination,
+    }
+    rendered = yaml.safe_dump(payload, sort_keys=False)
+    return f"{extra_comment}{rendered}"
+
+
+def _source(*, require_keyword_match: bool = False, keywords: tuple[str, ...] = ()) -> SourceConfig:
+    return SourceConfig(
+        source_id="docs-board",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://example.com/board",
+        keywords=keywords,
+        require_keyword_match=require_keyword_match,
+    )
+
+
+def _contract() -> DataContract:
+    return DataContract(
+        source_id="docs-board",
+        field_rules=(
+            FieldRule(
+                field_name="external_id",
+                expected_type=ExpectedFieldType.STR,
+                required=True,
+                max_null_rate=0.0,
+            ),
+            FieldRule(
+                field_name="canonical_url",
+                expected_type=ExpectedFieldType.URL,
+                required=True,
+                max_null_rate=0.0,
+            ),
+            FieldRule(
+                field_name="body",
+                expected_type=ExpectedFieldType.STR,
+                required=True,
+                max_null_rate=0.0,
+            ),
+        ),
+        volume_rule=VolumeRule(allow_zero_items=False),
+    )
+
+
+def _batch(
+    *,
+    source_id: str = "docs-board",
+    status: QuarantineStatus = QuarantineStatus.PENDING_REVIEW,
+    source_url: str | None = "https://example.com/board",
+    content_type: str | None = "text/html",
+    raw_payload: str | None = GOOD_HTML,
+    raw_payload_truncated: bool = False,
+    dom_snippet: str | None = GOOD_HTML,
+) -> QuarantinedBatch:
+    return QuarantinedBatch(
+        batch_id=uuid4(),
+        run_id=uuid4(),
+        source_id=source_id,
+        selector_version="1.0.0+aaaaaaaa",
+        status=status,
+        item_count=0,
+        violations=(ContractViolation(rule_name="zero_items", message="Expected >= 1 item"),),
+        source_url=source_url,
+        content_type=content_type,
+        raw_payload=raw_payload,
+        raw_payload_truncated=raw_payload_truncated,
+        dom_snippet=dom_snippet,
+        created_at=NOW,
+    )
+
+
+def _write_fixture(
+    tmp_path: Path,
+    *,
+    name: str = "case1",
+    html: str = GOOD_HTML,
+    expected_items: list[dict[str, object]] | None = None,
+) -> FixtureCaseSpec:
+    input_path = tmp_path / f"{name}.html"
+    expected_path = tmp_path / f"{name}_expected.json"
+    input_path.write_text(html, encoding="utf-8")
+    manifest = {
+        "source_url": "https://example.com/board",
+        "content_type": "text/html",
+        "min_expected_items": 2,
+        "semantic_fields": ["external_id", "canonical_url", "title", "body"],
+        "expected_items": expected_items
+        if expected_items is not None
+        else [
+            {
+                "external_id": "post-1",
+                "canonical_url": "https://example.com/posts/1",
+                "title": "First title",
+                "body": "Faramir signal body one",
+            },
+            {
+                "external_id": "post-2",
+                "canonical_url": "https://example.com/posts/2",
+                "title": "Second title",
+                "body": "Other signal body two",
+            },
+        ],
+    }
+    expected_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return FixtureCaseSpec(name=name, input_path=input_path, expected_path=expected_path)
+
+
+class FakeSelectorRepo:
+    def __init__(self, history: Sequence[SelectorVersionRecord] = ()) -> None:
+        self.history: list[SelectorVersionRecord] = list(history)
+        self.saved_calls: list[tuple[SelectorVersionRecord, bool]] = []
+
+    def get_active(self, source_id: str) -> SelectorVersionRecord | None:
+        return next((r for r in self.history if r.source_id == source_id and r.is_active), None)
+
+    def list_history(self, source_id: str, limit: int = 10) -> Sequence[SelectorVersionRecord]:
+        return tuple(r for r in self.history if r.source_id == source_id)[:limit]
+
+    def seed_from_yaml(
+        self, record: SelectorVersionRecord, *, force_activate: bool = False
+    ) -> SelectorVersionRecord:
+        self.history.insert(0, record)
+        return record
+
+    def save_version(
+        self, record: SelectorVersionRecord, *, activate: bool = False
+    ) -> SelectorVersionRecord:
+        saved = record.model_copy(update={"is_active": activate})
+        self.saved_calls.append((saved, activate))
+        self.history.insert(0, saved)
+        return saved
+
+
+class FakeQuarantineRepo:
+    def __init__(self) -> None:
+        self.resolved: list[tuple[UUID, QuarantineStatus]] = []
+
+    def save_batch(self, batch: QuarantinedBatch) -> None:
+        return None
+
+    def list_pending(self, source_id: str | None = None) -> Sequence[QuarantinedBatch]:
+        return ()
+
+    def mark_resolved(self, batch_id: UUID, status: QuarantineStatus) -> None:
+        self.resolved.append((batch_id, status))
+
+
+class FakeMentionRepo:
+    def __init__(self) -> None:
+        self.upserted: list[tuple[tuple[Mention, ...], UUID]] = []
+        self.find_urls_calls = 0
+        self.find_simhashes_calls = 0
+
+    def upsert_batch(self, mentions: Sequence[Mention], run_id: UUID) -> int:
+        batch = tuple(mentions)
+        self.upserted.append((batch, run_id))
+        return len(batch)
+
+    def find_existing_urls(self, urls: Sequence[str]) -> Mapping[str, tuple[str, str]]:
+        self.find_urls_calls += 1
+        return {}
+
+    def find_recent_simhashes(self, since: datetime) -> Sequence[SimHashCandidate]:
+        self.find_simhashes_calls += 1
+        return ()
+
+
+class ScriptedRepairer:
+    def __init__(self, proposals: Sequence[RepairProposal | None]) -> None:
+        self._proposals = list(proposals)
+        self.reports: list[FailureReport] = []
+
+    def propose_repair(
+        self, report: FailureReport, current_spec: SelectorConfig
+    ) -> RepairProposal | None:
+        self.reports.append(report)
+        if not self._proposals:
+            return None
+        return self._proposals.pop(0)
+
+
+def _make_engine(
+    *,
+    selector_repo: FakeSelectorRepo,
+    quarantine_repo: FakeQuarantineRepo,
+    repairer: ScriptedRepairer | None = None,
+    max_attempts: int = 3,
+) -> SelfHealingEngine:
+    validator = DataContractValidator(clock=lambda: NOW)
+    fixture_runner = GoldenFixtureRunner(validator=validator, clock=lambda: NOW)
+    memory = SelectorMemoryReplayer(
+        selector_repo=selector_repo,
+        spec_loader=parse_selector_yaml,
+        validator=validator,
+        fixture_runner=fixture_runner,
+    )
+    return SelfHealingEngine(
+        selector_repo=selector_repo,
+        quarantine_repo=quarantine_repo,
+        memory_replayer=memory,
+        spec_loader=parse_selector_yaml,
+        validator=validator,
+        fixture_runner=fixture_runner,
+        repairer=repairer,
+        max_attempts=max_attempts,
+        clock=lambda: NOW,
+    )
+
+
+def test_memory_hit_reactivates_at_zero_cost_and_skips_active(tmp_path: Path) -> None:
+    broken_yaml = _spec_yaml(version="2.0.0", item_selector="css:article.old")
+    broken_spec = parse_selector_yaml(broken_yaml)
+    working_yaml = _spec_yaml(version="1.0.0", item_selector="css:article.card-v2")
+    working_spec = parse_selector_yaml(working_yaml)
+
+    active_working_record = SelectorVersionRecord.from_spec(
+        source_id="docs-board",
+        spec=working_spec,
+        spec_yaml=working_yaml,
+        created_by=SelectorOrigin.GIT_SEED,
+        is_active=True,
+        verified_at=NOW,
+    )
+    historical_working = SelectorVersionRecord.from_spec(
+        source_id="docs-board",
+        spec=working_spec.model_copy(update={"version": "1.0.1"}),
+        spec_yaml=_spec_yaml(version="1.0.1", item_selector="css:article.card-v2"),
+        created_by=SelectorOrigin.GIT_SEED,
+        is_active=False,
+        verified_at=NOW,
+    )
+    selector_repo = FakeSelectorRepo([active_working_record, historical_working])
+    quarantine_repo = FakeQuarantineRepo()
+    repairer = ScriptedRepairer([])
+    engine = _make_engine(
+        selector_repo=selector_repo,
+        quarantine_repo=quarantine_repo,
+        repairer=repairer,
+    )
+    batch = _batch()
+    fixture = _write_fixture(tmp_path)
+
+    outcome = engine.heal_batch(
+        batch=batch,
+        parser=StaticHtmlParser(),
+        source=_source(),
+        current_spec=broken_spec,
+        current_spec_yaml=broken_yaml,
+        contract=_contract(),
+        fixture_cases=(fixture,),
+    )
+
+    assert outcome.status == "healed_from_memory"
+    assert outcome.attempts_used == 0
+    assert outcome.activated_record is not None
+    assert outcome.activated_record.version == historical_working.version
+    assert outcome.activated_record.created_by == SelectorOrigin.SELF_HEAL_MEMORY
+    assert outcome.activated_record.is_active is True
+    assert selector_repo.saved_calls[-1][1] is True
+    assert quarantine_repo.resolved == [(batch.batch_id, QuarantineStatus.HEALED)]
+    assert repairer.reports == []
+
+
+def test_memory_replay_without_fixtures_blocks_unverified_llm_allows_trusted_seed() -> None:
+    broken_yaml = _spec_yaml(version="2.0.0", item_selector="css:article.old")
+    broken_spec = parse_selector_yaml(broken_yaml)
+    working_yaml_llm = _spec_yaml(version="1.9.0", item_selector="css:article.card-v2")
+    working_yaml_git = _spec_yaml(version="1.0.0", item_selector="css:article.card-v2")
+
+    unverified_llm_draft = SelectorVersionRecord.from_spec(
+        source_id="docs-board",
+        spec=parse_selector_yaml(working_yaml_llm),
+        spec_yaml=working_yaml_llm,
+        created_by=SelectorOrigin.SELF_HEAL_LLM,
+        is_active=False,
+        verified_at=None,
+    )
+    unverified_git_seed = SelectorVersionRecord.from_spec(
+        source_id="docs-board",
+        spec=parse_selector_yaml(working_yaml_git),
+        spec_yaml=working_yaml_git,
+        created_by=SelectorOrigin.GIT_SEED,
+        is_active=False,
+        verified_at=None,
+    )
+
+    # Only unverified LLM draft -> strictly blocked when fixture_cases == ()
+    repo_llm_only = FakeSelectorRepo([unverified_llm_draft])
+    engine_blocked = _make_engine(
+        selector_repo=repo_llm_only,
+        quarantine_repo=FakeQuarantineRepo(),
+        repairer=None,
+    )
+    miss = engine_blocked.heal_batch(
+        batch=_batch(),
+        parser=StaticHtmlParser(),
+        source=_source(),
+        current_spec=broken_spec,
+        current_spec_yaml=broken_yaml,
+        contract=_contract(),
+        fixture_cases=(),
+    )
+    assert miss.status == "unhealed"
+    assert miss.errors == ("memory_miss_no_repairer_configured",)
+
+    # Unverified LLM draft first, trusted git_seed (verified_at=None) second -> skips draft,
+    # activates git_seed
+    repo_mixed = FakeSelectorRepo([unverified_llm_draft, unverified_git_seed])
+    q_repo = FakeQuarantineRepo()
+    engine_mixed = _make_engine(
+        selector_repo=repo_mixed,
+        quarantine_repo=q_repo,
+        repairer=None,
+    )
+    hit = engine_mixed.heal_batch(
+        batch=_batch(),
+        parser=StaticHtmlParser(),
+        source=_source(),
+        current_spec=broken_spec,
+        current_spec_yaml=broken_yaml,
+        contract=_contract(),
+        fixture_cases=(),
+    )
+    assert hit.status == "healed_from_memory"
+    assert hit.activated_record is not None
+    assert hit.activated_record.spec_hash == unverified_git_seed.spec_hash
+
+
+def test_bounded_llm_heal_accumulates_feedback_and_activates_on_attempt_3(
+    tmp_path: Path,
+) -> None:
+    broken_yaml = _spec_yaml(version="1.0.0", item_selector="css:article.broken")
+    broken_spec = parse_selector_yaml(broken_yaml)
+
+    # Attempt 1: semantically identical (comment/whitespace differs, spec equal)
+    noop_yaml = _spec_yaml(
+        version="1.0.0",
+        item_selector="css:article.broken",
+        extra_comment="# whitespace/comment only\n",
+    )
+    # Attempt 2: tampered pagination.mode + brace-quantifier ReDoS
+    tampered_yaml = _spec_yaml(
+        version="1.0.1",
+        item_selector="css:article.card-v2",
+        pagination_mode="next_link",
+        next_selector="css:a.next::attr(href)",
+    )
+    # Attempt 3: valid working fix
+    fixed_yaml = _spec_yaml(version="1.0.2", item_selector="css:article.card-v2")
+
+    proposals = [
+        RepairProposal(
+            source_id="docs-board",
+            origin=SelectorOrigin.SELF_HEAL_LLM,
+            proposed_spec=parse_selector_yaml(noop_yaml),
+            proposed_yaml=noop_yaml,
+            rationale="noop",
+        ),
+        RepairProposal(
+            source_id="docs-board",
+            origin=SelectorOrigin.SELF_HEAL_LLM,
+            proposed_spec=parse_selector_yaml(tampered_yaml),
+            proposed_yaml=tampered_yaml,
+            rationale="tampered pagination",
+        ),
+        RepairProposal(
+            source_id="docs-board",
+            origin=SelectorOrigin.SELF_HEAL_LLM,
+            proposed_spec=parse_selector_yaml(fixed_yaml),
+            proposed_yaml=fixed_yaml,
+            rationale="fixed item_selector",
+        ),
+    ]
+    repairer = ScriptedRepairer(proposals)
+    selector_repo = FakeSelectorRepo()
+    quarantine_repo = FakeQuarantineRepo()
+    engine = _make_engine(
+        selector_repo=selector_repo,
+        quarantine_repo=quarantine_repo,
+        repairer=repairer,
+    )
+    batch = _batch()
+    fixture = _write_fixture(tmp_path)
+
+    outcome = engine.heal_batch(
+        batch=batch,
+        parser=StaticHtmlParser(),
+        source=_source(),
+        current_spec=broken_spec,
+        current_spec_yaml=broken_yaml,
+        contract=_contract(),
+        fixture_cases=(fixture,),
+    )
+
+    assert outcome.status == "healed_by_llm"
+    assert outcome.attempts_used == 3
+    assert outcome.activated_record is not None
+    assert outcome.activated_record.created_by == SelectorOrigin.SELF_HEAL_LLM
+    assert outcome.activated_record.is_active is True
+    assert selector_repo.saved_calls[-1][1] is True
+    assert quarantine_repo.resolved == [(batch.batch_id, QuarantineStatus.HEALED)]
+
+    assert len(repairer.reports) == 3
+    assert [r.attempt_number for r in repairer.reports] == [1, 2, 3]
+    assert any("identical" in v.message.lower() for v in repairer.reports[1].violations)
+    assert any("pagination.mode" in v.message for v in repairer.reports[2].violations)
+
+
+def test_validate_repair_boundaries_rejects_tampering_and_redos() -> None:
+    base = parse_selector_yaml(_spec_yaml())
+    assert validate_repair_boundaries(base, base) is None
+
+    assert (
+        validate_repair_boundaries(
+            base,
+            base.model_copy(update={"connector_type": ConnectorType.HACKER_NEWS}),
+        )
+        is not None
+    )
+    assert (
+        validate_repair_boundaries(base, base.model_copy(update={"tier": ConnectorTier.API_FEED}))
+        is not None
+    )
+    assert (
+        validate_repair_boundaries(
+            base, base.model_copy(update={"engine": ParserEngine.JSON_PATH})
+        )
+        is not None
+    )
+    assert (
+        validate_repair_boundaries(
+            base,
+            base.model_copy(
+                update={
+                    "pagination": PaginationSpec(
+                        mode=PaginationMode.NEXT_LINK,
+                        next_selector="css:a.next::attr(href)",
+                        max_pages=1,
+                    )
+                }
+            ),
+        )
+        is not None
+    )
+    assert (
+        validate_repair_boundaries(
+            base,
+            base.model_copy(update={"pagination": PaginationSpec(max_pages=2)}),
+        )
+        is not None
+    )
+
+    # Brace-quantifier ReDoS: (a{2,})+
+    brace_redos = base.model_copy(
+        update={
+            "fields": {
+                **base.fields,
+                "body": FieldSelector(expr=("css:p::text",), pattern=r"(a{2,})+"),
+            }
+        }
+    )
+    assert validate_repair_boundaries(base, brace_redos) is not None
+
+    # Invalid regex without regex_group transform (bypasses FieldSelector validator)
+    invalid_re = base.model_copy(
+        update={
+            "fields": {
+                **base.fields,
+                "body": FieldSelector(expr=("css:p::text",), pattern="[unclosed"),
+            }
+        }
+    )
+    assert validate_repair_boundaries(base, invalid_re) is not None
+
+    # Pattern length > 256
+    too_long = base.model_copy(
+        update={
+            "fields": {
+                **base.fields,
+                "body": FieldSelector(expr=("css:p::text",), pattern="a" * 257),
+            }
+        }
+    )
+    assert validate_repair_boundaries(base, too_long) is not None
+
+
+def test_llm_proposal_without_golden_fixtures_never_auto_activates() -> None:
+    broken_yaml = _spec_yaml(version="1.0.0", item_selector="css:article.broken")
+    broken_spec = parse_selector_yaml(broken_yaml)
+    fixed_yaml = _spec_yaml(version="1.0.1", item_selector="css:article.card-v2")
+    repairer = ScriptedRepairer(
+        [
+            RepairProposal(
+                source_id="docs-board",
+                origin=SelectorOrigin.SELF_HEAL_LLM,
+                proposed_spec=parse_selector_yaml(fixed_yaml),
+                proposed_yaml=fixed_yaml,
+                rationale="fixed selector",
+            )
+        ]
+    )
+    selector_repo = FakeSelectorRepo()
+    quarantine_repo = FakeQuarantineRepo()
+    engine = _make_engine(
+        selector_repo=selector_repo,
+        quarantine_repo=quarantine_repo,
+        repairer=repairer,
+    )
+
+    outcome = engine.heal_batch(
+        batch=_batch(),
+        parser=StaticHtmlParser(),
+        source=_source(),
+        current_spec=broken_spec,
+        current_spec_yaml=broken_yaml,
+        contract=_contract(),
+        fixture_cases=(),
+    )
+
+    assert outcome.status == "needs_human_review"
+    assert outcome.attempts_used == 1
+    assert outcome.activated_record is None
+    assert outcome.draft_record is not None
+    assert outcome.draft_record.is_active is False
+    assert outcome.draft_record.verified_at is None
+    assert selector_repo.saved_calls[-1][1] is False
+    assert quarantine_repo.resolved == []
+    assert "no_golden_fixtures_configured" in outcome.errors
+
+
+def test_case_b_fixture_failure_feedback_and_fewest_error_tie_break(tmp_path: Path) -> None:
+    broken_yaml = _spec_yaml(version="1.0.0", item_selector="css:article.broken")
+    broken_spec = parse_selector_yaml(broken_yaml)
+
+    # Attempt 1: passes quarantine, fails fixture on BOTH title and body (4 errors across 2 items)
+    yaml_1 = _spec_yaml(
+        version="1.0.1",
+        item_selector="css:article.card-v2",
+        title_expr="css:p.body-v2::text",
+        body_expr="css:a.link-v2::text",
+    )
+    # Attempt 2: passes quarantine, fails fixture ONLY on title (2 errors across 2 items)
+    yaml_2 = _spec_yaml(
+        version="1.0.2",
+        item_selector="css:article.card-v2",
+        title_expr="css:p.body-v2::text",
+        body_expr="css:p.body-v2::text",
+    )
+    # Attempt 3: ties Attempt 2 with 2 errors -> Attempt 2 must win deterministically
+    yaml_3 = _spec_yaml(
+        version="1.0.3",
+        item_selector="css:article.card-v2",
+        title_expr="css:p.body-v2::text",
+        body_expr="css:p.body-v2::text",
+    )
+
+    proposals = [
+        RepairProposal(
+            source_id="docs-board",
+            origin=SelectorOrigin.SELF_HEAL_LLM,
+            proposed_spec=parse_selector_yaml(y),
+            proposed_yaml=y,
+            rationale="candidate",
+        )
+        for y in (yaml_1, yaml_2, yaml_3)
+    ]
+    repairer = ScriptedRepairer(proposals)
+    selector_repo = FakeSelectorRepo()
+    quarantine_repo = FakeQuarantineRepo()
+    engine = _make_engine(
+        selector_repo=selector_repo,
+        quarantine_repo=quarantine_repo,
+        repairer=repairer,
+    )
+    fixture = _write_fixture(tmp_path)
+
+    outcome = engine.heal_batch(
+        batch=_batch(),
+        parser=StaticHtmlParser(),
+        source=_source(),
+        current_spec=broken_spec,
+        current_spec_yaml=broken_yaml,
+        contract=_contract(),
+        fixture_cases=(fixture,),
+    )
+
+    assert outcome.status == "needs_human_review"
+    assert outcome.attempts_used == 3
+    assert outcome.draft_record is not None
+    assert outcome.draft_record.spec_hash == compute_spec_hash(yaml_2)
+    assert outcome.draft_record.is_active is False
+    assert selector_repo.saved_calls[-1][1] is False
+    assert quarantine_repo.resolved == []
+    # Attempt 2 received explicit golden fixture failure feedback from Attempt 1
+    assert any(v.rule_name == "golden_fixture_failed" for v in repairer.reports[1].violations)
+    assert any("fixture[case1]" in v.message for v in repairer.reports[1].violations)
+
+
+def test_precondition_status_and_truncation_guards() -> None:
+    broken_yaml = _spec_yaml(version="1.0.0", item_selector="css:article.broken")
+    broken_spec = parse_selector_yaml(broken_yaml)
+    fixed_yaml = _spec_yaml(version="1.0.1", item_selector="css:article.card-v2")
+    repairer = ScriptedRepairer(
+        [
+            RepairProposal(
+                source_id="docs-board",
+                origin=SelectorOrigin.SELF_HEAL_LLM,
+                proposed_spec=parse_selector_yaml(fixed_yaml),
+                proposed_yaml=fixed_yaml,
+                rationale="fix html",
+            )
+        ]
+    )
+    engine = _make_engine(
+        selector_repo=FakeSelectorRepo(),
+        quarantine_repo=FakeQuarantineRepo(),
+        repairer=repairer,
+    )
+
+    # Source mismatch raises ValueError
+    with pytest.raises(ValueError, match="source_id"):
+        engine.heal_batch(
+            batch=_batch(source_id="other-src"),
+            parser=StaticHtmlParser(),
+            source=_source(),
+            current_spec=broken_spec,
+            current_spec_yaml=broken_yaml,
+            contract=_contract(),
+        )
+
+    # Non-pending statuses return skipped
+    for status in (
+        QuarantineStatus.HEALED,
+        QuarantineStatus.REPLAYED,
+        QuarantineStatus.DISCARDED,
+    ):
+        res = engine.heal_batch(
+            batch=_batch(status=status),
+            parser=StaticHtmlParser(),
+            source=_source(),
+            current_spec=broken_spec,
+            current_spec_yaml=broken_yaml,
+            contract=_contract(),
+        )
+        assert res.status == "skipped"
+        assert res.errors == (f"invalid_batch_status:{status.value}",)
+
+    # Malformed URL returns skipped
+    bad_url_res = engine.heal_batch(
+        batch=_batch(source_url="not-a-url"),
+        parser=StaticHtmlParser(),
+        source=_source(),
+        current_spec=broken_spec,
+        current_spec_yaml=broken_yaml,
+        contract=_contract(),
+    )
+    assert bad_url_res.status == "skipped"
+    assert bad_url_res.errors == ("missing_or_invalid_payload_or_source_url",)
+
+    # Truncated JSON/XML returns skipped with 0 LLM calls
+    json_yaml = _spec_yaml(
+        connector_type="discourse",
+        tier=1,
+        engine="json_path",
+        item_selector="json:$.items",
+        ext_expr="json:$.id",
+        url_expr="json:$.url",
+        title_expr="json:$.title",
+        body_expr="json:$.body",
+    )
+    json_res = engine.heal_batch(
+        batch=_batch(
+            content_type="application/json",
+            raw_payload='{"items": [',
+            raw_payload_truncated=True,
+        ),
+        parser=StaticHtmlParser(),
+        source=_source(),
+        current_spec=parse_selector_yaml(json_yaml),
+        current_spec_yaml=json_yaml,
+        contract=_contract(),
+    )
+    assert json_res.status == "skipped"
+    assert json_res.errors == ("truncated_structured_payload",)
+    assert repairer.reports == []
+
+    # Truncated HTML still attempts healing
+    html_res = engine.heal_batch(
+        batch=_batch(
+            content_type="text/html",
+            raw_payload=GOOD_HTML,
+            raw_payload_truncated=True,
+        ),
+        parser=StaticHtmlParser(),
+        source=_source(),
+        current_spec=broken_spec,
+        current_spec_yaml=broken_yaml,
+        contract=_contract(),
+        fixture_cases=(),
+    )
+    assert html_res.status == "needs_human_review"
+    assert len(repairer.reports) == 1
+
+    with pytest.raises(ValueError, match="max_attempts"):
+        _make_engine(
+            selector_repo=FakeSelectorRepo(),
+            quarantine_repo=FakeQuarantineRepo(),
+            max_attempts=4,
+        )
+
+
+def test_quarantine_replayer_guards_stamping_and_persistence() -> None:
+    spec_yaml = _spec_yaml(version="2.0.0", item_selector="css:article.card-v2")
+    spec = parse_selector_yaml(spec_yaml)
+    active_version = build_versioned_id(spec.version, compute_spec_hash(spec_yaml))
+
+    mention_repo = FakeMentionRepo()
+    quarantine_repo = FakeQuarantineRepo()
+    replayer = QuarantineReplayer(
+        mention_repo=mention_repo,
+        quarantine_repo=quarantine_repo,
+        validator=DataContractValidator(clock=lambda: NOW),
+        normalizer=MentionNormalizer(),
+        deduplicator=TwoStageDeduplicator(),
+        tagger=RuleBasedTagger(),
+        keyword_matcher=matches_source_keywords,
+        clock=lambda: NOW,
+    )
+
+    # Source mismatch raises ValueError
+    with pytest.raises(ValueError, match="source_id"):
+        replayer.replay_batch(
+            batch=_batch(source_id="other-src"),
+            parser=StaticHtmlParser(),
+            source=_source(),
+            selector_config=spec,
+            contract=_contract(),
+        )
+
+    # Non-replayable statuses blocked
+    for status in (QuarantineStatus.REPLAYED, QuarantineStatus.DISCARDED):
+        res = replayer.replay_batch(
+            batch=_batch(status=status),
+            parser=StaticHtmlParser(),
+            source=_source(),
+            selector_config=spec,
+            contract=_contract(),
+        )
+        assert res.replayed is False
+        assert res.reason == "invalid_batch_status"
+
+    # Truncated payload blocked by default
+    trunc_batch = _batch(status=QuarantineStatus.HEALED, raw_payload_truncated=True)
+    blocked = replayer.replay_batch(
+        batch=trunc_batch,
+        parser=StaticHtmlParser(),
+        source=_source(),
+        selector_config=spec,
+        contract=_contract(),
+        selector_version=active_version,
+    )
+    assert blocked.replayed is False
+    assert blocked.reason == "truncated_payload_blocked"
+    assert mention_repo.upserted == []
+
+    # Missing keyword_matcher fails safe when source requires keyword matching
+    replayer_no_kw = QuarantineReplayer(
+        mention_repo=mention_repo,
+        quarantine_repo=quarantine_repo,
+        validator=DataContractValidator(clock=lambda: NOW),
+        normalizer=MentionNormalizer(),
+        deduplicator=TwoStageDeduplicator(),
+        tagger=RuleBasedTagger(),
+        keyword_matcher=None,
+        clock=lambda: NOW,
+    )
+    kw_blocked = replayer_no_kw.replay_batch(
+        batch=_batch(),
+        parser=StaticHtmlParser(),
+        source=_source(require_keyword_match=True, keywords=("faramir",)),
+        selector_config=spec,
+        contract=_contract(),
+    )
+    assert kw_blocked.replayed is False
+    assert kw_blocked.reason == "missing_keyword_matcher"
+
+    # Explicit allow_truncated_replay=True succeeds, filters keyword, stamps version & run_id
+    replayed = replayer.replay_batch(
+        batch=trunc_batch,
+        parser=StaticHtmlParser(),
+        source=_source(require_keyword_match=True, keywords=("faramir",)),
+        selector_config=spec,
+        contract=_contract(),
+        selector_version=active_version,
+        allow_truncated_replay=True,
+    )
+    assert replayed.replayed is True
+    assert replayed.items_parsed == 2
+    assert replayed.items_upserted == 1
+    assert replayed.items_dropped == 1
+    assert len(mention_repo.upserted) == 1
+    upserted_mentions, run_id = mention_repo.upserted[0]
+    assert run_id == trunc_batch.run_id
+    assert len(upserted_mentions) == 1
+    assert upserted_mentions[0].external_id == "post-1"
+    assert upserted_mentions[0].selector_version == active_version
+    assert quarantine_repo.resolved == [(trunc_batch.batch_id, QuarantineStatus.REPLAYED)]
+
+
+def test_quarantine_replayer_contract_failure_and_empty_dedupe_skip() -> None:
+    class StubParser:
+        def parse(
+            self, doc: RawDocument, source: SourceConfig, selector_config: SelectorConfig
+        ) -> Sequence[RawMention]:
+            return (
+                RawMention(
+                    source_id=source.source_id,
+                    selector_version=selector_config.version,
+                    fetched_at=NOW,
+                    external_id="1",
+                    canonical_url="https://example.com/1",
+                    body="unrelated text",
+                ),
+            )
+
+    mention_repo = FakeMentionRepo()
+    quarantine_repo = FakeQuarantineRepo()
+    replayer = QuarantineReplayer(
+        mention_repo=mention_repo,
+        quarantine_repo=quarantine_repo,
+        validator=DataContractValidator(clock=lambda: NOW),
+        normalizer=MentionNormalizer(),
+        deduplicator=TwoStageDeduplicator(),
+        tagger=RuleBasedTagger(),
+        keyword_matcher=matches_source_keywords,
+        clock=lambda: NOW,
+    )
+    broken_spec = parse_selector_yaml(_spec_yaml(item_selector="css:article.nope"))
+
+    failed = replayer.replay_batch(
+        batch=_batch(),
+        parser=StaticHtmlParser(),
+        source=_source(),
+        selector_config=broken_spec,
+        contract=_contract(),
+    )
+    assert failed.replayed is False
+    assert failed.reason == "contract_failed"
+    assert mention_repo.upserted == []
+    assert quarantine_repo.resolved == []
+
+    # When keyword filter drops all mentions, skip DB dedupe queries
+    empty_match_batch = _batch()
+    ok_empty = replayer.replay_batch(
+        batch=empty_match_batch,
+        parser=StubParser(),
+        source=_source(require_keyword_match=True, keywords=("faramir",)),
+        selector_config=broken_spec,
+        contract=_contract(),
+    )
+    assert ok_empty.replayed is True
+    assert ok_empty.items_upserted == 0
+    assert ok_empty.items_dropped == 1
+    assert mention_repo.find_urls_calls == 0
+    assert mention_repo.find_simhashes_calls == 0
+    assert quarantine_repo.resolved == [(empty_match_batch.batch_id, QuarantineStatus.REPLAYED)]
+
+
+def test_healing_package_dip_isolation_ast_and_subprocess() -> None:
+    forbidden_roots = {
+        "yaml",
+        "httpx",
+        "psycopg",
+        "psycopg_pool",
+        "parsel",
+        "feedparser",
+        "protego",
+        "typer",
+        "apscheduler",
+    }
+    forbidden_faramir = {
+        "faramir.pipeline",
+        "faramir.connectors",
+        "faramir.infrastructure",
+    }
+    src_root = Path(__file__).resolve().parents[2] / "src" / "faramir"
+    healing_dir = src_root / "healing"
+    py_files = sorted(healing_dir.glob("*.py"))
+    assert py_files
+
+    for py_file in py_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    assert root not in forbidden_roots, f"{py_file.name}: {alias.name}"
+                    for prefix in forbidden_faramir:
+                        assert not (
+                            alias.name == prefix or alias.name.startswith(f"{prefix}.")
+                        ), f"{py_file.name}: {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root = node.module.split(".")[0]
+                assert root not in forbidden_roots, f"{py_file.name}: {node.module}"
+                for prefix in forbidden_faramir:
+                    assert not (
+                        node.module == prefix or node.module.startswith(f"{prefix}.")
+                    ), f"{py_file.name}: {node.module}"
+
+    all_forbidden = sorted(forbidden_roots | forbidden_faramir)
+    script = (
+        "import sys, faramir.healing; "
+        f"bad = {all_forbidden!r}; "
+        "loaded = [m for m in bad if m in sys.modules]; "
+        "assert not loaded, f'Forbidden modules loaded: {loaded}'"
+    )
+    subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        env={**os.environ, "PYTHONPATH": str(src_root.parent)},
+    )
