@@ -1,0 +1,44 @@
+version: "1.0.0"
+connector_type: rss_atom
+engine: xml_feed
+item_selector: "json:$.entries"
+tier: 1
+pagination:
+  mode: none
+  max_pages: 1
+fields:
+  external_id:
+    expr:
+      - "json:$.id"
+      - "json:$.link"
+    transform: to_str
+    required: true
+  canonical_url:
+    expr:
+      - "json:$.link"
+    transform: resolve_relative_url
+    required: true
+  author_handle:
+    expr:
+      - "json:$.author"
+    transform: strip
+    required: false
+  published_at:
+    expr:
+      - "json:$.published"
+      - "json:$.published_epoch"
+      - "json:$.updated"
+      - "json:$.updated_epoch"
+    transform: parse_iso_or_fuzzy_utc
+    required: false
+  title:
+    expr:
+      - "json:$.title"
+    transform: strip
+    required: false
+  body:
+    expr:
+      - "json:$.body"
+      - "json:$.title"
+    transform: strip_html
+    required: true
