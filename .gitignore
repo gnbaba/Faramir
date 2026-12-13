@@ -20,3 +20,6 @@ htmlcov/
 # Local secrets & environment
 .env
 .env.*
+
+# Local runtime config (config.example.yaml stays tracked)
+config.yaml
