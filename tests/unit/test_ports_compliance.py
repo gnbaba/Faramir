@@ -91,9 +91,16 @@ class FakeMentionRepository:
         *,
         source_id: str | None = None,
         since: datetime | None = None,
+        tag: str | None = None,
+        search: str | None = None,
         limit: int = 10_000,
+        offset: int = 0,
     ) -> Sequence[d.Mention]:
         return ()
+    def get_by_key(self, source_id: str, external_id: str) -> d.Mention | None:
+        return None
+    def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+        return {}
 
 class FakeRunRepository:
     def create_run(self, run: d.ScrapeRun) -> d.ScrapeRun:
@@ -102,6 +109,8 @@ class FakeRunRepository:
         return None
     def get_volume_baseline(self, source_id: str, window_days: int) -> d.VolumeBaseline:
         return d.VolumeBaseline(source_id=source_id, window_days=window_days)
+    def get_latest_runs_by_source(self, source_id: str | None = None) -> Mapping[str, d.ScrapeRun]:
+        return {}
 
 class FakeCheckpointRepository:
     def get(self, source_id: str) -> d.SourceCheckpoint | None:
@@ -132,10 +141,13 @@ class FakeQuarantineRepository:
         self,
         status: d.QuarantineStatus,
         source_id: str | None = None,
+        limit: int = 100,
     ) -> Sequence[d.QuarantinedBatch]:
         return ()
     def mark_resolved(self, batch_id: UUID, status: d.QuarantineStatus) -> None:
         return None
+    def count_pending_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+        return {}
 
 class FakeContractValidator:
     def validate(

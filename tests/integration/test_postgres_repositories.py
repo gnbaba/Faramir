@@ -91,9 +91,11 @@ def test_postgres_repositories_live_round_trip() -> None:
             connector_type=ConnectorType.HACKER_NEWS,
             selector_version="1.0.0+aaaaaaaa",
             status=RunStatus.RUNNING,
-            started_at=now,
+            started_at=now + timedelta(seconds=1),
         )
         run_repo.create_run(parent_run)
+        latest_runs = run_repo.get_latest_runs_by_source(source_id=source_id)
+        assert latest_runs[source_id].run_id == parent_run.run_id
 
         # 2. MentionRepository: high-bit SimHash + conditional updated_at
         high_bit_simhash = (1 << 63) + 123456
@@ -179,6 +181,16 @@ def test_postgres_repositories_live_round_trip() -> None:
         assert listed[0].rating == pytest.approx(90.0)
         assert listed[0].tags == ("tag-a",)
         assert listed[0].near_dup_cluster_id == "cluster-1"
+        assert mention_repo.count_by_source(source_id=source_id) == {source_id: 1}
+        assert len(mention_repo.list_mentions(source_id=source_id, tag="tag-a")) == 1
+        assert mention_repo.list_mentions(source_id=source_id, tag="nonexistent-tag") == ()
+        assert len(mention_repo.list_mentions(source_id=source_id, search="edited body")) == 1
+        assert mention_repo.list_mentions(source_id=source_id, search="%_\\") == ()
+        assert mention_repo.list_mentions(source_id=source_id, limit=10, offset=1) == ()
+        by_key = mention_repo.get_by_key(source_id, "item-1")
+        assert by_key is not None
+        assert by_key.body == "Edited body"
+        assert mention_repo.get_by_key(source_id, "missing-item") is None
 
         # 3. CheckpointRepository
         cp = SourceCheckpoint(source_id=source_id, cursor="next-2", updated_at=now)
@@ -253,11 +265,21 @@ def test_postgres_repositories_live_round_trip() -> None:
             created_at=now,
         )
         quarantine_repo.save_batch(batch)
+        assert quarantine_repo.count_pending_by_source(source_id=source_id) == {source_id: 1}
         pending = quarantine_repo.list_pending(source_id)
         assert len(pending) == 1
         assert pending[0].batch_id == batch.batch_id
         assert len(quarantine_repo.list_by_status(QuarantineStatus.PENDING_REVIEW, source_id)) == 1
+        assert (
+            len(
+                quarantine_repo.list_by_status(
+                    QuarantineStatus.PENDING_REVIEW, source_id, limit=1
+                )
+            )
+            == 1
+        )
         quarantine_repo.mark_resolved(batch.batch_id, QuarantineStatus.HEALED)
+        assert quarantine_repo.count_pending_by_source(source_id=source_id) == {}
         assert quarantine_repo.list_pending(source_id) == ()
         healed_batches = quarantine_repo.list_by_status(QuarantineStatus.HEALED, source_id)
         assert len(healed_batches) == 1

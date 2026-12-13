@@ -402,18 +402,25 @@ def test_mention_repo_list_mentions_filters_hydration_and_validation() -> None:
     assert hydrated.tags == ("pricing", "bug")
     assert hydrated.content_hash == "c" * 64
     assert "WHERE" not in pool.executed[0].sql
-    assert "ORDER BY published_at DESC NULLS LAST, id DESC LIMIT %s" in pool.executed[0].sql
-    assert pool.executed[0].params == (10_000,)
+    assert (
+        "ORDER BY published_at DESC NULLS LAST, id DESC LIMIT %s OFFSET %s"
+        in pool.executed[0].sql
+    )
+    assert pool.executed[0].params == (10_000, 0)
 
     tz_plus_2 = timezone(timedelta(hours=2))
     since_local = datetime(2026, 2, 10, 10, 0, tzinfo=tz_plus_2)
-    filtered = repo.list_mentions(source_id="hn-main", since=since_local, limit=25)
+    filtered = repo.list_mentions(source_id="hn-main", since=since_local, limit=25, offset=5)
     assert len(filtered) == 1
     assert "WHERE source_id = %s AND fetched_at >= %s" in pool.executed[1].sql
-    assert pool.executed[1].params == ("hn-main", datetime(2026, 2, 10, 8, 0, tzinfo=UTC), 25)
+    assert pool.executed[1].params == ("hn-main", datetime(2026, 2, 10, 8, 0, tzinfo=UTC), 25, 5)
 
     with pytest.raises(ValueError, match="limit must be >= 1"):
         repo.list_mentions(limit=0)
+    with pytest.raises(ValueError, match="offset must be >= 0"):
+        repo.list_mentions(offset=-1)
+    with pytest.raises(ValueError, match="offset must be >= 0"):
+        repo.list_mentions(offset=True)
     with pytest.raises(ValueError, match="Naive datetime"):
         repo.list_mentions(since=datetime(2026, 2, 10, 8, 0))
 
@@ -744,20 +751,26 @@ def test_quarantine_repo_serialization_list_and_resolve() -> None:
     pending_all = repo.list_pending()
     assert len(pending_all) == 1
     assert pending_all[0] == batch
-    assert pool.executed[1].params == ("pending_review",)
+    assert "LIMIT %s" in pool.executed[1].sql
+    assert pool.executed[1].params == ("pending_review", 100)
 
     pending_filtered = repo.list_pending("hn-main")
     assert len(pending_filtered) == 1
-    assert pool.executed[2].params == ("pending_review", "hn-main")
+    assert pool.executed[2].params == ("pending_review", "hn-main", 100)
 
-    healed_all = repo.list_by_status(QuarantineStatus.HEALED)
+    healed_all = repo.list_by_status(QuarantineStatus.HEALED, limit=25)
     assert len(healed_all) == 1
     assert healed_all[0].status == QuarantineStatus.HEALED
-    assert pool.executed[3].params == ("healed",)
+    assert pool.executed[3].params == ("healed", 25)
 
-    healed_filtered = repo.list_by_status(QuarantineStatus.HEALED, source_id="hn-main")
+    healed_filtered = repo.list_by_status(QuarantineStatus.HEALED, source_id="hn-main", limit=10)
     assert len(healed_filtered) == 1
-    assert pool.executed[4].params == ("healed", "hn-main")
+    assert pool.executed[4].params == ("healed", "hn-main", 10)
+
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        repo.list_by_status(QuarantineStatus.HEALED, limit=0)
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        repo.list_by_status(QuarantineStatus.HEALED, limit=True)
 
     repo.mark_resolved(batch_id, QuarantineStatus.HEALED)
     assert pool.executed[5].params == ("healed", batch_id)
@@ -919,3 +932,160 @@ def test_selector_repo_rejects_nul_bytes_without_mutating_spec_yaml() -> None:
 
     assert pool.executed == []
     assert pool.transactions_started == 0
+
+
+def test_mention_repo_list_mentions_tag_search_escaping_and_count_by_source() -> None:
+    now = datetime(2026, 2, 10, 12, 0, tzinfo=UTC)
+    row: tuple[Any, ...] = (
+        "hn-main",
+        "ext-99",
+        "https://example.com/posts/99",
+        None,
+        "bob",
+        now,
+        now,
+        "100% bug_fix \\ path",
+        "Mention body",
+        None,
+        ["bug_report"],
+        "d" * 64,
+        to_pg_bigint(123),
+        None,
+        "1.0.0+12345678",
+        {},
+    )
+    pool = FakePool(
+        results=[
+            [row],
+            [row],
+            [("hn-main", 12), ("discourse-main", 4)],
+            [("hn-main", 12)],
+        ]
+    )
+    repo = PostgresMentionRepository(pool)
+
+    # Tag and wildcard-laden search text
+    matched = repo.list_mentions(
+        source_id="hn-main",
+        tag="bug_report",
+        search=r"%_\\",
+        limit=10,
+    )
+    assert len(matched) == 1
+    sql_0 = pool.executed[0].sql
+    assert "tags @> ARRAY[%s]::text[]" in sql_0
+    assert "(COALESCE(title, '') ILIKE %s ESCAPE '\\' OR body ILIKE %s ESCAPE '\\')" in sql_0
+    expected_pattern = r"%\%\_\\\\%"
+    assert pool.executed[0].params == (
+        "hn-main",
+        "bug_report",
+        expected_pattern,
+        expected_pattern,
+        10,
+        0,
+    )
+
+    # Blank tag/search are ignored
+    repo.list_mentions(tag="   ", search="  ", limit=5)
+    assert "ARRAY[" not in pool.executed[1].sql
+    assert "ILIKE" not in pool.executed[1].sql
+    assert pool.executed[1].params == (5, 0)
+
+    # count_by_source (all vs filtered)
+    counts_all = repo.count_by_source()
+    assert counts_all == {"hn-main": 12, "discourse-main": 4}
+    assert "WHERE" not in pool.executed[2].sql
+    assert pool.executed[2].params == ()
+
+    counts_one = repo.count_by_source("hn-main")
+    assert counts_one == {"hn-main": 12}
+    assert "WHERE source_id = %s" in pool.executed[3].sql
+    assert pool.executed[3].params == ("hn-main",)
+
+
+def test_run_repo_latest_runs_and_quarantine_pending_counts() -> None:
+    now = datetime(2026, 2, 10, 12, 0, tzinfo=UTC)
+    run_id = uuid4()
+    run_row = (
+        run_id,
+        "hn-main",
+        "hacker_news",
+        "1.0.0+12345678",
+        "succeeded",
+        now,
+        now,
+        15,
+        12,
+        2,
+        1,
+        0,
+        {"title": 0.0},
+        True,
+        None,
+        {"page": 1},
+    )
+    run_pool = FakePool(results=[[run_row], [run_row]])
+    run_repo = PostgresRunRepository(run_pool)
+
+    latest_all = run_repo.get_latest_runs_by_source()
+    assert set(latest_all) == {"hn-main"}
+    assert latest_all["hn-main"].run_id == run_id
+    assert latest_all["hn-main"].status == RunStatus.SUCCEEDED
+    assert latest_all["hn-main"].items_fetched == 15
+    assert "SELECT DISTINCT ON (source_id)" in run_pool.executed[0].sql
+    assert "ORDER BY source_id, started_at DESC" in run_pool.executed[0].sql
+    assert run_pool.executed[0].params == ()
+
+    latest_one = run_repo.get_latest_runs_by_source("hn-main")
+    assert latest_one["hn-main"].run_id == run_id
+    assert "WHERE source_id = %s" in run_pool.executed[1].sql
+    assert run_pool.executed[1].params == ("hn-main",)
+
+    q_pool = FakePool(results=[[("hn-main", 3), ("rss-main", 1)], [("hn-main", 3)]])
+    q_repo = PostgresQuarantineRepository(q_pool)
+
+    pending_all = q_repo.count_pending_by_source()
+    assert pending_all == {"hn-main": 3, "rss-main": 1}
+    assert "status = 'pending_review'" in q_pool.executed[0].sql
+    assert q_pool.executed[0].params == ()
+
+    pending_one = q_repo.count_pending_by_source("hn-main")
+    assert pending_one == {"hn-main": 3}
+    assert "AND source_id = %s" in q_pool.executed[1].sql
+    assert q_pool.executed[1].params == ("hn-main",)
+
+
+def test_mention_repo_get_by_key_hit_and_miss() -> None:
+    now = datetime(2026, 2, 10, 12, 0, tzinfo=UTC)
+    row: tuple[Any, ...] = (
+        "hn-main",
+        "ext-77",
+        "https://example.com/posts/77",
+        "thread-77",
+        "carol",
+        now,
+        now,
+        "Key lookup title",
+        "Full body text",
+        Decimal("95.0"),
+        ["reliability"],
+        "e" * 64,
+        to_pg_bigint(987654321),
+        None,
+        "1.0.0+12345678",
+        {"score": 42},
+    )
+    pool = FakePool(results=[[row], []])
+    repo = PostgresMentionRepository(pool)
+
+    found = repo.get_by_key("hn-main", "ext-77")
+    assert found is not None
+    assert found.source_id == "hn-main"
+    assert found.external_id == "ext-77"
+    assert found.raw_meta == {"score": 42}
+    assert "WHERE source_id = %s AND external_id = %s" in pool.executed[0].sql
+    assert pool.executed[0].params == ("hn-main", "ext-77")
+
+    missing = repo.get_by_key("hn-main", "does-not-exist")
+    assert missing is None
+    assert pool.executed[1].params == ("hn-main", "does-not-exist")

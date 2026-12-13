@@ -263,11 +263,15 @@ class FakeQuarantineRepo:
         self,
         status: QuarantineStatus,
         source_id: str | None = None,
+        limit: int = 100,
     ) -> Sequence[QuarantinedBatch]:
         return ()
 
     def mark_resolved(self, batch_id: UUID, status: QuarantineStatus) -> None:
         self.resolved.append((batch_id, status))
+
+    def count_pending_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+        return {}
 
 
 class FakeMentionRepo:
@@ -294,9 +298,18 @@ class FakeMentionRepo:
         *,
         source_id: str | None = None,
         since: datetime | None = None,
+        tag: str | None = None,
+        search: str | None = None,
         limit: int = 10_000,
+        offset: int = 0,
     ) -> Sequence[Mention]:
         return ()
+
+    def get_by_key(self, source_id: str, external_id: str) -> Mention | None:
+        return None
+
+    def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+        return {}
 
 
 class ScriptedRepairer:

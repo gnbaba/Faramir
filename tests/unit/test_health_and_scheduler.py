@@ -198,9 +198,18 @@ class _NoopMentionRepo:
         *,
         source_id: str | None = None,
         since: datetime | None = None,
+        tag: str | None = None,
+        search: str | None = None,
         limit: int = 10_000,
+        offset: int = 0,
     ) -> Sequence[Mention]:
         return ()
+
+    def get_by_key(self, source_id: str, external_id: str) -> Mention | None:
+        return None
+
+    def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+        return {}
 
 
 class _NoopRunRepo:
@@ -212,6 +221,9 @@ class _NoopRunRepo:
 
     def get_volume_baseline(self, source_id: str, window_days: int) -> VolumeBaseline:
         return VolumeBaseline(source_id=source_id, window_days=window_days)
+
+    def get_latest_runs_by_source(self, source_id: str | None = None) -> Mapping[str, ScrapeRun]:
+        return {}
 
 
 class _NoopCheckpointRepo:
@@ -233,11 +245,15 @@ class _NoopQuarantineRepo:
         self,
         status: QuarantineStatus,
         source_id: str | None = None,
+        limit: int = 100,
     ) -> Sequence[QuarantinedBatch]:
         return ()
 
     def mark_resolved(self, batch_id: UUID, status: QuarantineStatus) -> None:
         return None
+
+    def count_pending_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+        return {}
 
 
 class _NoopHttpCache:

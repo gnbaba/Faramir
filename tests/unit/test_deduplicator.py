@@ -37,9 +37,18 @@ class SpyMentionRepo:
         *,
         source_id: str | None = None,
         since: datetime | None = None,
+        tag: str | None = None,
+        search: str | None = None,
         limit: int = 10_000,
+        offset: int = 0,
     ) -> Sequence[Mention]:
         return ()
+
+    def get_by_key(self, source_id: str, external_id: str) -> Mention | None:
+        return None
+
+    def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+        return {}
 
 
 def _make_mention(

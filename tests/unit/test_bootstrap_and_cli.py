@@ -129,18 +129,25 @@ class _FakeQuarantineRepo:
         self,
         status: QuarantineStatus,
         source_id: str | None = None,
+        limit: int = 100,
     ) -> Sequence[QuarantinedBatch]:
         return tuple(
             b
             for b in self.batches
             if b.status == status and (source_id is None or b.source_id == source_id)
-        )
+        )[:limit]
 
     def mark_resolved(self, batch_id: UUID, status: QuarantineStatus) -> None:
         self.batches = [
             b.model_copy(update={"status": status}) if b.batch_id == batch_id else b
             for b in self.batches
         ]
+
+    def count_pending_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+        counts: dict[str, int] = {}
+        for batch in self.list_pending(source_id=source_id):
+            counts[batch.source_id] = counts.get(batch.source_id, 0) + 1
+        return counts
 
 
 class _FakeMentionRepo:
@@ -162,10 +169,27 @@ class _FakeMentionRepo:
         *,
         source_id: str | None = None,
         since: datetime | None = None,
+        tag: str | None = None,
+        search: str | None = None,
         limit: int = 10_000,
+        offset: int = 0,
     ) -> Sequence[Mention]:
         self.list_calls.append((source_id, since, limit))
-        return self.mentions
+        return self.mentions[offset : offset + limit]
+
+    def get_by_key(self, source_id: str, external_id: str) -> Mention | None:
+        return next(
+            (m for m in self.mentions if m.source_id == source_id and m.external_id == external_id),
+            None,
+        )
+
+    def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+        counts: dict[str, int] = {}
+        for mention in self.mentions:
+            if source_id is not None and mention.source_id != source_id:
+                continue
+            counts[mention.source_id] = counts.get(mention.source_id, 0) + 1
+        return counts
 
 
 def _sample_config(tmp_path: Path) -> tuple[Path, AppConfig]:
@@ -193,6 +217,9 @@ class _NoopRunRepo:
 
     def get_volume_baseline(self, source_id: str, window_days: int) -> VolumeBaseline:
         return VolumeBaseline(source_id=source_id, window_days=window_days)
+
+    def get_latest_runs_by_source(self, source_id: str | None = None) -> Mapping[str, ScrapeRun]:
+        return {}
 
 
 class _NoopCheckpointRepo:
