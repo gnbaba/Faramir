@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+import math
+import random
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+
+from faramir import domain as d
+from faramir.ports import HttpCache, RateLimiter, RobotsPolicy
+
+_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+_CROSS_ORIGIN_STRIP_HEADERS = ("authorization", "proxy-authorization", "cookie", "host")
+_CONDITIONAL_HEADERS = ("if-none-match", "if-modified-since")
+
+
+@dataclass(frozen=True)
+class _Redirect:
+    status_code: int
+    location: str | None
+
+
+def _origin(url: str) -> tuple[str, str]:
+    p = urlsplit(url)
+    return (p.scheme.lower(), p.netloc.lower())
+
+
+def _validate_url(url: str) -> None:
+    try:
+        d.validate_http_url(url)
+    except ValueError as exc:
+        raise d.FetchError(url, str(exc), retryable=False) from exc
+
+
+def _parse_retry_after(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return None
+    return val if math.isfinite(val) and val >= 0.0 else None
+
+
+def _build_doc(
+    url: str, resp: httpx.Response, body: str, fetched_at: datetime, *, not_modified: bool = False
+) -> d.RawDocument:
+    return d.RawDocument(
+        url=url, status_code=resp.status_code, content_type=resp.headers.get("content-type", ""),
+        body=body, fetched_at=fetched_at, not_modified=not_modified,
+        etag=resp.headers.get("etag"), last_modified=resp.headers.get("last-modified"),
+    )
+
+
+def _read_capped_body(url: str, resp: httpx.Response, max_bytes: int) -> str:
+    msg = "Response exceeds max_response_bytes"
+    raw_len = resp.headers.get("content-length")
+    len_text = raw_len.strip() if raw_len is not None else ""
+    if len_text.isascii() and len_text.isdigit() and int(len_text) > max_bytes:
+        raise d.FetchError(url, msg, status_code=resp.status_code, retryable=False)
+    buf = bytearray()
+    for chunk in resp.iter_bytes():
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise d.FetchError(url, msg, status_code=resp.status_code, retryable=False)
+    try:
+        return bytes(buf).decode(resp.encoding or "utf-8", errors="replace")
+    except LookupError:
+        return bytes(buf).decode("utf-8", errors="replace")
+
+
+def _raise_err(exc: Exception) -> d.RawDocument:
+    raise exc
+
+
+class CompliantHttpFetcher:
+    """Synchronous HTTP fetcher enforcing robots.txt, rate limits, retries, and body caps."""
+
+    def __init__(
+        self, client: httpx.Client, robots: RobotsPolicy, rate_limiter: RateLimiter, *,
+        http_cache: HttpCache | None = None, user_agent: str = "FaramirBot/0.1",
+        max_retries: int = 3, max_redirects: int = 5, base_backoff_seconds: float = 1.0,
+        max_backoff_seconds: float = 60.0, max_response_bytes: int = 5_242_880,
+        sleep: Callable[[float], None] | None = None,
+        jitter_fn: Callable[[float, float], float] | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._client, self._robots, self._rate_limiter = client, robots, rate_limiter
+        self._http_cache, self._user_agent = http_cache, user_agent
+        self._max_retries, self._max_redirects = max_retries, max_redirects
+        self._base_backoff, self._max_backoff = base_backoff_seconds, max_backoff_seconds
+        self._max_response_bytes = max_response_bytes
+        self._sleep = sleep or time.sleep
+        self._jitter_fn = jitter_fn or random.uniform
+        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
+
+    def fetch(self, url: str, *, headers: Mapping[str, str] | None = None) -> d.RawDocument:
+        """Fetch url synchronously with compliance checks, redirects, caching, and retries."""
+        _validate_url(url)
+        base_headers = httpx.Headers(headers or {})
+        if "user-agent" not in base_headers:
+            base_headers["User-Agent"] = self._user_agent
+        effective_ua, initial_origin, current_url = base_headers["user-agent"], _origin(url), url
+
+        for redirects_followed in range(self._max_redirects + 1):
+            self._enforce_compliance(current_url, effective_ua)
+            hop_headers = self._build_hop_headers(base_headers, current_url, url, initial_origin)
+            outcome = self._request_with_retries(current_url, hop_headers)
+            if isinstance(outcome, d.RawDocument):
+                return outcome
+            current_url = self._resolve_redirect(current_url, outcome, redirects_followed)
+        raise AssertionError("Unreachable redirect loop exit")
+
+    def _enforce_compliance(self, url: str, effective_ua: str) -> None:
+        if not self._robots.is_allowed(url, effective_ua):
+            raise d.PolicyBlockedError(url, "Blocked by robots.txt")
+        delay = self._robots.crawl_delay(url, effective_ua)
+        domain = (urlsplit(url).hostname or "").lower()
+        self._rate_limiter.acquire(domain, min_interval_seconds=delay if delay is not None else 0.0)
+
+    def _build_hop_headers(
+        self, base: httpx.Headers, current_url: str, initial_url: str,
+        initial_origin: tuple[str, str],
+    ) -> httpx.Headers:
+        hop = httpx.Headers(base)
+        if _origin(current_url) != initial_origin:
+            for name in _CROSS_ORIGIN_STRIP_HEADERS:
+                hop.pop(name, None)
+        if current_url != initial_url:
+            for name in _CONDITIONAL_HEADERS:
+                hop.pop(name, None)
+        cached = self._http_cache.get(current_url) if self._http_cache is not None else None
+        if cached is not None and cached.etag:
+            hop["If-None-Match"] = cached.etag
+        if cached is not None and cached.last_modified:
+            hop["If-Modified-Since"] = cached.last_modified
+        return hop
+
+    def _resolve_redirect(self, current_url: str, redirect: _Redirect, followed: int) -> str:
+        if not redirect.location:
+            raise d.FetchError(
+                current_url, "Redirect missing Location header", status_code=redirect.status_code
+            )
+        if followed >= self._max_redirects:
+            raise d.FetchError(
+                current_url, f"Exceeded max_redirects ({self._max_redirects})",
+                status_code=redirect.status_code,
+            )
+        next_url = urljoin(current_url, redirect.location)
+        _validate_url(next_url)
+        return next_url
+
+    def _request_with_retries(self, url: str, headers: httpx.Headers) -> d.RawDocument | _Redirect:
+        for attempt in range(self._max_retries + 1):
+            try:
+                with self._client.stream("GET", url, headers=headers, follow_redirects=False) as r:
+                    outcome = self._handle_response(url, r, attempt)
+            except httpx.TransportError as exc:
+                if attempt >= self._max_retries:
+                    raise d.FetchError(url, str(exc), retryable=True) from exc
+                self._sleep(self._compute_backoff(attempt, None))
+                continue
+            if isinstance(outcome, float):
+                self._sleep(outcome)
+                continue
+            return outcome
+        raise AssertionError("Unreachable retry loop exit")
+
+    def _handle_response(
+        self, url: str, resp: httpx.Response, attempt: int
+    ) -> d.RawDocument | _Redirect | float:
+        status = resp.status_code
+        if 200 <= status < 300:
+            return self._read_success_response(url, resp)
+        handler = _STATUS_DISPATCH.get(status)
+        if handler is not None:
+            return handler(self, url, resp)
+        if status in _RETRYABLE_STATUSES and attempt < self._max_retries:
+            return self._compute_backoff(attempt, resp.headers.get("retry-after"))
+        raise d.FetchError(
+            url, f"HTTP {status}", status_code=status, retryable=status in _RETRYABLE_STATUSES
+        )
+
+    def _read_success_response(self, url: str, resp: httpx.Response) -> d.RawDocument:
+        body = _read_capped_body(url, resp, self._max_response_bytes)
+        now = self._clock()
+        etag, last_mod = resp.headers.get("etag"), resp.headers.get("last-modified")
+        if self._http_cache is not None and (etag or last_mod):
+            self._http_cache.put(d.HttpCacheEntry(
+                url=url, etag=etag, last_modified=last_mod,
+                status_code=resp.status_code, updated_at=now,
+            ))
+        return _build_doc(url, resp, body, now, not_modified=False)
+
+    def _compute_backoff(self, attempt: int, retry_after: str | None) -> float:
+        parsed = _parse_retry_after(retry_after)
+        if parsed is not None:
+            return min(self._max_backoff, parsed)
+        exp_delay = self._base_backoff * (1 << attempt) + self._jitter_fn(0.0, self._base_backoff)
+        return min(self._max_backoff, max(0.0, float(exp_delay)))
+
+
+_StatusHandler = Callable[[CompliantHttpFetcher, str, httpx.Response], d.RawDocument | _Redirect]
+_STATUS_DISPATCH: dict[int, _StatusHandler] = {
+    **{c: lambda _f, _u, r: _Redirect(r.status_code, r.headers.get("location"))
+       for c in (301, 302, 303, 307, 308)},
+    304: lambda f, u, r: _build_doc(u, r, "", f._clock(), not_modified=True),
+    402: lambda _f, u, r: _raise_err(
+        d.NeedsPaidApiError(u, "HTTP 402 Payment Required", status_code=r.status_code)
+    ),
+    **{c: lambda _f, u, r: _raise_err(
+        d.PolicyBlockedError(u, f"HTTP {r.status_code}", status_code=r.status_code)
+    ) for c in (401, 403, 451)},
+}
