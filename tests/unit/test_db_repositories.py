@@ -1,0 +1,641 @@
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+from psycopg.types.json import Jsonb
+
+from faramir.domain import (
+    AlertSeverity,
+    ConnectorTier,
+    ConnectorType,
+    ContractViolation,
+    HttpCacheEntry,
+    Mention,
+    QuarantinedBatch,
+    QuarantineStatus,
+    RunStatus,
+    ScrapeRun,
+    SelectorOrigin,
+    SelectorVersionRecord,
+    SourceCheckpoint,
+    from_pg_bigint,
+    to_pg_bigint,
+)
+from faramir.infrastructure.db import (
+    ConnectionPoolLike,
+    PostgresCheckpointRepository,
+    PostgresHttpCache,
+    PostgresMentionRepository,
+    PostgresQuarantineRepository,
+    PostgresRunRepository,
+    PostgresSelectorRepository,
+    create_pool,
+    run_migrations,
+)
+from faramir.ports import (
+    CheckpointRepository,
+    HttpCache,
+    MentionRepository,
+    QuarantineRepository,
+    RunRepository,
+    SelectorRepository,
+)
+
+_UNSET = object()
+
+
+class RecordedExecute:
+    def __init__(self, sql: str, params: Any, has_params: bool) -> None:
+        self.sql = sql
+        self.params = params
+        self.has_params = has_params
+
+
+class RecordedExecuteMany:
+    def __init__(self, sql: str, params_seq: list[Any]) -> None:
+        self.sql = sql
+        self.params_seq = params_seq
+
+
+class FakeCursor:
+    def __init__(self, pool: FakePool) -> None:
+        self._pool = pool
+        self._current_rows: list[tuple[Any, ...]] = []
+
+    def __enter__(self) -> FakeCursor:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        return None
+
+    def execute(self, sql: str, params: Any = _UNSET) -> None:
+        has_params = params is not _UNSET
+        recorded_params = None if not has_params else params
+        self._pool.executed.append(RecordedExecute(sql, recorded_params, has_params))
+        if self._pool.results:
+            self._current_rows = list(self._pool.results.pop(0))
+        else:
+            self._current_rows = []
+
+    def executemany(self, sql: str, params_seq: Sequence[Any]) -> None:
+        self._pool.executemany_calls.append(RecordedExecuteMany(sql, list(params_seq)))
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        if not self._current_rows:
+            return None
+        return self._current_rows[0]
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self._current_rows)
+
+
+class FakeConnection:
+    def __init__(self, pool: FakePool) -> None:
+        self._pool = pool
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        self._pool.transactions_started += 1
+        try:
+            yield
+        except Exception:
+            self._pool.transactions_rolled_back += 1
+            raise
+        self._pool.transactions_committed += 1
+
+    def cursor(self) -> FakeCursor:
+        return FakeCursor(self._pool)
+
+
+class FakePool:
+    def __init__(self, results: list[list[tuple[Any, ...]]] | None = None) -> None:
+        self.results: list[list[tuple[Any, ...]]] = list(results or [])
+        self.executed: list[RecordedExecute] = []
+        self.executemany_calls: list[RecordedExecuteMany] = []
+        self.transactions_started = 0
+        self.transactions_committed = 0
+        self.transactions_rolled_back = 0
+
+    @contextmanager
+    def connection(self) -> Iterator[FakeConnection]:
+        yield FakeConnection(self)
+
+
+def _assert_typed_repos(
+    pool: ConnectionPoolLike,
+) -> tuple[
+    MentionRepository,
+    RunRepository,
+    CheckpointRepository,
+    SelectorRepository,
+    QuarantineRepository,
+    HttpCache,
+]:
+    return (
+        PostgresMentionRepository(pool),
+        PostgresRunRepository(pool),
+        PostgresCheckpointRepository(pool),
+        PostgresSelectorRepository(pool),
+        PostgresQuarantineRepository(pool),
+        PostgresHttpCache(pool),
+    )
+
+
+def _make_mention(
+    *,
+    source_id: str = "hn-main",
+    external_id: str = "ext-1",
+    body: str = "hello world",
+    simhash: int = (1 << 63) + 42,
+    near_dup_cluster_id: str | None = None,
+) -> Mention:
+    now = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
+    return Mention(
+        source_id=source_id,
+        external_id=external_id,
+        canonical_url=f"https://example.com/{external_id}",
+        thread_id="thread-1",
+        author_handle="alice",
+        published_at=now,
+        fetched_at=now,
+        title="Title",
+        body=body,
+        rating=85.5,
+        tags=("ai", "search"),
+        content_hash="a" * 64,
+        simhash=simhash,
+        near_dup_cluster_id=near_dup_cluster_id,
+        selector_version="1.0.0+12345678",
+        raw_meta={"k": "v"},
+    )
+
+
+def _make_selector_record(
+    *,
+    source_id: str = "hn-main",
+    version: str = "1.0.0+11111111",
+    spec_hash: str | None = None,
+    is_active: bool = False,
+    created_by: SelectorOrigin = SelectorOrigin.GIT_SEED,
+) -> SelectorVersionRecord:
+    return SelectorVersionRecord(
+        source_id=source_id,
+        connector_type=ConnectorType.HACKER_NEWS,
+        version=version,
+        tier=ConnectorTier.API_FEED,
+        spec_yaml="version: '1.0.0'\n",
+        spec_hash=spec_hash or ("1" * 64),
+        is_active=is_active,
+        created_by=created_by,
+        verified_at=datetime(2026, 1, 15, 12, 0, tzinfo=UTC),
+        created_at=datetime(2026, 1, 15, 12, 0, tzinfo=UTC),
+    )
+
+
+def _selector_row(record: SelectorVersionRecord) -> tuple[Any, ...]:
+    return (
+        record.source_id,
+        record.connector_type.value,
+        record.version,
+        int(record.tier),
+        record.spec_yaml,
+        record.spec_hash,
+        record.is_active,
+        record.created_by.value,
+        record.verified_at,
+        record.created_at,
+    )
+
+
+def test_repositories_satisfy_runtime_and_static_protocols() -> None:
+    pool = FakePool()
+    mention_repo, run_repo, checkpoint_repo, selector_repo, quarantine_repo, http_cache = (
+        _assert_typed_repos(pool)
+    )
+    assert isinstance(pool, ConnectionPoolLike)
+    assert isinstance(mention_repo, MentionRepository)
+    assert isinstance(run_repo, RunRepository)
+    assert isinstance(checkpoint_repo, CheckpointRepository)
+    assert isinstance(selector_repo, SelectorRepository)
+    assert isinstance(quarantine_repo, QuarantineRepository)
+    assert isinstance(http_cache, HttpCache)
+
+
+def test_create_pool_validation() -> None:
+    with pytest.raises(ValueError):
+        create_pool("mysql://user:pass@localhost/db")
+    with pytest.raises(ValueError):
+        create_pool("postgresql://localhost/db", min_size=-1)
+    with pytest.raises(ValueError):
+        create_pool("postgresql://localhost/db", min_size=3, max_size=2)
+    with pytest.raises(ValueError):
+        create_pool("postgresql://localhost/db", min_size=0, max_size=0)
+    with pytest.raises(ValueError):
+        create_pool("postgresql://localhost/db", timeout=0.0)
+
+
+def test_run_migrations_rejects_invalid_dir(tmp_path: Path) -> None:
+    pool = FakePool()
+    with pytest.raises(ValueError):
+        run_migrations(pool, tmp_path / "missing")
+    file_path = tmp_path / "not_a_dir.sql"
+    file_path.write_text("SELECT 1;", encoding="utf-8")
+    with pytest.raises(ValueError):
+        run_migrations(pool, file_path)
+
+
+def test_run_migrations_applies_sorted_unapplied_sql_without_params(tmp_path: Path) -> None:
+    (tmp_path / "002_second.sql").write_text("CREATE TABLE t2 (id INT);", encoding="utf-8")
+    (tmp_path / "001_first.sql").write_text("CREATE TABLE t1 (id INT);", encoding="utf-8")
+    (tmp_path / "003_third.sql").write_text("CREATE TABLE t3 (id INT);", encoding="utf-8")
+    (tmp_path / "README.md").write_text("ignore me", encoding="utf-8")
+
+    # Executed: lock, create table, select applied, exec 002, insert 002, exec 003, insert 003
+    pool = FakePool(results=[[], [], [("001_first.sql",)], [], [], [], []])
+    applied = run_migrations(pool, tmp_path)
+
+    assert applied == ("002_second.sql", "003_third.sql")
+    assert pool.transactions_committed == 1
+    assert "pg_advisory_xact_lock" in pool.executed[0].sql
+    assert "CREATE TABLE IF NOT EXISTS schema_migrations" in pool.executed[1].sql
+
+    sql_002_call = pool.executed[3]
+    assert sql_002_call.sql == "CREATE TABLE t2 (id INT);"
+    assert sql_002_call.has_params is False
+
+    sql_003_call = pool.executed[5]
+    assert sql_003_call.sql == "CREATE TABLE t3 (id INT);"
+    assert sql_003_call.has_params is False
+
+
+def test_mention_repo_empty_early_returns() -> None:
+    pool = FakePool()
+    repo = PostgresMentionRepository(pool)
+
+    assert repo.upsert_batch([], uuid4()) == 0
+    assert repo.find_existing_urls([]) == {}
+    assert pool.executed == []
+    assert pool.executemany_calls == []
+
+
+def test_mention_repo_upsert_dedupes_high_bit_simhash_and_16_columns() -> None:
+    pool = FakePool()
+    repo = PostgresMentionRepository(pool)
+    run_id = uuid4()
+    high_bit_simhash = (1 << 63) + 999
+    m1 = _make_mention(external_id="dup-1", body="stale", simhash=10)
+    m2 = _make_mention(
+        external_id="dup-1",
+        body="fresh",
+        simhash=high_bit_simhash,
+        near_dup_cluster_id="cluster-9",
+    )
+
+    affected = repo.upsert_batch([m1, m2], run_id)
+
+    assert affected == 1
+    assert pool.transactions_committed == 1
+    assert len(pool.executemany_calls) == 1
+    call = pool.executemany_calls[0]
+    assert len(call.params_seq) == 1
+    row_params = call.params_seq[0]
+    assert row_params[9] == 85.5
+    assert row_params[10] == ["ai", "search"]
+    assert row_params[12] == to_pg_bigint(high_bit_simhash)
+    assert row_params[12] < 0
+    assert isinstance(row_params[16], Jsonb)
+
+    sql_norm = " ".join(call.sql.split())
+    for col in (
+        "canonical_url = EXCLUDED.canonical_url",
+        "thread_id = EXCLUDED.thread_id",
+        "author_handle = EXCLUDED.author_handle",
+        "published_at = EXCLUDED.published_at",
+        "fetched_at = EXCLUDED.fetched_at",
+        "title = EXCLUDED.title",
+        "body = EXCLUDED.body",
+        "rating = EXCLUDED.rating",
+        "tags = EXCLUDED.tags",
+        "content_hash = EXCLUDED.content_hash",
+        "simhash = EXCLUDED.simhash",
+        "near_dup_cluster_id = COALESCE("
+        "mentions.near_dup_cluster_id, EXCLUDED.near_dup_cluster_id)",
+        "selector_version = EXCLUDED.selector_version",
+        "run_id = EXCLUDED.run_id",
+        "raw_meta = EXCLUDED.raw_meta",
+        "updated_at = CASE WHEN (mentions.title, mentions.body, mentions.rating, "
+        "mentions.tags, mentions.content_hash) IS DISTINCT FROM",
+    ):
+        assert col in sql_norm
+
+
+def test_mention_repo_find_existing_urls_and_recent_simhashes() -> None:
+    high_bit = (1 << 63) + 77
+    pool = FakePool(
+        results=[
+            [
+                ("https://example.com/1", "src-a", "ext-1"),
+                ("https://example.com/1", "src-b", "ext-2"),
+            ],
+            [
+                (to_pg_bigint(high_bit), ("b" * 64) + "  ", "cluster-1"),
+            ],
+        ]
+    )
+    repo = PostgresMentionRepository(pool)
+
+    urls_map = repo.find_existing_urls(["https://example.com/1", "https://example.com/1"])
+    assert urls_map == {"https://example.com/1": ("src-a", "ext-1")}
+    assert pool.executed[0].params == (["https://example.com/1"],)
+
+    candidates = repo.find_recent_simhashes(datetime(2026, 1, 1, 0, 0, tzinfo=UTC))
+    assert len(candidates) == 1
+    assert candidates[0].simhash == high_bit
+    assert from_pg_bigint(to_pg_bigint(high_bit)) == high_bit
+    assert candidates[0].content_hash == "b" * 64
+    assert candidates[0].near_dup_cluster_id == "cluster-1"
+
+
+def test_run_repo_lifecycle_and_volume_baseline() -> None:
+    now = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
+    run = ScrapeRun(
+        run_id=uuid4(),
+        source_id="hn-main",
+        connector_type=ConnectorType.HACKER_NEWS,
+        selector_version="1.0.0+12345678",
+        status=RunStatus.RUNNING,
+        started_at=now,
+        null_rates={"title": 0.1},
+        run_meta={"page": 1},
+    )
+    pool = FakePool(
+        results=[
+            [],
+            [],
+            [(0, 0.0)],
+            [(4, 18.5)],
+        ]
+    )
+    repo = PostgresRunRepository(pool)
+
+    created = repo.create_run(run)
+    assert created == run
+    assert isinstance(pool.executed[0].params[12], Jsonb)
+    assert isinstance(pool.executed[0].params[15], Jsonb)
+
+    finished = run.model_copy(
+        update={
+            "status": RunStatus.SUCCEEDED,
+            "finished_at": now,
+            "items_fetched": 20,
+            "items_upserted": 18,
+            "contract_passed": True,
+        }
+    )
+    repo.finish_run(finished)
+    assert pool.executed[1].params[0] == "succeeded"
+    assert pool.executed[1].params[-1] == run.run_id
+
+    cold = repo.get_volume_baseline("hn-main", 7)
+    assert cold.run_count == 0
+    assert cold.median_items == 0.0
+    sql_norm = " ".join(pool.executed[2].sql.split())
+    assert "make_interval(days => %s)" in sql_norm
+    assert "COALESCE( PERCENTILE_CONT(0.5)" in sql_norm
+
+    warm = repo.get_volume_baseline("hn-main", 14)
+    assert warm.run_count == 4
+    assert warm.median_items == 18.5
+
+    with pytest.raises(ValueError):
+        repo.get_volume_baseline("hn-main", 0)
+
+
+def test_checkpoint_and_http_cache_repositories() -> None:
+    now = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
+    pool = FakePool(
+        results=[
+            [],
+            [("hn-main", "cur-9", now, now)],
+            [],
+            [],
+            [("https://example.com/feed", '"etag-1"', "Mon, 01 Jan 2026 00:00:00 GMT", 200, now)],
+            [],
+        ]
+    )
+    cp_repo = PostgresCheckpointRepository(pool)
+    cache_repo = PostgresHttpCache(pool)
+
+    assert cp_repo.get("hn-main") is None
+    cp = cp_repo.get("hn-main")
+    assert cp is not None
+    assert cp.cursor == "cur-9"
+    cp_repo.save(SourceCheckpoint(source_id="hn-main", cursor="cur-10", updated_at=now))
+    assert "ON CONFLICT (source_id) DO UPDATE" in pool.executed[2].sql
+
+    assert cache_repo.get("https://example.com/feed") is None
+    entry = cache_repo.get("https://example.com/feed")
+    assert entry is not None
+    assert entry.etag == '"etag-1"'
+    cache_repo.put(
+        HttpCacheEntry(
+            url="https://example.com/feed",
+            etag='"etag-2"',
+            status_code=304,
+            updated_at=now,
+        )
+    )
+    assert "ON CONFLICT (url) DO UPDATE" in pool.executed[5].sql
+
+
+def test_selector_repo_seed_from_yaml_all_branches(caplog: pytest.LogCaptureFixture) -> None:
+    git_rec_1 = _make_selector_record(
+        version="1.0.0+11111111", spec_hash="1" * 64, created_by=SelectorOrigin.GIT_SEED
+    )
+    git_rec_1_active = git_rec_1.model_copy(update={"is_active": True})
+    git_rec_2 = _make_selector_record(
+        version="2.0.0+22222222", spec_hash="2" * 64, created_by=SelectorOrigin.GIT_SEED
+    )
+    git_rec_2_active = git_rec_2.model_copy(update={"is_active": True})
+    healed_active = _make_selector_record(
+        version="1.0.1+99999999",
+        spec_hash="9" * 64,
+        is_active=True,
+        created_by=SelectorOrigin.SELF_HEAL_LLM,
+    )
+
+    # 1. Empty DB -> insert & activate
+    pool_empty = FakePool(results=[[], [], [], [_selector_row(git_rec_1_active)]])
+    res_empty = PostgresSelectorRepository(pool_empty).seed_from_yaml(git_rec_1)
+    assert res_empty.is_active is True
+    assert res_empty.spec_hash == git_rec_1.spec_hash
+
+    # 2. Duplicate active spec_hash -> no-op
+    pool_dup = FakePool(
+        results=[[], [_selector_row(git_rec_1_active)], [_selector_row(git_rec_1_active)]]
+    )
+    res_dup = PostgresSelectorRepository(pool_dup).seed_from_yaml(git_rec_1)
+    assert res_dup == git_rec_1_active
+    assert len(pool_dup.executed) == 3
+
+    # 3. Git rollback: inactive spec_hash + git_seed/human active -> reactivate matching
+    pool_rollback = FakePool(
+        results=[
+            [],
+            [_selector_row(git_rec_1)],
+            [_selector_row(git_rec_2_active)],
+            [],
+            [_selector_row(git_rec_1_active)],
+        ]
+    )
+    res_rollback = PostgresSelectorRepository(pool_rollback).seed_from_yaml(git_rec_1)
+    assert res_rollback.is_active is True
+    assert res_rollback.version == git_rec_1.version
+
+    # 4. Active git_seed + new hash -> deactivate old, insert new active
+    pool_swap = FakePool(
+        results=[[], [], [_selector_row(git_rec_1_active)], [], [_selector_row(git_rec_2_active)]]
+    )
+    res_swap = PostgresSelectorRepository(pool_swap).seed_from_yaml(git_rec_2)
+    assert res_swap.is_active is True
+    assert res_swap.version == git_rec_2.version
+
+    # 5a. Active self_heal_llm + new hash, force_activate=False -> keep self-heal
+    caplog.set_level(logging.WARNING)
+    caplog.clear()
+    pool_keep_new = FakePool(
+        results=[[], [], [_selector_row(healed_active)], [_selector_row(git_rec_2)]]
+    )
+    res_keep_new = PostgresSelectorRepository(pool_keep_new).seed_from_yaml(git_rec_2)
+    assert res_keep_new == healed_active
+    assert "keeping self-healed active selector" in caplog.text.lower()
+
+    # 5b. Active self_heal_llm + existing inactive hash, force_activate=False -> keep self-heal
+    caplog.clear()
+    pool_keep_old = FakePool(
+        results=[[], [_selector_row(git_rec_1)], [_selector_row(healed_active)]]
+    )
+    res_keep_old = PostgresSelectorRepository(pool_keep_old).seed_from_yaml(git_rec_1)
+    assert res_keep_old == healed_active
+    assert "keeping self-healed active selector" in caplog.text.lower()
+
+    # 6. Active self_heal_llm + force_activate=True -> deactivate self-heal, activate git seed
+    pool_force = FakePool(
+        results=[
+            [],
+            [_selector_row(git_rec_1)],
+            [_selector_row(healed_active)],
+            [],
+            [_selector_row(git_rec_1_active)],
+        ]
+    )
+    res_force = PostgresSelectorRepository(pool_force).seed_from_yaml(
+        git_rec_1, force_activate=True
+    )
+    assert res_force.is_active is True
+    assert res_force.version == git_rec_1.version
+
+
+def test_selector_repo_save_version_and_history_validation() -> None:
+    rec = _make_selector_record(created_by=SelectorOrigin.SELF_HEAL_LLM)
+    rec_active = rec.model_copy(update={"is_active": True})
+    pool = FakePool(
+        results=[
+            [],
+            [],
+            [_selector_row(rec_active)],
+            [_selector_row(rec_active)],
+            [_selector_row(rec_active)],
+        ]
+    )
+    repo = PostgresSelectorRepository(pool)
+
+    saved = repo.save_version(rec, activate=True)
+    assert saved.is_active is True
+    assert "pg_advisory_xact_lock" in pool.executed[0].sql
+    assert "UPDATE selector_versions SET is_active = FALSE" in pool.executed[1].sql
+
+    assert repo.get_active("hn-main") == rec_active
+    assert list(repo.list_history("hn-main", limit=5)) == [rec_active]
+
+    with pytest.raises(ValueError):
+        repo.list_history("hn-main", limit=0)
+
+
+def test_quarantine_repo_serialization_list_and_resolve() -> None:
+    now = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
+    batch_id = UUID("11111111-1111-1111-1111-111111111111")
+    run_id = UUID("22222222-2222-2222-2222-222222222222")
+    violation = ContractViolation(
+        rule_name="volume_drop",
+        message="Too few items",
+        field_name="body",
+        severity=AlertSeverity.CRITICAL,
+        observed=0,
+        expected=10,
+    )
+    batch = QuarantinedBatch(
+        batch_id=batch_id,
+        run_id=run_id,
+        source_id="hn-main",
+        selector_version="1.0.0+12345678",
+        status=QuarantineStatus.PENDING_REVIEW,
+        item_count=2,
+        violations=(violation,),
+        sample_mentions=({"external_id": "1", "body": "sample"},),
+        source_url="https://news.ycombinator.com",
+        content_type="text/html",
+        raw_payload="<html></html>",
+        raw_payload_truncated=False,
+        dom_snippet="<div></div>",
+        created_at=now,
+        resolved_at=None,
+    )
+    db_row = (
+        batch_id,
+        run_id,
+        "hn-main",
+        "1.0.0+12345678",
+        "pending_review",
+        2,
+        [violation.model_dump(mode="json")],
+        [{"external_id": "1", "body": "sample"}],
+        "https://news.ycombinator.com",
+        "text/html",
+        "<html></html>",
+        False,
+        "<div></div>",
+        now,
+        None,
+    )
+    pool = FakePool(results=[[], [db_row], [db_row], []])
+    repo = PostgresQuarantineRepository(pool)
+
+    repo.save_batch(batch)
+    save_params = pool.executed[0].params
+    assert isinstance(save_params[6], Jsonb)
+    assert isinstance(save_params[7], Jsonb)
+    assert save_params[8] == "https://news.ycombinator.com"
+    assert save_params[9] == "text/html"
+
+    pending_all = repo.list_pending()
+    assert len(pending_all) == 1
+    assert pending_all[0] == batch
+    assert pool.executed[1].has_params is False
+
+    pending_filtered = repo.list_pending("hn-main")
+    assert len(pending_filtered) == 1
+    assert pool.executed[2].params == ("hn-main",)
+
+    repo.mark_resolved(batch_id, QuarantineStatus.HEALED)
+    assert pool.executed[3].params == ("healed", batch_id)
+
+    with pytest.raises(ValueError):
+        repo.mark_resolved(batch_id, QuarantineStatus.PENDING_REVIEW)
