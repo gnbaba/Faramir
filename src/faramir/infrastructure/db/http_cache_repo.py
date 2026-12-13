@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+from faramir.domain import HttpCacheEntry
+from faramir.infrastructure.db.pool import ConnectionPoolLike
+
+_UPSERT_CACHE_SQL = """
+INSERT INTO http_cache_entries (url, etag, last_modified, status_code, updated_at)
+VALUES (%s, %s, %s, %s, %s)
+ON CONFLICT (url) DO UPDATE SET
+    etag = EXCLUDED.etag,
+    last_modified = EXCLUDED.last_modified,
+    status_code = EXCLUDED.status_code,
+    updated_at = EXCLUDED.updated_at
+"""
+
+
+class PostgresHttpCache:
+    """Synchronous PostgreSQL HttpCache implementation."""
+
+    def __init__(self, pool: ConnectionPoolLike) -> None:
+        self._pool = pool
+
+    def get(self, url: str) -> HttpCacheEntry | None:
+        """Return cached ETag/Last-Modified metadata for url, if present."""
+        with self._pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT url, etag, last_modified, status_code, updated_at "
+                "FROM http_cache_entries WHERE url = %s",
+                (url,),
+            )
+            row = cur.fetchone()
+
+        if row is None:
+            return None
+
+        return HttpCacheEntry(
+            url=str(row[0]),
+            etag=str(row[1]) if row[1] is not None else None,
+            last_modified=str(row[2]) if row[2] is not None else None,
+            status_code=int(row[3]),
+            updated_at=row[4],
+        )
+
+    def put(self, entry: HttpCacheEntry) -> None:
+        """Persist updated conditional HTTP cache metadata."""
+        params = (
+            entry.url,
+            entry.etag,
+            entry.last_modified,
+            entry.status_code,
+            entry.updated_at,
+        )
+        with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute(_UPSERT_CACHE_SQL, params)
