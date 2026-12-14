@@ -1,0 +1,919 @@
+from __future__ import annotations
+
+import ast
+import io
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from types import TracebackType
+from typing import Any
+from uuid import uuid4
+
+import httpx
+import pytest
+import yaml
+from rich.console import Console
+from typer.testing import CliRunner
+
+from faramir.connectors.discovery import (
+    DiscoveryPreview,
+    SourceDiscoveryService,
+    slugify_source_id,
+)
+from faramir.connectors.registry import build_default_registry
+from faramir.domain import (
+    ConnectorType,
+    DataContract,
+    FetchError,
+    PolicyBlockedError,
+    RawDocument,
+    RawMention,
+    RunStatus,
+    ScrapeRun,
+    SelectorConfig,
+    SourceConfig,
+)
+from faramir.harness.validator import DataContractValidator
+from faramir.healing.loop import validate_repair_boundaries
+from faramir.infrastructure.config import (
+    AppConfig,
+    load_app_config,
+    load_data_contract,
+    load_selector_config,
+    parse_selector_yaml,
+)
+from faramir.infrastructure.llm import OpenAICompatibleRepairer
+from faramir.interfaces import cli as cli_mod
+from faramir.interfaces.bootstrap import (
+    DbReadContainer,
+    DiscoveryContainer,
+    append_source_to_config,
+    build_discovery_service,
+    resolve_default_migrations_dir,
+)
+from faramir.interfaces.console import render_discovery_preview
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_RUNNER = CliRunner()
+_NOW = datetime(2026, 12, 13, 10, 0, tzinfo=UTC)
+
+_SAMPLE_RSS_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Engineering Feed</title>
+    <link>https://blog.example.com</link>
+    <item>
+      <guid>post-1</guid>
+      <title>Post One</title>
+      <link>https://blog.example.com/posts/1</link>
+      <author>alice</author>
+      <pubDate>Sun, 13 Dec 2026 09:00:00 GMT</pubDate>
+      <description>Postgres indexing improvements for signal ingestion.</description>
+    </item>
+    <item>
+      <guid>post-2</guid>
+      <title>Post Two</title>
+      <link>https://blog.example.com/posts/2</link>
+      <author>bob</author>
+      <pubDate>Sun, 13 Dec 2026 08:00:00 GMT</pubDate>
+      <description>Deterministic selectors reduce scraping drift.</description>
+    </item>
+    <item>
+      <guid>post-3</guid>
+      <title>Post Three</title>
+      <link>https://blog.example.com/posts/3</link>
+      <author>carol</author>
+      <pubDate>Sun, 13 Dec 2026 07:00:00 GMT</pubDate>
+      <description>Zero LLM default path keeps cron jobs predictable.</description>
+    </item>
+    <item>
+      <guid>post-4</guid>
+      <title>Post Four</title>
+      <link>https://blog.example.com/posts/4</link>
+      <author>dave</author>
+      <pubDate>Sun, 13 Dec 2026 06:00:00 GMT</pubDate>
+      <description>Fourth item should be capped at 3 preview rows.</description>
+    </item>
+  </channel>
+</rss>
+"""
+
+_SAMPLE_DISCOURSE_JSON = json.dumps(
+    {
+        "latest_posts": [
+            {
+                "id": 101,
+                "topic_id": 55,
+                "topic_slug": "postgres-upgrade",
+                "topic_title": "Postgres upgrade tips",
+                "post_number": 1,
+                "username": "alice",
+                "created_at": "2026-12-13T09:00:00Z",
+                "cooked": "<p>Upgraded cleanly with zero downtime.</p>",
+            },
+            {
+                "id": 102,
+                "topic_id": 55,
+                "topic_slug": "postgres-upgrade",
+                "topic_title": "Postgres upgrade tips",
+                "post_number": 2,
+                "username": "bob",
+                "created_at": "2026-12-13T09:05:00Z",
+                "cooked": "<p>Confirmed advisory locks worked well.</p>",
+            },
+        ]
+    }
+)
+
+_SAMPLE_HN_JSON = json.dumps(
+    {
+        "hits": [
+            {
+                "objectID": "42001",
+                "story_id": 42001,
+                "author": "pg_fan",
+                "created_at": "2026-12-13T09:00:00Z",
+                "title": "Show HN: Faramir ingestion engine",
+                "story_text": "PostgreSQL-native public signal engine.",
+                "url": "https://example.org/faramir",
+            }
+        ],
+        "nbPages": 1,
+    }
+)
+
+_CUSTOM_HTML = """<!doctype html>
+<html>
+  <body>
+    <section class="feedback-item" data-id="fb-1">
+      <a class="item-link" href="/items/fb-1">Item 1</a>
+      <time class="item-date" datetime="2026-12-13T09:00:00Z">Dec 13</time>
+      <p class="item-text">Great telemetry and deterministic contracts.</p>
+    </section>
+    <section class="feedback-item" data-id="fb-2">
+      <a class="item-link" href="/items/fb-2">Item 2</a>
+      <time class="item-date" datetime="2026-12-13T08:00:00Z">Dec 13</time>
+      <p class="item-text">Works smoothly on Windows 11.</p>
+    </section>
+  </body>
+</html>
+"""
+
+_VALID_DRAFT_YAML = """version: "1.0.0"
+connector_type: static_html
+tier: 2
+engine: parsel_html
+item_selector: "css:section.feedback-item"
+pagination:
+  mode: next_link
+  next_selector: "css:a.next::attr(href)"
+  max_pages: 5
+fields:
+  external_id:
+    expr:
+      - "xpath:./@data-id"
+    transform: strip
+    required: true
+  canonical_url:
+    expr:
+      - "css:a.item-link::attr(href)"
+    transform: resolve_relative_url
+    required: true
+  published_at:
+    expr:
+      - "css:time.item-date::attr(datetime)"
+    transform: parse_iso_or_fuzzy_utc
+    required: false
+  title:
+    expr:
+      - "css:a.item-link::text"
+    transform: strip
+    required: false
+  body:
+    expr:
+      - "css:p.item-text::text"
+    transform: join_whitespace
+    required: true
+"""
+
+
+class _FakeFetcher:
+    def __init__(self, responses: Mapping[str, RawDocument | Exception]) -> None:
+        self._responses = dict(responses)
+        self.requested_urls: list[str] = []
+
+    def fetch(self, url: str, *, headers: Mapping[str, str] | None = None) -> RawDocument:
+        self.requested_urls.append(url)
+        outcome = self._responses.get(url)
+        if outcome is None:
+            raise FetchError(url, "Not found", status_code=404)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def _doc(url: str, body: str, content_type: str = "text/html") -> RawDocument:
+    return RawDocument(
+        url=url,
+        status_code=200,
+        content_type=content_type,
+        body=body,
+        fetched_at=_NOW,
+    )
+
+
+def _default_spec_loader(
+    connector_type: ConnectorType,
+    source_id: str,
+) -> tuple[SelectorConfig, DataContract]:
+    registry = build_default_registry()
+    spec, _ = load_selector_config(registry.get_default_selector_path(connector_type))
+    contract = load_data_contract(
+        registry.get_default_contract_path(connector_type),
+        source_id=source_id,
+    )
+    return spec, contract
+
+
+def _build_service(
+    responses: Mapping[str, RawDocument | Exception],
+    *,
+    selector_drafter: Any = None,
+) -> tuple[SourceDiscoveryService, _FakeFetcher]:
+    fetcher = _FakeFetcher(responses)
+    service = SourceDiscoveryService(
+        fetcher=fetcher,
+        registry=build_default_registry(),
+        validator=DataContractValidator(),
+        default_spec_loader=_default_spec_loader,
+        selector_drafter=selector_drafter,
+    )
+    return service, fetcher
+
+
+def test_slugify_source_id_valid_and_collision_safe() -> None:
+    slug = slugify_source_id("https://www.Meta.Discourse.org/latest")
+    assert slug == "meta-discourse-org"
+    assert slugify_source_id("https://www.Meta.Discourse.org/", existing_ids={slug}) == (
+        "meta-discourse-org_2"
+    )
+    assert (
+        slugify_source_id(
+            "https://www.Meta.Discourse.org/",
+            existing_ids={slug, "meta-discourse-org_2"},
+        )
+        == "meta-discourse-org_3"
+    )
+    # Very short host pads safely to valid SourceConfig slug
+    short_slug = slugify_source_id("https://x/feed")
+    SourceConfig(
+        source_id=short_slug,
+        connector_type=ConnectorType.RSS_ATOM,
+        base_url="https://x/feed",
+    )
+
+
+def test_discovery_container_closes_both_clients_on_normal_and_error_exit() -> None:
+    env = {
+        "FARAMIR_LLM_BASE_URL": "https://api.example.test/v1",
+        "FARAMIR_LLM_MODEL": "gpt-4o-mini",
+        "FARAMIR_LLM_API_KEY": "sk-secret",
+    }
+    with build_discovery_service(enable_llm=True, environ=env) as container:
+        assert isinstance(container, DiscoveryContainer)
+        assert container.llm_enabled is True
+        assert container.llm_client is not None
+        assert not container.http_client.is_closed
+        assert not container.llm_client.is_closed
+    assert container.http_client.is_closed is True
+    assert container.llm_client.is_closed is True
+    container.close()  # idempotent
+
+    # Error inside context still closes both clients deterministically
+    errored_container: DiscoveryContainer | None = None
+    with pytest.raises(RuntimeError, match="boom"), build_discovery_service(
+        enable_llm=True, environ=env
+    ) as c_err:
+        errored_container = c_err
+        raise RuntimeError("boom")
+    assert errored_container is not None
+    assert errored_container.http_client.is_closed is True
+    assert errored_container.llm_client is not None
+    assert errored_container.llm_client.is_closed is True
+
+
+def test_discovery_robots_blocked_and_userinfo_rejected() -> None:
+    service, _ = _build_service(
+        {
+            "https://blocked.example.com/forum": PolicyBlockedError(
+                "https://blocked.example.com/forum", "Blocked by robots.txt"
+            )
+        }
+    )
+    with pytest.raises(PolicyBlockedError):
+        service.discover("https://blocked.example.com/forum")
+
+    with pytest.raises(ValueError, match="embedded username or password"):
+        service.discover("https://user:pass@blocked.example.com/forum")
+
+
+def test_discovery_direct_rss_and_alternate_link_feed_detection() -> None:
+    # 1. Direct RSS feed (capped at 3 sample rows)
+    direct_url = "https://blog.example.com/feed.xml"
+    service, _ = _build_service(
+        {direct_url: _doc(direct_url, _SAMPLE_RSS_XML, content_type="application/rss+xml")}
+    )
+    preview = service.discover(direct_url)
+    assert preview.connector_type == ConnectorType.RSS_ATOM
+    assert preview.base_url == direct_url
+    assert preview.contract_passed is True
+    assert len(preview.sample_mentions) == 3
+
+    # 2. HTML <link rel="alternate"> resolves relative href and fetches through Fetcher
+    home_url = "https://news.example.com/articles"
+    resolved_feed = "https://news.example.com/rss/latest.xml"
+    html_with_link = (
+        '<html><head>'
+        '<link rel="alternate" type="application/rss+xml; charset=utf-8" href="/rss/latest.xml">'
+        "</head><body><h1>News</h1></body></html>"
+    )
+    alt_service, alt_fetcher = _build_service(
+        {
+            home_url: _doc(home_url, html_with_link),
+            resolved_feed: _doc(
+                resolved_feed, _SAMPLE_RSS_XML, content_type="application/rss+xml"
+            ),
+        }
+    )
+    alt_preview = alt_service.discover(home_url)
+    assert alt_preview.connector_type == ConnectorType.RSS_ATOM
+    assert alt_preview.base_url == resolved_feed
+    assert resolved_feed in alt_fetcher.requested_urls
+    assert alt_preview.contract_passed is True
+    assert len(alt_preview.sample_mentions) == 3
+
+
+def test_discovery_discourse_requires_strict_latest_posts_json_and_ignores_spa_html() -> None:
+    # Real Discourse forum
+    forum_url = "https://community.example.org/latest"
+    posts_url = "https://community.example.org/posts.json"
+    service, _ = _build_service(
+        {
+            forum_url: _doc(forum_url, "<html><body>Discourse</body></html>"),
+            posts_url: _doc(posts_url, _SAMPLE_DISCOURSE_JSON, content_type="application/json"),
+        }
+    )
+    preview = service.discover(forum_url)
+    assert preview.connector_type == ConnectorType.DISCOURSE
+    assert preview.base_url == "https://community.example.org"
+    assert preview.contract_passed is True
+    assert len(preview.sample_mentions) == 2
+
+    # SPA catch-all returning 200 OK HTML at /posts.json MUST NOT false-positive as Discourse
+    spa_url = "https://spa.example.app/discussions"
+    spa_posts = "https://spa.example.app/posts.json"
+    spa_html = "<html><body><div id='root'>SPA Shell</div></body></html>"
+    spa_service, _ = _build_service(
+        {
+            spa_url: _doc(spa_url, spa_html),
+            spa_posts: _doc(spa_posts, spa_html, content_type="text/html"),
+        }
+    )
+    spa_preview = spa_service.discover(spa_url)
+    assert spa_preview.connector_type == ConnectorType.STATIC_HTML
+    assert spa_preview.needs_manual_selectors is True
+
+
+def test_discovery_hacker_news_algolia_detected_directly() -> None:
+    hn_url = "https://hn.algolia.com/api/v1/search_by_date?tags=story"
+    service, _ = _build_service(
+        {hn_url: _doc(hn_url, _SAMPLE_HN_JSON, content_type="application/json")}
+    )
+    preview = service.discover(hn_url)
+    assert preview.connector_type == ConnectorType.HACKER_NEWS
+    assert preview.base_url == hn_url
+    assert preview.contract_passed is True
+    assert len(preview.sample_mentions) == 1
+
+
+def test_discovery_static_html_llm_drafter_boundaries_and_no_llm_fallback() -> None:
+    target_url = "https://custom.example.com/feedback"
+    html_doc = _doc(target_url, _CUSTOM_HTML)
+
+    # 1. No LLM configured -> clean needs_manual_selectors fallback
+    no_llm_service, _ = _build_service({target_url: html_doc}, selector_drafter=None)
+    no_llm_preview = no_llm_service.discover(target_url)
+    assert no_llm_preview.connector_type == ConnectorType.STATIC_HTML
+    assert no_llm_preview.needs_manual_selectors is True
+    assert no_llm_preview.sample_mentions == ()
+    assert any("FARAMIR_LLM_BASE_URL" in note for note in no_llm_preview.notes)
+
+    # 2. LLM drafter with tampered max_pages or ReDoS pattern rejected by boundary guard
+    tampered_max_pages = _VALID_DRAFT_YAML.replace("max_pages: 5", "max_pages: 99")
+    redos_yaml = _VALID_DRAFT_YAML.replace(
+        "transform: strip\n    required: true",
+        'transform: regex_group\n    pattern: "(a+)+$"\n    required: true',
+    )
+
+    def _make_mock_llm_transport(proposed_yaml: str) -> httpx.MockTransport:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            assert "<untrusted_dom_snippet>" in body["messages"][1]["content"]
+            content = json.dumps({"proposed_yaml": proposed_yaml, "rationale": "drafted"})
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+        return httpx.MockTransport(_handler)
+
+    template_spec, _ = _default_spec_loader(ConnectorType.STATIC_HTML, "custom-example-com")
+    for bad_yaml in (tampered_max_pages, redos_yaml):
+        with httpx.Client(transport=_make_mock_llm_transport(bad_yaml)) as client:
+            repairer = OpenAICompatibleRepairer(
+                base_url="https://llm.example.test/v1",
+                model="test-model",
+                client=client,
+                api_key="sk-secret",
+            )
+            proposal = repairer.draft_static_html_selectors(html_doc, template_spec)
+            assert proposal is not None
+            candidate = parse_selector_yaml(proposal.proposed_yaml)
+            assert validate_repair_boundaries(template_spec, candidate) is not None
+
+    # 3. Valid LLM draft passes boundary checks and extracts preview mentions
+    with httpx.Client(transport=_make_mock_llm_transport(_VALID_DRAFT_YAML)) as client:
+        repairer = OpenAICompatibleRepairer(
+            base_url="https://llm.example.test/v1",
+            model="test-model",
+            client=client,
+            api_key="sk-secret",
+        )
+
+        def _guarded(doc: RawDocument, tmpl: SelectorConfig) -> tuple[SelectorConfig, str] | None:
+            proposal = repairer.draft_static_html_selectors(doc, tmpl)
+            if proposal is None:
+                return None
+            cand = parse_selector_yaml(proposal.proposed_yaml)
+            if validate_repair_boundaries(tmpl, cand) is not None:
+                return None
+            return cand, proposal.proposed_yaml
+
+        llm_service, _ = _build_service({target_url: html_doc}, selector_drafter=_guarded)
+        llm_preview = llm_service.discover(target_url)
+
+    assert llm_preview.connector_type == ConnectorType.STATIC_HTML
+    assert llm_preview.needs_manual_selectors is False
+    assert llm_preview.contract_passed is True
+    assert llm_preview.custom_selector_yaml is not None
+    assert llm_preview.custom_selector_config is not None
+    assert len(llm_preview.sample_mentions) == 2
+
+
+def test_append_source_to_config_preserves_comments_splices_escapes_and_mirrors_selectors(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        (
+            "# Top header comment MUST survive\n"
+            'database_url: "${DATABASE_URL}"\n'
+            "schedule_interval_minutes: 60\n"
+            "\n"
+            "# Sources comment\n"
+            "sources:\n"
+            "  - source_id: existing-src\n"
+            "    connector_type: rss_atom\n"
+            '    base_url: "https://existing.example.com/feed.xml"\n'
+            "\n"
+            "# Trailing section comment MUST stay before tag_rules\n"
+            "tag_rules:\n"
+            "  - tag: bug_report\n"
+            '    keywords: ["bug"]\n'
+        ),
+        encoding="utf-8",
+    )
+
+    first_src = SourceConfig(
+        source_id="special-site",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://example.com/feed?a=1&b=2#frag",
+        keywords=("price: $10", "tag #1 & more"),
+        selector_path="selectors/special-site.yaml",
+    )
+    append_source_to_config(
+        config_path=cfg_path,
+        source=first_src,
+        custom_selector_yaml=_VALID_DRAFT_YAML,
+    )
+
+    updated_text = cfg_path.read_text(encoding="utf-8")
+    assert "# Top header comment MUST survive" in updated_text
+    assert 'database_url: "${DATABASE_URL}"' in updated_text
+    assert "# Trailing section comment MUST stay before tag_rules" in updated_text
+    assert updated_text.index("special-site") < updated_text.index("tag_rules:")
+    assert (tmp_path / "selectors" / "special-site.yaml").is_file()
+
+    loaded = load_app_config(
+        cfg_path,
+        environ={"DATABASE_URL": "postgresql://u:p@localhost:5432/faramir"},
+    )
+    assert [s.source_id for s in loaded.sources] == ["existing-src", "special-site"]
+    assert loaded.sources[1].keywords == ("price: $10", "tag #1 & more")
+    assert loaded.sources[1].base_url == "https://example.com/feed?a=1&b=2#frag"
+    assert [r.tag for r in loaded.tag_rules] == ["bug_report"]
+
+    # Second append mirrors existing selectors/special-site.yaml cleanly
+    second_src = SourceConfig(
+        source_id="second-site",
+        connector_type=ConnectorType.RSS_ATOM,
+        base_url="https://second.example.com/rss.xml",
+    )
+    append_source_to_config(config_path=cfg_path, source=second_src)
+    loaded2 = load_app_config(
+        cfg_path,
+        environ={"DATABASE_URL": "postgresql://u:p@localhost:5432/faramir"},
+    )
+    assert [s.source_id for s in loaded2.sources] == [
+        "existing-src",
+        "special-site",
+        "second-site",
+    ]
+
+    # Duplicate source_id rejected without modifying file
+    with pytest.raises(ValueError, match="Duplicate source_id"):
+        append_source_to_config(config_path=cfg_path, source=second_src)
+
+    # Empty `sources: []` inline list handled cleanly
+    empty_cfg = tmp_path / "empty_sources.yaml"
+    empty_cfg.write_text(
+        '# Keep me\ndatabase_url: "${DATABASE_URL}"\nsources: []\n',
+        encoding="utf-8",
+    )
+    append_source_to_config(config_path=empty_cfg, source=second_src)
+    empty_loaded = load_app_config(
+        empty_cfg,
+        environ={"DATABASE_URL": "postgresql://u:p@localhost:5432/faramir"},
+    )
+    assert [s.source_id for s in empty_loaded.sources] == ["second-site"]
+    assert "# Keep me" in empty_cfg.read_text(encoding="utf-8")
+
+
+def test_cli_add_missing_config_yes_autosuffix_and_manual_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Missing config exits 1 with 'faramir init' hint BEFORE fetching
+    def _forbid_discovery(**kwargs: Any) -> Any:
+        raise AssertionError("Discovery must not run when config.yaml is missing")
+
+    monkeypatch.setattr(cli_mod, "build_discovery_service", _forbid_discovery)
+    missing_res = _RUNNER.invoke(
+        cli_mod.app,
+        ["add", "https://blog.example.com/feed.xml", "--config", str(tmp_path / "missing.yaml")],
+    )
+    assert missing_res.exit_code == 1
+    assert "faramir init" in missing_res.output
+
+    # 2. Valid config + RSS discovery + second URL on same domain auto-suffixes _2
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        'database_url: "${DATABASE_URL}"\nsources: []\n',
+        encoding="utf-8",
+    )
+    rss_url_1 = "https://blog.example.com/feed.xml"
+    rss_url_2 = "https://blog.example.com/changelog.xml"
+    manual_url = "https://manual.example.com/posts"
+
+    service, _ = _build_service(
+        {
+            rss_url_1: _doc(rss_url_1, _SAMPLE_RSS_XML, content_type="application/rss+xml"),
+            rss_url_2: _doc(rss_url_2, _SAMPLE_RSS_XML, content_type="application/rss+xml"),
+            manual_url: _doc(manual_url, "<html><body><p>Plain page</p></body></html>"),
+        }
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "build_discovery_service",
+        lambda **kwargs: DiscoveryContainer(
+            service=service,
+            http_client=httpx.Client(),
+            llm_client=None,
+            llm_enabled=False,
+        ),
+    )
+
+    add1 = _RUNNER.invoke(
+        cli_mod.app,
+        ["add", rss_url_1, "--config", str(cfg_path), "--keywords", "postgres,ci", "--yes"],
+    )
+    assert add1.exit_code == 0, add1.output
+    assert "blog-example-com" in add1.output
+
+    add2 = _RUNNER.invoke(
+        cli_mod.app,
+        ["add", rss_url_2, "--config", str(cfg_path), "--yes"],
+    )
+    assert add2.exit_code == 0, add2.output
+    assert "blog-example-com_2" in add2.output
+
+    # 3. No-LLM static_html fallback: decline exits 0 without modifying config
+    before_decline = cfg_path.read_text(encoding="utf-8")
+    add_decline = _RUNNER.invoke(
+        cli_mod.app,
+        ["add", manual_url, "--config", str(cfg_path)],
+        input="n\n",
+    )
+    assert add_decline.exit_code == 0, add_decline.output
+    assert cfg_path.read_text(encoding="utf-8") == before_decline
+
+    # Confirming with --yes writes starter selectors/<source_id>.yaml and appends source
+    add_manual = _RUNNER.invoke(
+        cli_mod.app,
+        ["add", manual_url, "--config", str(cfg_path), "--yes"],
+    )
+    assert add_manual.exit_code == 0, add_manual.output
+    assert (tmp_path / "selectors" / "manual-example-com.yaml").is_file()
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert [s["source_id"] for s in raw_cfg["sources"]] == [
+        "blog-example-com",
+        "blog-example-com_2",
+        "manual-example-com",
+    ]
+
+
+def test_render_discovery_preview_cp1252_safe() -> None:
+    raw_buffer = io.BytesIO()
+    cp1252_stream = io.TextIOWrapper(raw_buffer, encoding="cp1252", errors="strict")
+    console = Console(file=cp1252_stream, safe_box=True, force_terminal=True)
+    preview = DiscoveryPreview(
+        source_id="blog-example-com",
+        connector_type=ConnectorType.RSS_ATOM,
+        base_url="https://blog.example.com/feed.xml",
+        sample_mentions=(
+            RawMention(
+                source_id="blog-example-com",
+                selector_version="1.0.0",
+                fetched_at=_NOW,
+                author_handle="alice",
+                published_at=_NOW,
+                title="[bold]Title[/bold]",
+                body="Signal excerpt",
+                canonical_url="https://blog.example.com/1",
+            ),
+        ),
+        contract_passed=True,
+        contract_violations=(),
+        notes=("Discovered RSS feed",),
+    )
+    render_discovery_preview(preview, rich_enabled=True, console=console)
+    cp1252_stream.flush()
+    rendered = raw_buffer.getvalue().decode("cp1252")
+    rendered.encode("cp1252", errors="strict")
+    assert "blog-example-com" in rendered
+    assert "Signal excerpt" in rendered
+
+
+class _FakePool:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def __enter__(self) -> _FakePool:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    @contextmanager
+    def connection(self) -> Iterator[Any]:
+        yield object()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_migrations_dir_resolution_default_migrate_and_write_only_auto_migrate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    custom_mig = tmp_path / "custom_migrations"
+    custom_mig.mkdir()
+    assert resolve_default_migrations_dir(custom_mig) == custom_mig
+    assert (
+        resolve_default_migrations_dir(environ={"FARAMIR_MIGRATIONS_DIR": str(custom_mig)})
+        == custom_mig
+    )
+
+    # Plain `faramir migrate` works with default --migrations-dir=None
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost:5432/faramir")
+    monkeypatch.setenv("FARAMIR_MIGRATIONS_DIR", str(custom_mig))
+    monkeypatch.setattr(cli_mod, "create_pool", lambda _url, **kw: _FakePool())
+    seen_dirs: list[Path] = []
+
+    def _fake_run_migrations(_pool: Any, mdir: Path) -> tuple[str, ...]:
+        seen_dirs.append(mdir)
+        return ("001_initial_schema.sql",)
+
+    monkeypatch.setattr(cli_mod, "run_migrations", _fake_run_migrations)
+    mig_res = _RUNNER.invoke(cli_mod.app, ["migrate"])
+    assert mig_res.exit_code == 0, mig_res.output
+    assert seen_dirs == [custom_mig]
+
+    # Write-only auto-migration invariant: run/schedule call ensure_migrations_applied
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        (
+            'database_url: "postgresql://u:p@localhost:5432/faramir"\n'
+            "sources:\n"
+            "  - source_id: rss-one\n"
+            "    connector_type: rss_atom\n"
+            '    base_url: "https://example.com/feed.xml"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    migrate_calls: list[Any] = []
+
+    def _spy_ensure_migrations(pool: Any) -> tuple[str, ...]:
+        migrate_calls.append(pool)
+        return ()
+
+    monkeypatch.setattr(cli_mod, "ensure_migrations_applied", _spy_ensure_migrations)
+
+    class _StubRepo:
+        def list_mentions(self, **kwargs: Any) -> tuple[Any, ...]:
+            return ()
+
+        def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+            return {}
+
+        def get_latest_runs_by_source(self, source_id: str | None = None) -> Mapping[str, Any]:
+            return {}
+
+        def get_active(self, source_id: str) -> None:
+            return None
+
+        def count_pending_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
+            return {}
+
+    class _StubContainer:
+        def __init__(self, app_cfg: AppConfig) -> None:
+            self.config = app_cfg
+            self.pool = _FakePool()
+            self.mention_repo = _StubRepo()
+
+        def __enter__(self) -> _StubContainer:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            self.pool.close()
+
+    class _StubScheduler:
+        def __init__(self, container: Any, **kwargs: Any) -> None:
+            self.container = container
+
+        def start(self) -> None:
+            return None
+
+    monkeypatch.setattr(cli_mod, "build_container", lambda cfg, **kw: _StubContainer(cfg))
+    monkeypatch.setattr(cli_mod, "SourceScheduler", _StubScheduler)
+    stub_repo = _StubRepo()
+    monkeypatch.setattr(
+        cli_mod,
+        "build_db_container",
+        lambda cfg: DbReadContainer(
+            config=cfg,
+            pool=_FakePool(),
+            mention_repo=stub_repo,  # type: ignore[arg-type]
+            run_repo=stub_repo,  # type: ignore[arg-type]
+            selector_repo=stub_repo,  # type: ignore[arg-type]
+            quarantine_repo=stub_repo,  # type: ignore[arg-type]
+        ),
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "run_configured_sources",
+        lambda _c, source_id=None: (
+            ScrapeRun(
+                run_id=uuid4(),
+                source_id="rss-one",
+                connector_type=ConnectorType.RSS_ATOM,
+                selector_version="1.0.0+12345678",
+                status=RunStatus.SUCCEEDED,
+                started_at=_NOW,
+                finished_at=_NOW,
+            ),
+        ),
+    )
+
+    run_default = _RUNNER.invoke(cli_mod.app, ["run", "--config", str(cfg_path)])
+    assert run_default.exit_code == 0, run_default.output
+    assert len(migrate_calls) == 1
+
+    run_skip = _RUNNER.invoke(
+        cli_mod.app, ["run", "--config", str(cfg_path), "--no-auto-migrate"]
+    )
+    assert run_skip.exit_code == 0, run_skip.output
+    assert len(migrate_calls) == 1
+
+    sched_default = _RUNNER.invoke(cli_mod.app, ["schedule", "--config", str(cfg_path)])
+    assert sched_default.exit_code == 0, sched_default.output
+    assert len(migrate_calls) == 2
+
+    sched_skip = _RUNNER.invoke(
+        cli_mod.app, ["schedule", "--config", str(cfg_path), "--no-auto-migrate"]
+    )
+    assert sched_skip.exit_code == 0, sched_skip.output
+    assert len(migrate_calls) == 2
+
+    # Read-only commands MUST NEVER call ensure_migrations_applied
+    status_res = _RUNNER.invoke(cli_mod.app, ["status", "--config", str(cfg_path)])
+    assert status_res.exit_code == 0, status_res.output
+    inspect_res = _RUNNER.invoke(cli_mod.app, ["inspect", "--config", str(cfg_path)])
+    assert inspect_res.exit_code == 0, inspect_res.output
+    export_res = _RUNNER.invoke(
+        cli_mod.app,
+        ["export", "--config", str(cfg_path), "--output", str(tmp_path / "out.jsonl")],
+    )
+    assert export_res.exit_code == 0, export_res.output
+    mcp_print = _RUNNER.invoke(
+        cli_mod.app,
+        ["mcp", "--print-config", "--config", str(cfg_path)],
+    )
+    assert mcp_print.exit_code == 0
+    assert len(migrate_calls) == 2
+
+
+def test_cli_init_offers_dotenv_template_without_overwriting_existing(tmp_path: Path) -> None:
+    cfg_1 = tmp_path / "dir1" / "config.yaml"
+    res = _RUNNER.invoke(
+        cli_mod.app,
+        ["init", "--output", str(cfg_1)],
+        input="rss_atom\npostgres\n60\ny\ny\n",
+    )
+    assert res.exit_code == 0, res.output
+    dotenv_1 = cfg_1.parent / ".env"
+    assert dotenv_1.is_file()
+    assert "DATABASE_URL=" in dotenv_1.read_text(encoding="utf-8")
+
+    # Never overwrites an existing .env
+    dir_2 = tmp_path / "dir2"
+    dir_2.mkdir()
+    existing_dotenv = dir_2 / ".env"
+    existing_dotenv.write_text("DATABASE_URL=custom_keep_me\n", encoding="utf-8")
+    cfg_2 = dir_2 / "config.yaml"
+    res2 = _RUNNER.invoke(
+        cli_mod.app,
+        ["init", "--output", str(cfg_2)],
+        input="rss_atom\npostgres\n60\ny\n",
+    )
+    assert res2.exit_code == 0, res2.output
+    assert existing_dotenv.read_text(encoding="utf-8") == "DATABASE_URL=custom_keep_me\n"
+
+
+def test_dip_discovery_module_has_zero_forbidden_imports() -> None:
+    discovery_path = _REPO_ROOT / "src" / "faramir" / "connectors" / "discovery.py"
+    tree = ast.parse(discovery_path.read_text(encoding="utf-8"), filename=str(discovery_path))
+    forbidden_roots = {"yaml", "httpx", "psycopg", "rich"}
+    forbidden_prefixes = ("faramir.infrastructure", "faramir.interfaces")
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                root = name.split(".")[0]
+                if root in forbidden_roots or name.startswith(forbidden_prefixes):
+                    violations.append(f"import {name}")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            mod = node.module
+            root = mod.split(".")[0]
+            if root in forbidden_roots or mod.startswith(forbidden_prefixes):
+                violations.append(f"from {mod} import ...")
+
+    assert violations == []
+
+    # Isolated subprocess check
+    src_parent = str(_REPO_ROOT / "src")
+    script = (
+        "import sys; import faramir.connectors.discovery; "
+        "bad = [m for m in sys.modules if m in {'yaml','httpx','psycopg','rich'} "
+        "or m.startswith(('yaml.','httpx.','psycopg.','rich.',"
+        "'faramir.infrastructure','faramir.interfaces'))]; "
+        "assert not bad, f'Forbidden imports loaded: {bad}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "PYTHONPATH": src_parent},
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr} stdout={proc.stdout}"

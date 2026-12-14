@@ -588,6 +588,7 @@ def test_cli_run_exit_codes_and_zero_llm_flags(
         return _make_fake_container(app_cfg)
 
     monkeypatch.setattr(cli_mod, "build_container", _fake_build_container)
+    monkeypatch.setattr(cli_mod, "ensure_migrations_applied", lambda _pool: ())
 
     def _make_run(status: RunStatus) -> ScrapeRun:
         return ScrapeRun(

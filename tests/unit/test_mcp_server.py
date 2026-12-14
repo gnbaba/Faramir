@@ -4,6 +4,7 @@ import ast
 import builtins
 import json
 import logging
+import os
 import subprocess
 import sys
 from collections.abc import Iterator, Mapping, Sequence
@@ -718,3 +719,82 @@ def test_dip_mcp_import_isolation_ast_and_cli_subprocess() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr} stdout={proc.stdout}"
+
+
+def test_cli_mcp_print_config_works_without_mcp_extra_and_never_leaks_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg_path = tmp_path / "my config" / "config.yaml"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text('database_url: "${DATABASE_URL}"\n', encoding="utf-8")
+
+    secret_dsn = "postgresql://admin:ULTRA_SECRET_PG_PASS_999@db.internal:5432/faramir"
+    monkeypatch.setenv("DATABASE_URL", secret_dsn)
+
+    # Simulate an unactivated .venv with a sibling faramir(.exe) shim
+    fake_venv_bin = tmp_path / "fake_venv" / "Scripts"
+    fake_venv_bin.mkdir(parents=True)
+    fake_python = fake_venv_bin / ("python.exe" if os.name == "nt" else "python")
+    fake_python.write_text("", encoding="utf-8")
+    exe_name = "faramir.exe" if os.name == "nt" else "faramir"
+    fake_shim = fake_venv_bin / exe_name
+    fake_shim.write_text("", encoding="utf-8")
+    monkeypatch.setattr(sys, "executable", str(fake_python))
+
+    # Block importing mcp / mcp_server to prove --print-config needs neither
+    real_import = builtins.__import__
+
+    def _missing_mcp_import(
+        name: str,
+        globals_: Mapping[str, Any] | None = None,
+        locals_: Mapping[str, Any] | None = None,
+        fromlist: Sequence[str] = (),
+        level: int = 0,
+    ) -> Any:
+        if name == "faramir.interfaces.mcp_server" or name.startswith("mcp"):
+            raise ModuleNotFoundError("No module named 'mcp'", name="mcp")
+        return real_import(name, globals_, locals_, fromlist, level)
+
+    monkeypatch.delitem(sys.modules, "faramir.interfaces.mcp_server", raising=False)
+    monkeypatch.setattr(builtins, "__import__", _missing_mcp_import)
+
+    result = _RUNNER.invoke(
+        cli_mod.app,
+        ["mcp", "--print-config", "--config", str(cfg_path)],
+    )
+    assert result.exit_code == 0, result.output
+    parsed = json.loads(result.stdout)
+    server_cfg = parsed["mcpServers"]["faramir"]
+    assert server_cfg["command"] == str(fake_shim)
+    assert server_cfg["args"] == ["mcp", "--config", str(cfg_path.resolve())]
+    assert "ULTRA_SECRET_PG_PASS_999" not in result.stdout
+    assert "ULTRA_SECRET_PG_PASS_999" not in result.stderr
+    assert "env" not in server_cfg
+
+
+def test_cli_mcp_autoloads_sibling_dotenv_with_zero_stdout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        'database_url: "${FARAMIR_MCP_DOTENV_DSN}"\nsources: []\n',
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text(
+        'FARAMIR_MCP_DOTENV_DSN="postgresql://u:p@localhost:5432/faramir"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("FARAMIR_MCP_DOTENV_DSN", raising=False)
+    monkeypatch.delenv("FARAMIR_NO_DOTENV", raising=False)
+
+    captured: list[AppConfig] = []
+    monkeypatch.setattr(mcp_mod, "run_mcp_stdio", lambda cfg: captured.append(cfg))
+
+    result = _RUNNER.invoke(cli_mod.app, ["mcp", "--config", str(cfg_path)])
+    assert result.exit_code == 0, result.output
+    assert result.stdout == ""
+    assert result.stderr == ""
+    assert len(captured) == 1
+    assert captured[0].database_url == "postgresql://u:p@localhost:5432/faramir"
