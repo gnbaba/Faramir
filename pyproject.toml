@@ -20,6 +20,7 @@ dependencies = [
     "rich>=13.7,<16.0",
     "typer>=0.12,<1.0",
     "apscheduler>=3.10,<4.0",
+    "python-dotenv>=1.2,<2.0",
 ]
 
 [project.optional-dependencies]
@@ -40,6 +41,9 @@ faramir = "faramir.interfaces.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/faramir"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"migrations" = "faramir/migrations"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
