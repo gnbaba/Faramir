@@ -6,6 +6,7 @@ import builtins
 import logging
 import subprocess
 import sys
+import threading
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,6 +34,10 @@ from faramir.domain import (
     RunStatus,
     ScrapeRun,
 )
+from faramir.domain.cancellation import CancellationToken
+from faramir.domain.enums import LlmErrorCategory
+from faramir.domain.healing import LlmDiagnostic, LlmProbeResult
+from faramir.healing.loop import HealOutcome
 from faramir.infrastructure.config import AppConfig, load_app_config
 from faramir.infrastructure.db.sqlite import (
     SqliteDatabase,
@@ -1070,3 +1075,187 @@ def test_dip_textual_isolated_to_tui_package_and_lazy_in_cli() -> None:
         check=False,
     )
     assert probe.returncode == 0, f"cli eagerly imported textual: {probe.stderr}"
+
+
+def test_tui_byok_modal_test_button_success_failure_and_secret_hygiene(tmp_path: Path) -> None:
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+    secret_key = "sk-test-probe-secret-7777"
+    probe_calls: list[tuple[str, str, str | None]] = []
+    probe_results = iter(
+        [
+            LlmProbeResult(
+                ok=True,
+                message="Connected ✓ (model found in catalog)",
+                model_found=True,
+                status_code=200,
+            ),
+            LlmProbeResult(
+                ok=False,
+                message="API key rejected (HTTP 401). Check your BYOK API key.",
+                status_code=401,
+                category=LlmErrorCategory.AUTH_FAILED,
+            ),
+        ]
+    )
+
+    def _fake_probe(base_url: str, model: str, api_key: str | None) -> LlmProbeResult:
+        probe_calls.append((base_url, model, api_key))
+        return next(probe_results)
+
+    async def _run() -> None:
+        app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            environ={
+                "FARAMIR_LLM_BASE_URL": "https://api.openai.com/v1",
+                "FARAMIR_LLM_MODEL": "gpt-4o-mini",
+                "FARAMIR_LLM_API_KEY": secret_key,
+            },
+            probe_fn=_fake_probe,
+        )
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("k")
+            await pilot.pause()
+            assert isinstance(app.screen, LlmSettingsModal)
+
+            # 1) Blank password box falls back to saved key and shows inline success
+            await pilot.click("#btn-byok-test")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert probe_calls[-1] == ("https://api.openai.com/v1", "gpt-4o-mini", secret_key)
+            status_text = str(app.screen.query_one("#llm-status", Static).content)
+            assert "Connected ✓" in status_text
+            assert secret_key not in status_text
+
+            # 2) Typed bad key returns 401 error inline without leaking key
+            bad_key = "sk-wrong-key-9999"
+            app.screen.query_one("#llm-api-key-input", Input).value = bad_key
+            await pilot.pause(0.25)
+            await pilot.click("#btn-byok-test")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert probe_calls[-1] == ("https://api.openai.com/v1", "gpt-4o-mini", bad_key)
+            err_text = str(app.screen.query_one("#llm-status", Static).content)
+            assert "401" in err_text
+            assert bad_key not in err_text
+            assert secret_key not in err_text
+            assert bad_key not in str(app.query_one("#activity-log", Static).content)
+
+    asyncio.run(_run())
+
+
+def test_tui_activity_log_surfaces_permanent_410_heal_action_hint(tmp_path: Path) -> None:
+    config_path, app_config, db_path = _write_sqlite_config(tmp_path)
+    _seed_sample_data(db_path)
+    hint = "Model retired/gone (HTTP 410). Press 'k' to switch to an active model."
+
+    class _FakeHealingEngine:
+        def heal_batch(self, **kwargs: Any) -> HealOutcome:
+            return HealOutcome(
+                status="unhealed",
+                attempts_used=1,
+                errors=(hint,),
+                diagnostic=LlmDiagnostic(
+                    category=LlmErrorCategory.MODEL_GONE,
+                    action_hint=hint,
+                    status_code=410,
+                    permanent=True,
+                ),
+            )
+
+    def _fake_container_factory(cfg: AppConfig, **kwargs: Any) -> Any:
+        from faramir.interfaces.bootstrap import build_container
+
+        container = build_container(cfg, include_healing=False, enable_llm=False)
+        container.healing_engine = _FakeHealingEngine()  # type: ignore[assignment]
+        return container
+
+    async def _run() -> None:
+        app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            container_factory=_fake_container_factory,
+            environ={
+                "FARAMIR_LLM_BASE_URL": "https://integrate.api.nvidia.com/v1",
+                "FARAMIR_LLM_MODEL": "retired-model",
+            },
+        )
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("4")
+            await pilot.pause()
+            await pilot.press("h")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            activity = str(app.query_one("#activity-log", Static).content)
+            assert "[err]" in activity
+            assert "HTTP 410" in activity
+            assert "Press 'k'" in activity
+
+    asyncio.run(_run())
+
+
+def test_tui_active_job_cancellation_clears_progress_and_logs_cleanly(tmp_path: Path) -> None:
+    config_path, app_config, db_path = _write_sqlite_config(tmp_path)
+    _seed_sample_data(db_path)
+    worker_started = threading.Event()
+
+    class _BlockingHealingEngine:
+        def heal_batch(
+            self,
+            *,
+            cancel_token: CancellationToken | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            worker_started.set()
+            assert cancel_token is not None
+            for _ in range(100):
+                cancel_token.raise_if_cancelled()
+                threading.Event().wait(0.02)
+            raise AssertionError("Expected cancellation")
+
+    def _fake_container_factory(cfg: AppConfig, **kwargs: Any) -> Any:
+        from faramir.interfaces.bootstrap import build_container
+
+        container = build_container(cfg, include_healing=False, enable_llm=False)
+        container.healing_engine = _BlockingHealingEngine()  # type: ignore[assignment]
+        return container
+
+    async def _run() -> None:
+        app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            container_factory=_fake_container_factory,
+            environ={},
+        )
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("4")
+            await pilot.pause()
+            await pilot.press("h")
+
+            # Wait until worker thread is running
+            for _ in range(50):
+                if worker_started.is_set():
+                    break
+                await asyncio.sleep(0.02)
+            assert worker_started.is_set()
+
+            tip_while_working = str(app.query_one("#activity-tip", Static).content)
+            assert "Working: healing eng-feed" in tip_while_working
+            assert "Ctrl+X" in tip_while_working
+
+            await pilot.press("ctrl+x")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            tip_after = str(app.query_one("#activity-tip", Static).content)
+            assert "Working:" not in tip_after
+            assert app._active_cancel_token is None
+            activity = str(app.query_one("#activity-log", Static).content)
+            assert "[warn]" in activity
+            assert "Cancelled active job." in activity
+
+    asyncio.run(_run())

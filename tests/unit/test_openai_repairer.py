@@ -9,12 +9,14 @@ import httpx
 import pytest
 import yaml
 
+from faramir.domain.cancellation import CancellationToken
 from faramir.domain.contracts import MAX_DOM_SNIPPET_BYTES, ContractViolation
-from faramir.domain.enums import SelectorOrigin
+from faramir.domain.enums import LlmErrorCategory, SelectorOrigin
+from faramir.domain.exceptions import JobCancelledError, LlmPermanentError, LlmTransientError
 from faramir.domain.healing import FailureReport
 from faramir.domain.selectors import SelectorConfig
 from faramir.infrastructure.config import parse_selector_yaml
-from faramir.infrastructure.llm import OpenAICompatibleRepairer
+from faramir.infrastructure.llm import OpenAICompatibleRepairer, probe_llm_endpoint
 from faramir.ports.healing import SelectorRepairer
 
 CURRENT_YAML = (
@@ -72,10 +74,17 @@ def _report(
     )
 
 
-def _chat_response(content: Any) -> httpx.Response:
+def _chat_response(content: Any, *, finish_reason: str = "stop") -> httpx.Response:
     return httpx.Response(
         200,
-        json={"choices": [{"message": {"role": "assistant", "content": content}}]},
+        json={
+            "choices": [
+                {
+                    "finish_reason": finish_reason,
+                    "message": {"role": "assistant", "content": content},
+                }
+            ]
+        },
     )
 
 
@@ -97,6 +106,10 @@ def test_protocol_compliance_and_init_validation() -> None:
         OpenAICompatibleRepairer("https://api.example.com/v1", "   ", client)
     with pytest.raises(ValueError, match="max_tokens"):
         OpenAICompatibleRepairer("https://api.example.com/v1", "m", client, max_tokens=0)
+    with pytest.raises(ValueError, match="max_tokens"):
+        OpenAICompatibleRepairer("https://api.example.com/v1", "m", client, max_tokens=511)
+    with pytest.raises(ValueError, match="max_tokens"):
+        OpenAICompatibleRepairer("https://api.example.com/v1", "m", client, max_tokens=32769)
     with pytest.raises(ValueError, match="temperature"):
         OpenAICompatibleRepairer("https://api.example.com/v1", "m", client, temperature=2.5)
     with pytest.raises(ValueError, match="temperature"):
@@ -185,6 +198,8 @@ def test_request_payload_yaml_auth_header_timeout_and_dom_truncation() -> None:
     assert timeout_ext["read"] == 12.5
     body = json.loads(req.content.decode("utf-8"))
     assert body["model"] == "gpt-4o-mini"
+    assert body["response_format"] == {"type": "json_object"}
+    assert "chat_template_kwargs" not in body
     system_msg = body["messages"][0]["content"]
     user_msg = body["messages"][1]["content"]
     assert "untrusted" in system_msg.lower()
@@ -257,7 +272,7 @@ def test_parses_plain_fenced_chatty_prose_and_inner_fenced_responses(content: st
 
 
 @pytest.mark.parametrize(
-    "response_or_exc",
+    "response",
     [
         _chat_response(json.dumps({"proposed_yaml": 123, "rationale": "bad type"})),
         _chat_response(json.dumps({"proposed_yaml": PROPOSED_YAML, "rationale": ["bad"]})),
@@ -266,24 +281,15 @@ def test_parses_plain_fenced_chatty_prose_and_inner_fenced_responses(content: st
         httpx.Response(200, json={"choices": []}),
         _chat_response(None),
         httpx.Response(200, content=b"not-json"),
-        httpx.Response(429, json={"error": "rate_limited"}),
-        httpx.Response(500, text="server error"),
-        httpx.ReadTimeout("timed out"),
     ],
 )
-def test_error_and_malformed_responses_return_none_and_never_leak_api_key(
-    response_or_exc: httpx.Response | Exception,
+def test_malformed_non_transport_responses_return_none_without_leaking_key(
+    response: httpx.Response,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     secret_key = "sk-super-secret-do-not-log-99999"
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if isinstance(response_or_exc, Exception):
-            raise response_or_exc
-        return response_or_exc
-
     caplog.set_level(logging.DEBUG)
-    client = httpx.Client(transport=httpx.MockTransport(handler))
+    client = httpx.Client(transport=httpx.MockTransport(lambda _req: response))
     repairer = OpenAICompatibleRepairer(
         base_url="https://api.example.com/v1",
         model="gpt-4o-mini",
@@ -291,13 +297,169 @@ def test_error_and_malformed_responses_return_none_and_never_leak_api_key(
         api_key=secret_key,
     )
 
-    result = repairer.propose_repair(_report(), _current_spec())
-
-    assert result is None
+    assert repairer.propose_repair(_report(), _current_spec()) is None
     assert secret_key not in caplog.text
 
 
-def test_thinking_model_defaults_reasoning_effort_and_finish_reason_logging(
+@pytest.mark.parametrize(
+    ("status_code", "expected_exc", "expected_category"),
+    [
+        (401, LlmPermanentError, LlmErrorCategory.AUTH_FAILED),
+        (403, LlmPermanentError, LlmErrorCategory.AUTH_FAILED),
+        (404, LlmPermanentError, LlmErrorCategory.MODEL_NOT_FOUND),
+        (410, LlmPermanentError, LlmErrorCategory.MODEL_GONE),
+        (429, LlmTransientError, LlmErrorCategory.RATE_LIMITED),
+        (500, LlmTransientError, LlmErrorCategory.PROVIDER_ERROR),
+        (503, LlmTransientError, LlmErrorCategory.PROVIDER_ERROR),
+    ],
+)
+def test_http_error_statuses_raise_classified_permanent_or_transient_errors(
+    status_code: int,
+    expected_exc: type[Exception],
+    expected_category: LlmErrorCategory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_key = "sk-status-secret-8888"
+    caplog.set_level(logging.DEBUG)
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(status_code, text="err"))
+    )
+    repairer = OpenAICompatibleRepairer(
+        base_url="https://api.example.com/v1",
+        model="gpt-4o-mini",
+        client=client,
+        api_key=secret_key,
+    )
+
+    with pytest.raises(expected_exc) as exc_info:
+        repairer.propose_repair(_report(), _current_spec())
+
+    err = exc_info.value
+    assert isinstance(err, (LlmPermanentError, LlmTransientError))
+    assert err.category == expected_category
+    assert err.status_code == status_code
+    assert err.action_hint
+    assert secret_key not in err.action_hint
+    assert secret_key not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_category"),
+    [
+        (httpx.ReadTimeout("timed out"), LlmErrorCategory.TIMEOUT),
+        (httpx.ConnectError("connection refused"), LlmErrorCategory.CONNECTION_ERROR),
+    ],
+)
+def test_transport_errors_raise_transient_errors_without_leaking_key(
+    exc: Exception,
+    expected_category: LlmErrorCategory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_key = "sk-transport-secret-444"
+    caplog.set_level(logging.DEBUG)
+
+    def _raise(_req: httpx.Request) -> httpx.Response:
+        raise exc
+
+    client = httpx.Client(transport=httpx.MockTransport(_raise))
+    repairer = OpenAICompatibleRepairer(
+        base_url="https://api.example.com/v1",
+        model="gpt-4o-mini",
+        client=client,
+        api_key=secret_key,
+    )
+
+    with pytest.raises(LlmTransientError) as exc_info:
+        repairer.propose_repair(_report(), _current_spec())
+
+    assert exc_info.value.category == expected_category
+    assert exc_info.value.action_hint
+    assert secret_key not in caplog.text
+
+
+def test_nvidia_scoped_thinking_control_and_openai_omission() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return _chat_response(
+            json.dumps({"proposed_yaml": PROPOSED_YAML, "rationale": "Repaired cleanly"})
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    nvidia = OpenAICompatibleRepairer(
+        base_url="https://integrate.api.nvidia.com/v1",
+        model="nvidia/nemotron-3.5-lightning-30b-a3b",
+        client=client,
+    )
+    assert nvidia.propose_repair(_report(), _current_spec()) is not None
+    assert captured[-1]["response_format"] == {"type": "json_object"}
+    assert captured[-1]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    openai = OpenAICompatibleRepairer(
+        base_url="https://api.openai.com/v1",
+        model="gpt-4o-mini",
+        client=client,
+    )
+    assert openai.propose_repair(_report(), _current_spec()) is not None
+    assert captured[-1]["response_format"] == {"type": "json_object"}
+    assert "chat_template_kwargs" not in captured[-1]
+
+
+def test_http_400_optional_param_single_fallback_and_no_bare_retry() -> None:
+    # 1. First 400 with optional params triggers exactly 1 stripped retry and succeeds.
+    bodies: list[dict[str, Any]] = []
+
+    def fallback_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        bodies.append(body)
+        if len(bodies) == 1:
+            return httpx.Response(400, json={"error": "unsupported response_format"})
+        return _chat_response(
+            json.dumps({"proposed_yaml": PROPOSED_YAML, "rationale": "Fallback succeeded"})
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(fallback_handler))
+    repairer = OpenAICompatibleRepairer(
+        base_url="https://integrate.api.nvidia.com/v1",
+        model="minimaxai/minimax-m3.1-flash",
+        client=client,
+    )
+    proposal = repairer.propose_repair(_report(), _current_spec())
+    assert proposal is not None
+    assert len(bodies) == 2
+    assert "response_format" in bodies[0]
+    assert "chat_template_kwargs" in bodies[0]
+    assert "response_format" not in bodies[1]
+    assert "chat_template_kwargs" not in bodies[1]
+    assert "temperature" not in bodies[1]
+
+    # 2. Bare 400 payload (no optional params) is NEVER retried.
+    bare_calls = 0
+
+    def bare_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal bare_calls
+        bare_calls += 1
+        return httpx.Response(400, json={"error": "invalid request"})
+
+    bare_client = httpx.Client(transport=httpx.MockTransport(bare_handler))
+    bare_repairer = OpenAICompatibleRepairer(
+        base_url="https://api.openai.com/v1",
+        model="gpt-4o-mini",
+        client=bare_client,
+    )
+    resp = bare_repairer._send_with_optional_fallback(
+        {"Content-Type": "application/json"},
+        {"model": "gpt-4o-mini", "messages": [], "max_tokens": 8192},
+        "docs-board",
+        "repair",
+    )
+    assert resp.status_code == 400
+    assert bare_calls == 1
+
+
+def test_thinking_model_defaults_reasoning_effort_and_finish_reason_length(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     captured: list[httpx.Request] = []
@@ -334,23 +496,13 @@ def test_thinking_model_defaults_reasoning_effort_and_finish_reason_logging(
     effort_body = json.loads(captured[1].content.decode("utf-8"))
     assert effort_body["reasoning_effort"] == "low"
 
-    # finish_reason="length" logged cleanly on both empty and truncated non-JSON content
+    # finish_reason="length" with empty or truncated non-JSON raises TOKEN_LIMIT_EXHAUSTED
     for choice_content in (None, "", '{"proposed_yaml": "truncated'):
         caplog.clear()
         caplog.set_level(logging.WARNING)
         trunc_client = httpx.Client(
             transport=httpx.MockTransport(
-                lambda _req, c=choice_content: httpx.Response(
-                    200,
-                    json={
-                        "choices": [
-                            {
-                                "finish_reason": "length",
-                                "message": {"role": "assistant", "content": c},
-                            }
-                        ]
-                    },
-                )
+                lambda _req, c=choice_content: _chat_response(c, finish_reason="length")
             )
         )
         trunc_repairer = OpenAICompatibleRepairer(
@@ -359,6 +511,208 @@ def test_thinking_model_defaults_reasoning_effort_and_finish_reason_logging(
             client=trunc_client,
             api_key=secret_key,
         )
-        assert trunc_repairer.propose_repair(_report(), _current_spec()) is None
+        with pytest.raises(LlmTransientError) as exc_info:
+            trunc_repairer.propose_repair(_report(), _current_spec())
+        assert exc_info.value.category == LlmErrorCategory.TOKEN_LIMIT_EXHAUSTED
+        assert "finish_reason=length" in exc_info.value.action_hint
         assert "finish_reason=length" in caplog.text
         assert secret_key not in caplog.text
+
+
+def test_probe_llm_endpoint_normalization_catalog_and_security() -> None:
+    seen_urls: list[str] = []
+    secret_key = "sk-probe-secret-12345"
+
+    # 1. Strips /chat/completions and reports catalog hit
+    def hit_handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        assert request.headers["authorization"] == f"Bearer {secret_key}"
+        return httpx.Response(200, json={"data": [{"id": "gpt-4o-mini"}, {"id": "other"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(hit_handler)) as client:
+        hit = probe_llm_endpoint(
+            "https://integrate.api.nvidia.com/v1/chat/completions/",
+            "gpt-4o-mini",
+            secret_key,
+            client=client,
+        )
+    assert seen_urls == ["https://integrate.api.nvidia.com/v1/models"]
+    assert hit.ok is True
+    assert hit.model_found is True
+    assert "model found in catalog" in hit.message
+    assert secret_key not in hit.message
+
+    # 2. Catalog miss warning
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"data": [{"id": "other-model"}]})
+        )
+    ) as client:
+        miss = probe_llm_endpoint("https://api.openai.com/v1", "missing-model", client=client)
+    assert miss.ok is True
+    assert miss.model_found is False
+    assert "not listed in /models" in miss.message
+
+    # 3. Non-standard 2xx shape
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"status": "ready"}))
+    ) as client:
+        non_std = probe_llm_endpoint("https://api.openai.com/v1", "m", client=client)
+    assert non_std.ok is True
+    assert non_std.model_found is None
+    assert "model catalog not listed" in non_std.message
+
+    # 4. 401 failure with zero secret leakage
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(401, text="bad key"))
+    ) as client:
+        unauth = probe_llm_endpoint(
+            "https://api.openai.com/v1",
+            "gpt-4o-mini",
+            secret_key,
+            client=client,
+        )
+    assert unauth.ok is False
+    assert unauth.status_code == 401
+    assert unauth.category == LlmErrorCategory.AUTH_FAILED
+    assert secret_key not in unauth.message
+
+    # 5. Embedded user:pass@ rejected without leaking credentials
+    bad_url = probe_llm_endpoint("https://alice:topsecret@api.openai.com/v1", "gpt-4o-mini")
+    assert bad_url.ok is False
+    assert "topsecret" not in bad_url.message
+    assert "username or password" in bad_url.message
+
+
+def test_cancellation_token_closes_handles_and_aborts_repairer() -> None:
+    closed = {"count": 0}
+
+    class _DummyHandle:
+        def close(self) -> None:
+            closed["count"] += 1
+
+    token = CancellationToken()
+    token.register(_DummyHandle())
+
+    def cancel_mid_request(_req: httpx.Request) -> httpx.Response:
+        token.cancel()
+        raise httpx.ReadError("socket closed")
+
+    client = httpx.Client(transport=httpx.MockTransport(cancel_mid_request))
+    repairer = OpenAICompatibleRepairer(
+        base_url="https://api.openai.com/v1",
+        model="gpt-4o-mini",
+        client=client,
+        cancel_token=token,
+    )
+
+    with pytest.raises(JobCancelledError):
+        repairer.propose_repair(_report(), _current_spec())
+
+    assert token.is_cancelled is True
+    assert closed["count"] == 1
+
+
+def test_double_escaped_single_line_yaml_with_newlines_tabs_and_quotes_parses_cleanly() -> None:
+    # 1. Single-line double-escaped \\n and \\t indentation
+    double_escaped_tabs = (
+        "version: '1.0.1'\\n"
+        "connector_type: static_html\\n"
+        "engine: parsel_html\\n"
+        "tier: 2\\n"
+        "item_selector: 'css:article.card-v2'\\n"
+        "fields:\\n"
+        "\\texternal_id:\\n"
+        "\\t\\texpr:\\n"
+        "\\t\\t\\t- 'css:article::attr(data-id)'\\n"
+        "\\t\\trequired: true\\n"
+        "\\tbody:\\n"
+        "\\t\\texpr:\\n"
+        "\\t\\t\\t- 'css:p.body-v2::text'\\n"
+        "\\t\\trequired: true"
+    )
+    client_tabs = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: _chat_response(
+                json.dumps(
+                    {"proposed_yaml": double_escaped_tabs, "rationale": "NIM double-escaped"}
+                )
+            )
+        )
+    )
+    repairer_tabs = OpenAICompatibleRepairer(
+        base_url="https://integrate.api.nvidia.com/v1",
+        model="nvidia/nemotron-3.5-lightning-30b-a3b",
+        client=client_tabs,
+    )
+    prop_tabs = repairer_tabs.propose_repair(_report(), _current_spec())
+    assert prop_tabs is not None
+    assert prop_tabs.proposed_spec.item_selector == "css:article.card-v2"
+    assert "\t" not in prop_tabs.proposed_yaml
+
+    # 2. Single-line double-escaped \\n plus double-escaped quotes (\\")
+    double_escaped_quotes = (
+        'version: \\"1.0.1\\"\\n'
+        "connector_type: static_html\\n"
+        "engine: parsel_html\\n"
+        "tier: 2\\n"
+        'item_selector: \\"css:article.card-v2\\"\\n'
+        "fields:\\n"
+        "  external_id:\\n"
+        '    expr: [\\"css:article::attr(data-id)\\"]\\n'
+        "    required: true\\n"
+        "  body:\\n"
+        '    expr: [\\"css:p.body-v2::text\\"]\\n'
+        "    required: true"
+    )
+    client_quotes = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: _chat_response(
+                json.dumps({"proposed_yaml": double_escaped_quotes, "rationale": "Double quotes"})
+            )
+        )
+    )
+    repairer_quotes = OpenAICompatibleRepairer(
+        base_url="https://integrate.api.nvidia.com/v1",
+        model="nvidia/nemotron-3.5-lightning-30b-a3b",
+        client=client_quotes,
+    )
+    prop_quotes = repairer_quotes.propose_repair(_report(), _current_spec())
+    assert prop_quotes is not None
+    assert prop_quotes.proposed_spec.item_selector == "css:article.card-v2"
+    assert prop_quotes.proposed_spec.version == "1.0.1"
+
+    # 3. Normal multi-line YAML with legitimate regex \\n inside a quoted field is NOT corrupted
+    multiline_with_regex = (
+        "version: '1.0.1'\n"
+        "connector_type: static_html\n"
+        "engine: parsel_html\n"
+        "tier: 2\n"
+        "item_selector: 'css:article.card-v2'\n"
+        "fields:\n"
+        "  external_id:\n"
+        "    expr:\n"
+        "      - 'css:article::attr(data-id)'\n"
+        "    transform: regex_group\n"
+        "    pattern: '([^\\n]+)'\n"
+        "    required: true\n"
+        "  body:\n"
+        "    expr:\n"
+        "      - 'css:p.body-v2::text'\n"
+        "    required: true\n"
+    )
+    client_multi = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: _chat_response(
+                json.dumps({"proposed_yaml": multiline_with_regex, "rationale": "Regex pattern"})
+            )
+        )
+    )
+    repairer_multi = OpenAICompatibleRepairer(
+        base_url="https://api.openai.com/v1",
+        model="gpt-4o-mini",
+        client=client_multi,
+    )
+    prop_multi = repairer_multi.propose_repair(_report(), _current_spec())
+    assert prop_multi is not None
+    assert prop_multi.proposed_spec.fields["external_id"].pattern == r"([^\n]+)"

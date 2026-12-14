@@ -9,7 +9,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
+import pytest
+
+from faramir.domain.cancellation import CancellationToken
 from faramir.domain.contracts import (
+    MAX_DOM_SNIPPET_BYTES,
+    MAX_RAW_PAYLOAD_BYTES,
     DataContract,
     HealthAlert,
     QuarantinePolicy,
@@ -24,7 +29,12 @@ from faramir.domain.enums import (
     QuarantineStatus,
     RunStatus,
 )
-from faramir.domain.exceptions import FetchError, NeedsPaidApiError, PolicyBlockedError
+from faramir.domain.exceptions import (
+    FetchError,
+    JobCancelledError,
+    NeedsPaidApiError,
+    PolicyBlockedError,
+)
 from faramir.domain.healing import QuarantinedBatch
 from faramir.domain.models import (
     Mention,
@@ -535,3 +545,185 @@ def test_pipeline_and_harness_import_no_infra_or_pydantic() -> None:
         check=True,
         env={**os.environ, "PYTHONPATH": str(src_root.parent)},
     )
+
+
+def test_oversized_html_quarantine_cleans_before_truncating_and_sets_truncated_flag() -> None:
+    orch, _, _, _, qr, _ = _build_orchestrator()
+    html_contract = DataContract(
+        source_id="hn-main",
+        volume_rule=VolumeRule(allow_zero_items=False),
+        quarantine_policy=QuarantinePolicy(
+            max_raw_payload_bytes=MAX_RAW_PAYLOAD_BYTES,
+            max_dom_snippet_bytes=MAX_DOM_SNIPPET_BYTES,
+        ),
+    )
+
+    # 1. >256 KiB raw HTML with 260 KiB of <style>/<script> noise before real <article> items:
+    # cleaned DOM fits within 256 KiB -> raw_payload_truncated is False and <article> retained.
+    noise = f"<style>{'s' * 130_000}</style><script>{'j' * 140_000}</script>"
+    articles = (
+        '<article class="changelog-entry" data-review-id="rev-900" data-product-slug="edge" '
+        'data-score="4.8"><a href="/changelog/1">Edge Update</a><p>Real SSR content.</p></article>'
+    )
+    noisy_html = f"<!DOCTYPE html><html><body>{noise}{articles}</body></html>"
+    assert len(noisy_html.encode("utf-8")) > MAX_RAW_PAYLOAD_BYTES
+
+    noisy_doc = RawDocument(
+        url="https://example.com/changelog",
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        body=noisy_html,
+        fetched_at=NOW,
+    )
+    run_clean = orch.run_source(
+        source=_source(),
+        connector=FakeConnector([noisy_doc], FakeParser({noisy_doc.url: []})),
+        selector_config=_selector(),
+        selector_version="1.0.0+12345678",
+        contract=html_contract,
+    )
+    assert run_clean.status == RunStatus.QUARANTINED
+    batch_clean = qr.batches[-1]
+    assert batch_clean.raw_payload_truncated is False
+    assert batch_clean.raw_payload is not None
+    assert batch_clean.dom_snippet is not None
+    assert len(batch_clean.raw_payload.encode("utf-8")) <= MAX_RAW_PAYLOAD_BYTES
+    assert len(batch_clean.dom_snippet.encode("utf-8")) <= MAX_DOM_SNIPPET_BYTES
+    assert "<article" in batch_clean.raw_payload
+    assert 'data-review-id="rev-900"' in batch_clean.raw_payload
+    assert "<article" in batch_clean.dom_snippet
+    assert "<script" not in batch_clean.dom_snippet
+
+    # 2. >256 KiB of real visible markup even after cleaning -> raw_payload_truncated is True.
+    giant_real_html = f"<!DOCTYPE html><html><body><div>{'H' * 300_000}</div></body></html>"
+    giant_doc = RawDocument(
+        url="https://example.com/huge",
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        body=giant_real_html,
+        fetched_at=NOW,
+    )
+    run_trunc = orch.run_source(
+        source=_source(),
+        connector=FakeConnector([giant_doc], FakeParser({giant_doc.url: []})),
+        selector_config=_selector(),
+        selector_version="1.0.0+12345678",
+        contract=html_contract,
+    )
+    assert run_trunc.status == RunStatus.QUARANTINED
+    batch_trunc = qr.batches[-1]
+    assert batch_trunc.raw_payload_truncated is True
+    assert batch_trunc.raw_payload is not None
+    assert len(batch_trunc.raw_payload.encode("utf-8")) <= MAX_RAW_PAYLOAD_BYTES
+
+
+def test_quarantine_flags_js_rendered_shell_hint_on_raw_html() -> None:
+    orch, _, _, _, qr, _ = _build_orchestrator()
+    spa_html = (
+        f"<!DOCTYPE html><html><head><script>{'x' * 5000}</script></head>"
+        '<body><div id="__next"></div></body></html>'
+    )
+    doc = RawDocument(
+        url="https://spa.example.com",
+        status_code=200,
+        content_type="text/html",
+        body=spa_html,
+        fetched_at=NOW,
+    )
+    run = orch.run_source(
+        source=_source(),
+        connector=FakeConnector([doc], FakeParser({doc.url: []})),
+        selector_config=_selector(),
+        selector_version="1.0.0+12345678",
+        contract=DataContract(
+            source_id="hn-main",
+            volume_rule=VolumeRule(allow_zero_items=False),
+        ),
+    )
+    assert run.status == RunStatus.QUARANTINED
+    rules = {v.rule_name for v in qr.batches[-1].violations}
+    assert "js_rendered_shell" in rules
+
+
+def test_in_flight_scrape_cancellation_finishes_run_without_critical_alert() -> None:
+    orch, rr, _, _, _, sink = _build_orchestrator()
+    token = CancellationToken()
+
+    class _CancellingConnector(FakeConnector):
+        def collect(
+            self,
+            source: SourceConfig,
+            selector_config: SelectorConfig,
+            checkpoint: SourceCheckpoint | None = None,
+        ) -> Iterator[RawDocument]:
+            token.cancel()
+            raise FetchError(source.base_url, "connection closed mid-request")
+
+    with pytest.raises(JobCancelledError):
+        orch.run_source(
+            source=_source(),
+            connector=_CancellingConnector(),
+            selector_config=_selector(),
+            selector_version="1.0.0+12345678",
+            contract=_contract(),
+            cancel_token=token,
+        )
+
+    assert len(rr.created) == 1
+    assert len(rr.finished) == 1
+    assert rr.finished[0].status == RunStatus.FAILED
+    assert rr.finished[0].error_message == "Cancelled by operator"
+    assert sink.alerts == []
+
+
+def test_quarantine_nav_heavy_ssr_snippet_keeps_main_article_while_raw_payload_stays_full() -> None:
+    orch, _, _, _, qr, _ = _build_orchestrator()
+    head_meta = "".join(f'<meta name="k{i}" content="{"v" * 80}">' for i in range(120))
+    site_nav = (
+        '<header class="top-nav"><nav>'
+        + "".join(f'<a href="/p/{i}">Menu Entry Number {i} With Label</a>' for i in range(250))
+        + "</nav></header>"
+    )
+    main_article = (
+        "<main><article class='post' data-id='p-1'>"
+        "<header><h2>Changelog Headline</h2></header>"
+        "<p>Detailed release notes with more than one hundred characters of server-rendered "
+        "content so main anchoring triggers cleanly.</p></article></main>"
+    )
+    html = (
+        f"<!DOCTYPE html><html><head>{head_meta}</head>"
+        f"<body>{site_nav}{main_article}</body></html>"
+    )
+    doc = RawDocument(
+        url="https://example.com/changelog",
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        body=html,
+        fetched_at=NOW,
+    )
+    contract = DataContract(
+        source_id="hn-main",
+        volume_rule=VolumeRule(allow_zero_items=False),
+        quarantine_policy=QuarantinePolicy(
+            max_raw_payload_bytes=MAX_RAW_PAYLOAD_BYTES,
+            max_dom_snippet_bytes=MAX_DOM_SNIPPET_BYTES,
+        ),
+    )
+
+    run = orch.run_source(
+        source=_source(),
+        connector=FakeConnector([doc], FakeParser({doc.url: []})),
+        selector_config=_selector(),
+        selector_version="1.0.0+12345678",
+        contract=contract,
+    )
+    assert run.status == RunStatus.QUARANTINED
+    batch = qr.batches[-1]
+    assert batch.dom_snippet is not None
+    assert batch.raw_payload is not None
+    assert len(batch.dom_snippet.encode("utf-8")) <= MAX_DOM_SNIPPET_BYTES
+    assert "<header><h2>Changelog Headline</h2></header>" in batch.dom_snippet
+    assert "top-nav" not in batch.dom_snippet
+    # Full raw_payload still retains the complete document (unstripped chrome)
+    assert "top-nav" in batch.raw_payload
+    assert batch.raw_payload_truncated is False

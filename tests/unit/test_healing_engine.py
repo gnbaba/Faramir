@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from faramir.connectors.static_html.parser import StaticHtmlParser
+from faramir.domain.cancellation import CancellationToken
 from faramir.domain.contracts import (
     ContractViolation,
     DataContract,
@@ -24,11 +25,13 @@ from faramir.domain.enums import (
     ConnectorTier,
     ConnectorType,
     ExpectedFieldType,
+    LlmErrorCategory,
     PaginationMode,
     ParserEngine,
     QuarantineStatus,
     SelectorOrigin,
 )
+from faramir.domain.exceptions import JobCancelledError, LlmPermanentError, LlmTransientError
 from faramir.domain.healing import FailureReport, QuarantinedBatch, RepairProposal
 from faramir.domain.models import (
     Mention,
@@ -1071,3 +1074,91 @@ def test_healing_package_dip_isolation_ast_and_subprocess() -> None:
         check=True,
         env={**os.environ, "PYTHONPATH": str(src_root.parent)},
     )
+
+
+@pytest.mark.parametrize(
+    ("status_code", "category", "hint"),
+    [
+        (401, LlmErrorCategory.AUTH_FAILED, "API key rejected (HTTP 401/403)."),
+        (404, LlmErrorCategory.MODEL_NOT_FOUND, "Model or endpoint not found (HTTP 404)."),
+        (410, LlmErrorCategory.MODEL_GONE, "Model retired/gone (HTTP 410)."),
+    ],
+)
+def test_permanent_llm_errors_fail_fast_on_attempt_1(
+    status_code: int,
+    category: LlmErrorCategory,
+    hint: str,
+) -> None:
+    calls = 0
+
+    class _PermanentErrorRepairer:
+        def propose_repair(
+            self, report: FailureReport, current_spec: SelectorConfig
+        ) -> RepairProposal | None:
+            nonlocal calls
+            calls += 1
+            raise LlmPermanentError(category, status_code=status_code, action_hint=hint)
+
+    broken_yaml = _spec_yaml(version="1.0.0", item_selector="css:article.broken")
+    broken_spec = parse_selector_yaml(broken_yaml)
+    engine = _make_engine(
+        selector_repo=FakeSelectorRepo(),
+        quarantine_repo=FakeQuarantineRepo(),
+        repairer=_PermanentErrorRepairer(),  # type: ignore[arg-type]
+        max_attempts=3,
+    )
+    outcome = engine.heal_batch(
+        batch=_batch(),
+        parser=StaticHtmlParser(),
+        source=_source(),
+        current_spec=broken_spec,
+        current_spec_yaml=broken_yaml,
+        contract=_contract(),
+    )
+    assert outcome.status == "unhealed"
+    assert outcome.attempts_used == 1
+    assert calls == 1
+    assert outcome.errors == (hint,)
+    assert outcome.diagnostic is not None
+    assert outcome.diagnostic.permanent is True
+    assert outcome.diagnostic.category == category
+
+
+def test_transient_llm_error_retries_bounded_and_cancellation_aborts_heal_loop() -> None:
+    broken_yaml = _spec_yaml(version="1.0.0", item_selector="css:article.broken")
+    broken_spec = parse_selector_yaml(broken_yaml)
+    token = CancellationToken()
+    attempts_seen = 0
+
+    class _TransientThenCancelRepairer:
+        def propose_repair(
+            self, report: FailureReport, current_spec: SelectorConfig
+        ) -> RepairProposal | None:
+            nonlocal attempts_seen
+            attempts_seen += 1
+            if attempts_seen == 1:
+                raise LlmTransientError(
+                    LlmErrorCategory.RATE_LIMITED,
+                    status_code=429,
+                    action_hint="Rate limited by LLM provider (HTTP 429).",
+                )
+            token.cancel()
+            raise JobCancelledError("Cancelled by operator")
+
+    engine = _make_engine(
+        selector_repo=FakeSelectorRepo(),
+        quarantine_repo=FakeQuarantineRepo(),
+        repairer=_TransientThenCancelRepairer(),  # type: ignore[arg-type]
+        max_attempts=3,
+    )
+    with pytest.raises(JobCancelledError):
+        engine.heal_batch(
+            batch=_batch(),
+            parser=StaticHtmlParser(),
+            source=_source(),
+            current_spec=broken_spec,
+            current_spec_yaml=broken_yaml,
+            contract=_contract(),
+            cancel_token=token,
+        )
+    assert attempts_seen == 2

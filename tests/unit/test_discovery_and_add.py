@@ -38,6 +38,8 @@ from faramir.domain import (
     SelectorConfig,
     SourceConfig,
 )
+from faramir.domain.enums import LlmErrorCategory
+from faramir.domain.exceptions import JobCancelledError, LlmPermanentError, LlmTransientError
 from faramir.harness.validator import DataContractValidator
 from faramir.healing.loop import validate_repair_boundaries
 from faramir.infrastructure.config import (
@@ -1005,3 +1007,71 @@ def test_append_source_with_sqlite_default_placeholder_and_zero_docker_cli_round
     assert "alice" in inspect_res.output
     assert "Postgres indexing improvements" in inspect_res.output
     assert "https://blog.example.com/posts/1" in inspect_res.output
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_hint"),
+    [
+        (
+            LlmPermanentError(
+                LlmErrorCategory.AUTH_FAILED,
+                status_code=401,
+                action_hint=(
+                    "API key rejected (HTTP 401/403). Press 'k' to check your BYOK API key."
+                ),
+            ),
+            "HTTP 401/403",
+        ),
+        (
+            LlmPermanentError(
+                LlmErrorCategory.MODEL_GONE,
+                status_code=410,
+                action_hint=(
+                    "Model retired/gone (HTTP 410). Press 'k' to switch to an active model."
+                ),
+            ),
+            "HTTP 410",
+        ),
+        (
+            LlmTransientError(
+                LlmErrorCategory.TIMEOUT,
+                action_hint="LLM request timed out. Try a faster non-reasoning model ('k').",
+            ),
+            "timed out",
+        ),
+    ],
+)
+def test_discovery_catches_llm_errors_into_manual_preview_and_reraises_cancel(
+    exc: Exception,
+    expected_hint: str,
+) -> None:
+    target_url = "https://custom.example.com/changelog"
+    noisy_html = (
+        f"<!DOCTYPE html><html><head><style>{'a' * 40_000}</style></head>"
+        f"<body>{_CUSTOM_HTML}</body></html>"
+    )
+    seen_bodies: list[str] = []
+
+    def _failing_drafter(doc: RawDocument, _tmpl: SelectorConfig) -> None:
+        seen_bodies.append(doc.body)
+        raise exc
+
+    service, _ = _build_service(
+        {target_url: _doc(target_url, noisy_html)},
+        selector_drafter=_failing_drafter,
+    )
+    preview = service.discover(target_url)
+
+    assert preview.needs_manual_selectors is True
+    assert any(expected_hint in note for note in preview.notes)
+    assert seen_bodies and "<style>" not in seen_bodies[0]
+
+    def _cancelling_drafter(_doc: RawDocument, _tmpl: SelectorConfig) -> None:
+        raise JobCancelledError("Cancelled by operator")
+
+    cancel_service, _ = _build_service(
+        {target_url: _doc(target_url, noisy_html)},
+        selector_drafter=_cancelling_drafter,
+    )
+    with pytest.raises(JobCancelledError):
+        cancel_service.discover(target_url)
