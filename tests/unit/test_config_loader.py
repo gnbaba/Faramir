@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -21,6 +23,7 @@ from faramir.infrastructure.config import (
     expand_env_vars,
     load_app_config,
     load_data_contract,
+    load_dotenv_if_present,
     load_selector_config,
 )
 from faramir.pipeline.tagger import TagRule
@@ -290,3 +293,70 @@ def test_load_data_contract_rejects_non_dict_yaml(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         load_data_contract(bad_contract)
+
+
+def test_load_dotenv_if_present_isolation_override_kill_switch_and_silent_stdout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cwd_dir = tmp_path / "cwd_dir"
+    cfg_dir = tmp_path / "cfg_dir"
+    isolated_dir = tmp_path / "isolated_dir"
+    cwd_dir.mkdir()
+    cfg_dir.mkdir()
+    isolated_dir.mkdir()
+
+    (cwd_dir / ".env").write_text("FARAMIR_CWD_LEAK_TEST=from_cwd\n", encoding="utf-8")
+    (cfg_dir / ".env").write_text(
+        "FARAMIR_DOTENV_LOADED=from_sibling\nFARAMIR_EXISTING_VAR=from_dotenv\n",
+        encoding="utf-8",
+    )
+    cfg_file = cfg_dir / "config.yaml"
+    cfg_file.write_text("database_url: x\n", encoding="utf-8")
+    isolated_cfg = isolated_dir / "config.yaml"
+    isolated_cfg.write_text("database_url: x\n", encoding="utf-8")
+
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.delenv("FARAMIR_CWD_LEAK_TEST", raising=False)
+    monkeypatch.delenv("FARAMIR_DOTENV_LOADED", raising=False)
+    monkeypatch.setenv("FARAMIR_EXISTING_VAR", "from_shell")
+    monkeypatch.delenv("FARAMIR_NO_DOTENV", raising=False)
+
+    # 1. Config in isolated_dir MUST NOT fall back to CWD .env
+    assert load_dotenv_if_present(isolated_cfg) is None
+    assert "FARAMIR_CWD_LEAK_TEST" not in os.environ
+
+    # 2. Kill switch disables loading completely
+    assert load_dotenv_if_present(cfg_file, environ={"FARAMIR_NO_DOTENV": "1"}) is None
+    assert "FARAMIR_DOTENV_LOADED" not in os.environ
+
+    # 3. Sibling .env loads with override=False (existing shell var wins) and zero stdout
+    loaded_path = load_dotenv_if_present(cfg_file)
+    assert loaded_path == (cfg_dir / ".env").resolve()
+    assert os.environ.get("FARAMIR_DOTENV_LOADED") == "from_sibling"
+    assert os.environ.get("FARAMIR_EXISTING_VAR") == "from_shell"
+
+    # 4. config_path=None checks CWD .env
+    cwd_loaded = load_dotenv_if_present(None)
+    assert cwd_loaded == (cwd_dir / ".env")
+    assert os.environ.get("FARAMIR_CWD_LEAK_TEST") == "from_cwd"
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+
+
+def test_gitignore_ignores_dotenv() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    gitignore_lines = {
+        line.strip()
+        for line in (repo_root / ".gitignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    assert ".env" in gitignore_lines
+    ignored = subprocess.run(
+        ["git", "check-ignore", "-q", ".env"],
+        cwd=repo_root,
+        check=False,
+    )
+    assert ignored.returncode == 0

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
+from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from faramir.domain.contracts import DataContract
@@ -16,6 +17,29 @@ from faramir.domain.selectors import SelectorConfig
 from faramir.pipeline.tagger import TagRule
 
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_TRUTHY_FLAG_VALUES = frozenset({"1", "true", "yes"})
+
+
+def load_dotenv_if_present(
+    config_path: Path | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Silently load a sibling .env file with override=False unless disabled."""
+    active_environ = os.environ if environ is None else environ
+    if str(active_environ.get("FARAMIR_NO_DOTENV", "")).strip().lower() in _TRUTHY_FLAG_VALUES:
+        return None
+
+    candidate = (
+        config_path.resolve().parent / ".env"
+        if config_path is not None
+        else Path.cwd() / ".env"
+    )
+    if not candidate.is_file():
+        return None
+
+    load_dotenv(dotenv_path=candidate, override=False)
+    return candidate
 
 
 def _expand_str(text: str, environ: Mapping[str, str]) -> str:
