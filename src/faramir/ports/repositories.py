@@ -37,13 +37,25 @@ class MentionRepository(Protocol):
         self,
         *,
         source_id: str | None = None,
+        source_ids: Sequence[str] | None = None,
+        presets: Sequence[str] | None = None,
         since: datetime | None = None,
+        until: datetime | None = None,
         tag: str | None = None,
+        tags: Sequence[str] | None = None,
         search: str | None = None,
         limit: int = 10_000,
         offset: int = 0,
     ) -> Sequence[Mention]:
-        """Return persisted mentions filtered by optional source, cutoff, tag, and search."""
+        """Return persisted mentions matching optional source, preset, cutoff, tag, and search."""
+        ...
+
+    def list_extra_field_keys(
+        self,
+        *,
+        source_ids: Sequence[str] | None = None,
+    ) -> tuple[str, ...]:
+        """Return sorted distinct extra_fields keys across all or selected sources."""
         ...
 
     def get_by_key(self, source_id: str, external_id: str) -> Mention | None:

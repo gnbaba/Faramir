@@ -51,6 +51,10 @@ class SelectorConfigError(FaramirError):
     """Raised when a selector specification is missing or malformed."""
 
 
+class RecipeError(FaramirError):
+    """Raised when a compile recipe is missing, invalid, or unsafe."""
+
+
 class ContractViolationError(FaramirError):
     """Raised when extracted data fails its data contract."""
 

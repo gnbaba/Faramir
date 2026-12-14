@@ -1,5 +1,21 @@
 from __future__ import annotations
 
+from faramir.domain.compile import (
+    CORE_COMPILE_COLUMNS,
+    DEFAULT_COMPILE_CORE_COLUMNS,
+    CompiledDataset,
+    CompileDedupeMode,
+    CompileFilter,
+    CompileFormat,
+    CompileRecipe,
+    CompileResult,
+    CompileSortOrder,
+    ResolvedColumn,
+    format_extension,
+    resolve_compile_columns,
+    validate_output_filename,
+    validate_recipe_slug,
+)
 from faramir.domain.contracts import (
     MAX_DOM_SNIPPET_BYTES,
     MAX_RAW_PAYLOAD_BYTES,
@@ -31,6 +47,7 @@ from faramir.domain.exceptions import (
     FetchError,
     NeedsPaidApiError,
     PolicyBlockedError,
+    RecipeError,
     SelectorConfigError,
 )
 from faramir.domain.field_coercion import (
@@ -81,9 +98,18 @@ from faramir.domain.selectors import (
 )
 
 __all__ = [
+    "CORE_COMPILE_COLUMNS",
     "CORE_FIELDS",
     "CORE_FIELD_ALIASES",
+    "DEFAULT_COMPILE_CORE_COLUMNS",
     "AlertSeverity",
+    "CompileDedupeMode",
+    "CompileFilter",
+    "CompileFormat",
+    "CompileRecipe",
+    "CompileResult",
+    "CompileSortOrder",
+    "CompiledDataset",
     "ConnectorTier",
     "ConnectorType",
     "ContractReport",
@@ -120,7 +146,9 @@ __all__ = [
     "QuarantinedBatch",
     "RawDocument",
     "RawMention",
+    "RecipeError",
     "RepairProposal",
+    "ResolvedColumn",
     "RunStatus",
     "ScrapeRun",
     "SelectorConfig",
@@ -136,12 +164,16 @@ __all__ = [
     "coerce_extracted_field",
     "compute_spec_hash",
     "ensure_utc",
+    "format_extension",
     "from_pg_bigint",
     "parse_datetime_utc",
+    "resolve_compile_columns",
     "resolve_core_field",
     "resolve_extraction_schema",
     "to_pg_bigint",
     "truncate_utf8",
     "validate_http_url",
+    "validate_output_filename",
     "validate_prefixed_selector",
+    "validate_recipe_slug",
 ]
