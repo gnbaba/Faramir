@@ -917,3 +917,91 @@ def test_dip_discovery_module_has_zero_forbidden_imports() -> None:
         env={**os.environ, "PYTHONPATH": src_parent},
     )
     assert proc.returncode == 0, f"stderr={proc.stderr} stdout={proc.stdout}"
+
+
+def test_append_source_with_sqlite_default_placeholder_and_zero_docker_cli_round_trip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("FARAMIR_NO_DOTENV", "1")
+    monkeypatch.chdir(tmp_path)
+
+    cfg_path = tmp_path / "config.yaml"
+
+    # 1. Zero-config `faramir init --non-interactive` emits SQLite default placeholder
+    init_res = _RUNNER.invoke(
+        cli_mod.app,
+        ["init", "--non-interactive", "--sources", "rss_atom", "--output", str(cfg_path)],
+    )
+    assert init_res.exit_code == 0, init_res.output
+    raw_cfg_text = cfg_path.read_text(encoding="utf-8")
+    assert 'database_url: "${DATABASE_URL:-sqlite:///faramir.db}"' in raw_cfg_text
+    assert "SQLite" in init_res.output
+    assert "DATABASE_URL=postgresql://" in init_res.output
+
+    # 2. append_source_to_config handles ${DATABASE_URL:-sqlite:///faramir.db} cleanly
+    extra_src = SourceConfig(
+        source_id="extra-feed",
+        connector_type=ConnectorType.RSS_ATOM,
+        base_url="https://extra.example.com/feed.xml",
+    )
+    append_source_to_config(config_path=cfg_path, source=extra_src)
+    loaded = load_app_config(cfg_path, environ={})
+    assert [s.source_id for s in loaded.sources] == ["engineering-rss", "extra-feed"]
+    assert loaded.database_url == f"sqlite:///{(tmp_path / 'faramir.db').resolve().as_posix()}"
+
+    # 3. `faramir migrate` creates and migrates local SQLite DB idempotently
+    mig_1 = _RUNNER.invoke(cli_mod.app, ["migrate", "--config", str(cfg_path)])
+    assert mig_1.exit_code == 0, mig_1.output
+    assert "001_initial_schema.sql" in mig_1.output
+    assert (tmp_path / "faramir.db").is_file()
+
+    mig_2 = _RUNNER.invoke(cli_mod.app, ["migrate", "--config", str(cfg_path)])
+    assert mig_2.exit_code == 0, mig_2.output
+    assert "0 migrations applied" in mig_2.output
+
+    # 4. `faramir run` executes full ingestion pipeline against real SQLite with offline HTTP mock
+    def _mock_transport_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        return httpx.Response(
+            200,
+            text=_SAMPLE_RSS_XML,
+            headers={"content-type": "application/rss+xml"},
+        )
+
+    mock_transport = httpx.MockTransport(_mock_transport_handler)
+    real_httpx_client = httpx.Client
+
+    def _patched_client(*args: Any, **kwargs: Any) -> httpx.Client:
+        kwargs.setdefault("transport", mock_transport)
+        return real_httpx_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", _patched_client)
+    run_res = _RUNNER.invoke(
+        cli_mod.app,
+        ["--plain", "run", "--config", str(cfg_path), "--source", "engineering-rss"],
+    )
+    assert run_res.exit_code == 0, run_res.output
+    assert "engineering-rss" in run_res.output
+    assert "succeeded" in run_res.output
+
+    # 5. `faramir status` and `faramir inspect` read persisted SQLite data cleanly
+    status_res = _RUNNER.invoke(
+        cli_mod.app,
+        ["--plain", "status", "--config", str(cfg_path), "--source", "engineering-rss"],
+    )
+    assert status_res.exit_code == 0, status_res.output
+    assert "engineering-rss" in status_res.output
+    assert "last_status=succeeded" in status_res.output
+    assert "mentions=4" in status_res.output
+
+    inspect_res = _RUNNER.invoke(
+        cli_mod.app,
+        ["--plain", "inspect", "--config", str(cfg_path), "--source", "engineering-rss"],
+    )
+    assert inspect_res.exit_code == 0, inspect_res.output
+    assert "alice" in inspect_res.output
+    assert "Postgres indexing improvements" in inspect_res.output
+    assert "https://blog.example.com/posts/1" in inspect_res.output

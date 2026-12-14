@@ -383,7 +383,7 @@ def test_cli_init_non_interactive_force_guard_and_interactive_prompt(tmp_path: P
     assert res_ok.exit_code == 0, res_ok.output
     assert out_path.is_file()
     text = out_path.read_text(encoding="utf-8")
-    assert 'database_url: "${DATABASE_URL}"' in text
+    assert 'database_url: "${DATABASE_URL:-sqlite:///faramir.db}"' in text
     assert "postgresql://" not in text
     assert "faramir migrate" in res_ok.output
     assert "faramir run" in res_ok.output
