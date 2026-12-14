@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import sys
+import tempfile
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -63,7 +67,7 @@ from faramir.interfaces.console import (
 )
 from faramir.interfaces.scheduler import SourceScheduler
 
-app = typer.Typer(name="faramir", no_args_is_help=True)
+app = typer.Typer(name="faramir", no_args_is_help=False)
 
 _ALL_CONNECTOR_TYPES: tuple[ConnectorType, ...] = (
     ConnectorType.DISCOURSE,
@@ -178,6 +182,58 @@ def _use_rich(ctx: typer.Context) -> bool:
     return is_rich_enabled(plain=bool(obj.get("plain", False)))
 
 
+def _is_interactive_terminal() -> bool:
+    return bool(sys.stdin.isatty() and sys.stdout.isatty())
+
+
+def _load_tui_runner() -> Callable[..., None]:
+    from faramir.interfaces.tui.app import run_tui
+
+    return run_tui
+
+
+def _write_starter_config_atomically(destination: Path) -> Path:
+    yaml_text = build_initial_config_yaml(
+        connector_types=_ALL_CONNECTOR_TYPES,
+        keywords=("postgres", "reliability"),
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        check_path = Path(tmp_dir) / "config.yaml"
+        check_path.write_text(yaml_text, encoding="utf-8")
+        load_app_config(
+            check_path,
+            environ={"DATABASE_URL": "postgresql://faramir:faramir@localhost:5432/faramir"},
+        )
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = destination.parent / f".{destination.name}.tmp"
+    try:
+        with tmp_path.open("w", encoding="utf-8") as handle:
+            handle.write(yaml_text)
+        os.replace(tmp_path, destination)
+    except Exception:
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        raise
+    return destination
+
+
+def _launch_tui_with_config(config_path: Path, run_tui_fn: Callable[..., None]) -> None:
+    load_dotenv_if_present(config_path)
+    try:
+        app_config = load_app_config(config_path)
+    except (OSError, ValueError, ValidationError) as exc:
+        typer.echo(f"Invalid configuration ({config_path}): {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    try:
+        run_tui_fn(config_path=config_path, config=app_config)
+    except Exception as exc:
+        typer.echo(f"TUI failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+
 def _parse_connector_types(raw_sources: str) -> tuple[ConnectorType, ...]:
     tokens = [token.strip().lower() for token in raw_sources.split(",") if token.strip()]
     if not tokens:
@@ -196,7 +252,7 @@ def _parse_connector_types(raw_sources: str) -> tuple[ConnectorType, ...]:
     return tuple(parsed)
 
 
-@app.callback()
+@app.callback(invoke_without_command=True)
 def main(
     ctx: typer.Context,
     plain: Annotated[
@@ -206,6 +262,39 @@ def main(
 ) -> None:
     """Faramir - Public Signal Ingestion Engine."""
     ctx.obj = {"plain": plain}
+    if ctx.invoked_subcommand is not None:
+        return
+
+    if plain or not _is_interactive_terminal():
+        typer.echo(ctx.get_help())
+        raise typer.Exit(code=0)
+
+    try:
+        run_tui_fn = _load_tui_runner()
+    except ImportError as exc:
+        typer.echo(ctx.get_help())
+        typer.echo(
+            'Tip: install the interactive UI with: pip install "faramir[tui]"',
+            err=True,
+        )
+        raise typer.Exit(code=0) from exc
+
+    config_path = Path("config.yaml")
+    if not config_path.is_file():
+        should_create = typer.confirm(
+            f"No config.yaml found in {Path.cwd()}. Create starter config.yaml here?",
+            default=True,
+        )
+        if not should_create:
+            typer.echo("Run 'faramir init' when ready.")
+            raise typer.Exit(code=0)
+        try:
+            _write_starter_config_atomically(config_path)
+        except (OSError, ValueError, ValidationError) as exc:
+            typer.echo(f"Failed to write config: {_sanitize_error(exc)}", err=True)
+            raise typer.Exit(code=1) from exc
+
+    _launch_tui_with_config(config_path, run_tui_fn)
 
 
 @app.command()
@@ -1062,6 +1151,33 @@ def mcp(
     except Exception as exc:
         typer.echo(f"MCP server failed: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
+
+
+@app.command()
+def ui(
+    config: Annotated[
+        Path,
+        typer.Option("--config", help="Path to Faramir YAML config file."),
+    ] = Path("config.yaml"),
+) -> None:
+    """Launch the optional calm, keyboard-first Faramir TUI (requires faramir[tui])."""
+    try:
+        run_tui_fn = _load_tui_runner()
+    except ImportError as exc:
+        typer.echo(
+            'TUI extra is not installed. Install with: pip install "faramir[tui]"',
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+
+    if not config.is_file():
+        typer.echo(
+            f"Config file not found: {config}. Run 'faramir init' first.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    _launch_tui_with_config(config, run_tui_fn)
 
 
 if __name__ == "__main__":
