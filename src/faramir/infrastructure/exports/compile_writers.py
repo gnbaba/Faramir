@@ -22,6 +22,7 @@ from faramir.infrastructure.exports.file_exporter import (
     atomic_write_file,
     format_csv_cell_value,
 )
+from faramir.infrastructure.exports.obsidian_vault import write_obsidian_vault
 
 _LINE_BREAK_RE = re.compile(r"[\r\n]+")
 
@@ -210,6 +211,8 @@ def write_compiled_dataset(
 ) -> CompileResult:
     """Atomically write a CompiledDataset in the recipe's configured output format."""
     timestamp = compiled_at or datetime.now(UTC)
+    if recipe.format == CompileFormat.OBSIDIAN_VAULT:
+        return write_obsidian_vault(dataset, recipe, destination, compiled_at=timestamp)
     if recipe.format == CompileFormat.CSV:
         content = _render_csv(dataset)
     elif recipe.format == CompileFormat.JSONL:

@@ -184,4 +184,5 @@ class MentionCompiler:
             duplicates_removed=duplicates_removed,
             total_matched=len(fetched),
             warnings=tuple(warnings),
+            mentions=tuple(limited),
         )

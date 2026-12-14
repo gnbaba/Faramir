@@ -12,6 +12,7 @@ from faramir.infrastructure.exports.file_exporter import (
     format_csv_cell_value,
     sanitize_csv_cell,
 )
+from faramir.infrastructure.exports.obsidian_vault import write_obsidian_vault
 
 __all__ = [
     "CsvExporter",
@@ -22,4 +23,5 @@ __all__ = [
     "format_markdown_link",
     "sanitize_csv_cell",
     "write_compiled_dataset",
+    "write_obsidian_vault",
 ]

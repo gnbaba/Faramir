@@ -8,6 +8,7 @@ import yaml
 from pydantic import ValidationError
 
 from faramir.domain.compile import (
+    CompileFormat,
     CompileRecipe,
     format_extension,
     validate_output_filename,
@@ -111,6 +112,8 @@ def resolve_recipe_output_path(
             filename = validate_output_filename(recipe.output_filename)
         except ValueError as exc:
             raise RecipeError(str(exc)) from exc
+    elif recipe.format == CompileFormat.OBSIDIAN_VAULT:
+        filename = f"{recipe.name}-vault"
     else:
         timestamp = (now or datetime.now(UTC)).astimezone(UTC).strftime("%Y%m%d-%H%M%S")
         filename = f"{recipe.name}-{timestamp}{format_extension(recipe.format)}"
