@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
 from typing import Protocol
 
+from dotenv import dotenv_values
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -18,13 +19,17 @@ from textual.worker import Worker, WorkerState
 from faramir.connectors.discovery import DiscoveryPreview
 from faramir.connectors.registry import build_default_registry
 from faramir.domain.enums import ConnectorType
+from faramir.domain.healing import LlmProbeResult
 from faramir.domain.models import Mention, SourceConfig
 from faramir.infrastructure.exports import CsvExporter, JsonlExporter
+from faramir.infrastructure.llm import probe_llm_endpoint
 from faramir.interfaces.bootstrap import (
     append_source_to_config,
     build_discovery_service,
     save_llm_env_settings,
 )
+
+LlmProbeFn = Callable[[str, str, str | None], LlmProbeResult]
 
 
 class DiscoveryServiceLike(Protocol):
@@ -482,12 +487,18 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
         current_base_url: str = "",
         current_model: str = "",
         has_api_key: bool = False,
+        existing_api_key: str | None = None,
+        probe_fn: LlmProbeFn | None = None,
     ) -> None:
         super().__init__()
         self._env_path = env_path
         self._current_base_url = current_base_url
         self._current_model = current_model
         self._has_api_key = has_api_key
+        self._existing_api_key = (
+            existing_api_key.strip() if existing_api_key and existing_api_key.strip() else None
+        )
+        self._probe_fn: LlmProbeFn = probe_fn or probe_llm_endpoint
 
     def compose(self) -> ComposeResult:
         card = Vertical(classes="modal-card")
@@ -526,6 +537,7 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
             )
             yield Static("", id="llm-status", markup=False)
             with Horizontal(classes="modal-actions"):
+                yield Button("Test", id="btn-byok-test", classes="btn-secondary")
                 yield Button("Save", id="btn-llm-save", classes="btn-primary")
                 yield Button("Clear", id="btn-llm-clear", classes="btn-danger")
                 yield Button("Cancel", id="btn-llm-cancel", classes="btn-secondary")
@@ -548,15 +560,62 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
     def _on_key_submitted(self) -> None:
         self._start_save()
 
+    @on(Button.Pressed, "#btn-byok-test")
+    def _on_test_pressed(self) -> None:
+        self._start_probe()
+
     @on(Button.Pressed, "#btn-llm-clear")
     def _on_clear_pressed(self) -> None:
         self._set_busy(True, "Clearing BYOK LLM settings...")
         self._clear_worker()
 
     def _set_busy(self, busy: bool, message: str) -> None:
+        self.query_one("#btn-byok-test", Button).disabled = busy
         self.query_one("#btn-llm-save", Button).disabled = busy
         self.query_one("#btn-llm-clear", Button).disabled = busy
-        self.query_one("#llm-status", Static).update(message)
+        status = self.query_one("#llm-status", Static)
+        status.remove_class("status-ok", "status-err")
+        status.update(message)
+
+    def _resolve_saved_api_key(self) -> str | None:
+        if self._existing_api_key:
+            return self._existing_api_key
+        if self._env_path.is_file():
+            raw = dotenv_values(self._env_path).get("FARAMIR_LLM_API_KEY")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+        return None
+
+    def _start_probe(self) -> None:
+        base_url = self.query_one("#llm-base-url-input", Input).value.strip()
+        model = self.query_one("#llm-model-input", Input).value.strip()
+        typed_key = self.query_one("#llm-api-key-input", Input).value.strip()
+        effective_key = typed_key or (self._resolve_saved_api_key() if self._has_api_key else None)
+        if not base_url:
+            self._apply_probe_result(False, "Enter a Base URL before testing.")
+            return
+        self._set_busy(True, "Testing LLM connection...")
+        self._probe_worker(base_url, model, effective_key)
+
+    @work(thread=True, exclusive=True, group="modal-llm-probe")
+    def _probe_worker(self, base_url: str, model: str, api_key: str | None) -> None:
+        try:
+            result = self._probe_fn(base_url, model, api_key)
+        except Exception as exc:
+            self.app.call_from_thread(
+                self._apply_probe_result,
+                False,
+                f"Connection test failed ({type(exc).__name__}).",
+            )
+            return
+        safe_message = result.message.replace(api_key, "[redacted]") if api_key else result.message
+        self.app.call_from_thread(self._apply_probe_result, result.ok, safe_message)
+
+    def _apply_probe_result(self, ok: bool, message: str) -> None:
+        self._set_busy(False, message)
+        status = self.query_one("#llm-status", Static)
+        status.set_class(ok, "status-ok")
+        status.set_class(not ok, "status-err")
 
     def _start_save(self) -> None:
         base_url = self.query_one("#llm-base-url-input", Input).value.strip()

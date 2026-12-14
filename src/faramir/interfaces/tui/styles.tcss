@@ -413,6 +413,14 @@ LlmSettingsModal {
     height: auto;
 }
 
+#llm-status.status-ok {
+    color: #a6e3a1;
+}
+
+#llm-status.status-err {
+    color: #f38ba8;
+}
+
 #add-preview-table {
     height: 7;
     margin-bottom: 1;

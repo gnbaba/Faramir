@@ -22,6 +22,7 @@ import yaml
 
 from faramir.connectors.discovery import SelectorDrafter, SourceDiscoveryService
 from faramir.connectors.registry import ConnectorRegistry, build_default_registry
+from faramir.domain.cancellation import CancellationToken
 from faramir.domain.contracts import DataContract
 from faramir.domain.enums import ConnectorType, SelectorOrigin
 from faramir.domain.exceptions import SelectorConfigError
@@ -258,6 +259,27 @@ def _parse_positive_int_env(env: Mapping[str, str], name: str, default: int) -> 
     if value < 1:
         raise ValueError(f"{name} must be >= 1")
     return value
+
+
+def _parse_bounded_int_env(
+    env: Mapping[str, str],
+    name: str,
+    default: int,
+    *,
+    min_value: int,
+    max_value: int,
+) -> int:
+    value = _parse_positive_int_env(env, name, default)
+    if not (min_value <= value <= max_value):
+        raise ValueError(f"{name} must be between {min_value} and {max_value}")
+    return value
+
+
+def _parse_bool_env(env: Mapping[str, str], name: str, default: bool = False) -> bool:
+    raw = env.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes"}
 
 
 def _parse_positive_float_env(env: Mapping[str, str], name: str, default: float) -> float:
@@ -910,6 +932,7 @@ class DiscoveryContainer:
     http_client: httpx.Client
     llm_client: httpx.Client | None
     llm_enabled: bool
+    cancel_token: CancellationToken | None = None
     _closed: bool = field(default=False, init=False, repr=False)
 
     def __enter__(self) -> DiscoveryContainer:
@@ -928,6 +951,10 @@ class DiscoveryContainer:
         if self._closed:
             return
         self._closed = True
+        if self.cancel_token is not None:
+            if self.llm_client is not None:
+                self.cancel_token.unregister(self.llm_client)
+            self.cancel_token.unregister(self.http_client)
         _close_quietly(self.llm_client, "llm_client")
         _close_quietly(self.http_client, "http_client")
 
@@ -938,12 +965,15 @@ def build_discovery_service(
     default_rate_limit_seconds: float = 1.0,
     enable_llm: bool = True,
     environ: Mapping[str, str] | None = None,
+    cancel_token: CancellationToken | None = None,
 ) -> DiscoveryContainer:
     """Wire an HTTP-only SourceDiscoveryService with optional boundary-guarded LLM drafting."""
     http_client: httpx.Client | None = None
     llm_client: httpx.Client | None = None
     try:
         http_client = httpx.Client(timeout=30.0)
+        if cancel_token is not None:
+            cancel_token.register(http_client)
         robots = ProtegoRobotsPolicy(http_client, user_agent=user_agent)
         rate_limiter = DomainRateLimiter(default_interval_seconds=default_rate_limit_seconds)
         fetcher = CompliantHttpFetcher(
@@ -975,14 +1005,19 @@ def build_discovery_service(
             llm_model = env.get("FARAMIR_LLM_MODEL", "").strip()
             llm_api_key = env.get("FARAMIR_LLM_API_KEY", "").strip() or None
             if llm_base_url and llm_model:
-                llm_max_tokens = _parse_positive_int_env(env, "FARAMIR_LLM_MAX_TOKENS", 8192)
+                llm_max_tokens = _parse_bounded_int_env(
+                    env, "FARAMIR_LLM_MAX_TOKENS", 8192, min_value=512, max_value=32768
+                )
                 llm_timeout_seconds = _parse_positive_float_env(
                     env, "FARAMIR_LLM_TIMEOUT_SECONDS", 90.0
                 )
                 llm_reasoning_effort = (
                     env.get("FARAMIR_LLM_REASONING_EFFORT", "").strip() or None
                 )
+                llm_disable_thinking = _parse_bool_env(env, "FARAMIR_LLM_DISABLE_THINKING", False)
                 llm_client = httpx.Client(timeout=llm_timeout_seconds)
+                if cancel_token is not None:
+                    cancel_token.register(llm_client)
                 repairer = OpenAICompatibleRepairer(
                     base_url=llm_base_url,
                     model=llm_model,
@@ -991,6 +1026,8 @@ def build_discovery_service(
                     max_tokens=llm_max_tokens,
                     timeout_seconds=llm_timeout_seconds,
                     reasoning_effort=llm_reasoning_effort,
+                    disable_thinking=llm_disable_thinking,
+                    cancel_token=cancel_token,
                 )
 
                 def _guarded_drafter(
@@ -1026,8 +1063,14 @@ def build_discovery_service(
             http_client=http_client,
             llm_client=llm_client,
             llm_enabled=llm_enabled,
+            cancel_token=cancel_token,
         )
     except Exception:
+        if cancel_token is not None:
+            if llm_client is not None:
+                cancel_token.unregister(llm_client)
+            if http_client is not None:
+                cancel_token.unregister(http_client)
         _close_quietly(llm_client, "llm_client")
         _close_quietly(http_client, "http_client")
         raise
@@ -1057,6 +1100,7 @@ class AppContainer:
     healing_engine: SelfHealingEngine | None = None
     replayer: QuarantineReplayer | None = None
     llm_enabled: bool = False
+    cancel_token: CancellationToken | None = None
     _closed: bool = field(default=False, init=False, repr=False)
 
     def __enter__(self) -> AppContainer:
@@ -1075,6 +1119,10 @@ class AppContainer:
         if self._closed:
             return
         self._closed = True
+        if self.cancel_token is not None:
+            if self.llm_client is not None:
+                self.cancel_token.unregister(self.llm_client)
+            self.cancel_token.unregister(self.http_client)
         _close_quietly(self.llm_client, "llm_client")
         _close_quietly(self.webhook_client, "webhook_client")
         _close_quietly(self.http_client, "http_client")
@@ -1087,6 +1135,7 @@ def build_container(
     include_healing: bool = False,
     enable_llm: bool = False,
     environ: Mapping[str, str] | None = None,
+    cancel_token: CancellationToken | None = None,
 ) -> AppContainer:
     """Wire all synchronous ports and adapters with cleanup on partial-init error."""
     pool: ClosablePool | None = None
@@ -1121,6 +1170,8 @@ def build_container(
             http_cache = PostgresHttpCache(pool)
 
         http_client = httpx.Client(timeout=30.0)
+        if cancel_token is not None:
+            cancel_token.register(http_client)
         if config.alert_webhook_url is not None:
             webhook_client = httpx.Client(timeout=10.0)
 
@@ -1177,8 +1228,8 @@ def build_container(
                 llm_model = env.get("FARAMIR_LLM_MODEL", "").strip()
                 llm_api_key = env.get("FARAMIR_LLM_API_KEY", "").strip() or None
                 if llm_base_url and llm_model:
-                    llm_max_tokens = _parse_positive_int_env(
-                        env, "FARAMIR_LLM_MAX_TOKENS", 8192
+                    llm_max_tokens = _parse_bounded_int_env(
+                        env, "FARAMIR_LLM_MAX_TOKENS", 8192, min_value=512, max_value=32768
                     )
                     llm_timeout_seconds = _parse_positive_float_env(
                         env, "FARAMIR_LLM_TIMEOUT_SECONDS", 90.0
@@ -1186,7 +1237,12 @@ def build_container(
                     llm_reasoning_effort = (
                         env.get("FARAMIR_LLM_REASONING_EFFORT", "").strip() or None
                     )
+                    llm_disable_thinking = _parse_bool_env(
+                        env, "FARAMIR_LLM_DISABLE_THINKING", False
+                    )
                     llm_client = httpx.Client(timeout=llm_timeout_seconds)
+                    if cancel_token is not None:
+                        cancel_token.register(llm_client)
                     repairer = OpenAICompatibleRepairer(
                         base_url=llm_base_url,
                         model=llm_model,
@@ -1195,6 +1251,8 @@ def build_container(
                         max_tokens=llm_max_tokens,
                         timeout_seconds=llm_timeout_seconds,
                         reasoning_effort=llm_reasoning_effort,
+                        disable_thinking=llm_disable_thinking,
+                        cancel_token=cancel_token,
                     )
                     llm_enabled = True
 
@@ -1244,8 +1302,14 @@ def build_container(
             healing_engine=healing_engine,
             replayer=replayer,
             llm_enabled=llm_enabled,
+            cancel_token=cancel_token,
         )
     except Exception:
+        if cancel_token is not None:
+            if llm_client is not None:
+                cancel_token.unregister(llm_client)
+            if http_client is not None:
+                cancel_token.unregister(http_client)
         _close_quietly(llm_client, "llm_client")
         _close_quietly(webhook_client, "webhook_client")
         _close_quietly(http_client, "http_client")
@@ -1275,8 +1339,16 @@ def seed_source_selectors(
     return seeded
 
 
-def run_single_source(container: AppContainer, source: SourceConfig) -> ScrapeRun:
+def run_single_source(
+    container: AppContainer,
+    source: SourceConfig,
+    *,
+    cancel_token: CancellationToken | None = None,
+) -> ScrapeRun:
     """Execute one scrape run using the freshest active selector version from DB."""
+    effective_token = cancel_token or container.cancel_token
+    if effective_token is not None:
+        effective_token.raise_if_cancelled()
     selector_config, spec_yaml, contract = resolve_source_specs(source, container.registry)
     active_record = container.selector_repo.get_active(source.source_id)
     if active_record is None:
@@ -1298,6 +1370,7 @@ def run_single_source(container: AppContainer, source: SourceConfig) -> ScrapeRu
         selector_config=effective_spec,
         selector_version=selector_version,
         contract=contract,
+        cancel_token=effective_token,
     )
 
 
@@ -1305,8 +1378,12 @@ def run_configured_sources(
     container: AppContainer,
     *,
     source_id: str | None = None,
+    cancel_token: CancellationToken | None = None,
 ) -> tuple[ScrapeRun, ...]:
     """Seed selectors once and execute all enabled configured sources (or one source_id)."""
+    effective_token = cancel_token or container.cancel_token
+    if effective_token is not None:
+        effective_token.raise_if_cancelled()
     seed_source_selectors(container)
     if source_id is not None:
         matched = next(
@@ -1321,4 +1398,9 @@ def run_configured_sources(
             src for src in container.config.sources if bool(getattr(src, "enabled", True))
         )
 
-    return tuple(run_single_source(container, source) for source in targets)
+    runs: list[ScrapeRun] = []
+    for source in targets:
+        if effective_token is not None:
+            effective_token.raise_if_cancelled()
+        runs.append(run_single_source(container, source, cancel_token=effective_token))
+    return tuple(runs)

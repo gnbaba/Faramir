@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from datetime import datetime
@@ -20,9 +21,12 @@ from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.markup import escape
+from textual.timer import Timer
 from textual.widgets import Button, DataTable, Footer, Input, Select, Static
 
+from faramir.domain.cancellation import CancellationToken
 from faramir.domain.enums import QuarantineStatus
+from faramir.domain.exceptions import JobCancelledError
 from faramir.domain.healing import QuarantinedBatch
 from faramir.domain.models import Mention, ScrapeRun, SourceConfig
 from faramir.infrastructure.config import (
@@ -55,6 +59,7 @@ from faramir.interfaces.tui.modals import (
     ConfirmRemoveModal,
     DiscoveryFactory,
     ExportMentionsModal,
+    LlmProbeFn,
     LlmSettingsModal,
     LlmSettingsResult,
 )
@@ -569,6 +574,7 @@ class FaramirTuiApp(App[None]):
         Binding("f1", "command_palette", "Commands", show=False, priority=True),
         Binding("question_mark", "command_palette", "Commands", show=False),
         Binding("ctrl+v", "paste_clipboard", "Paste", show=False, priority=True),
+        Binding("ctrl+x", "cancel_active_job", "Cancel", show=False, priority=True),
         Binding("escape", "unfocus_input", "Back", show=False, priority=True),
         Binding("q", "quit", "Quit"),
     ]
@@ -583,6 +589,7 @@ class FaramirTuiApp(App[None]):
         discovery_factory: DiscoveryFactory | None = None,
         environ: Mapping[str, str] | None = None,
         clipboard_reader: ClipboardReader | None = None,
+        probe_fn: LlmProbeFn | None = None,
     ) -> None:
         super().__init__()
         self._config_path = config_path
@@ -593,6 +600,7 @@ class FaramirTuiApp(App[None]):
         self._owns_process_env = environ is None
         self._environ: dict[str, str] = dict(os.environ if environ is None else environ)
         self._clipboard_reader: ClipboardReader = clipboard_reader or _read_system_clipboard
+        self._probe_fn: LlmProbeFn | None = probe_fn
 
         self._db: DbReadContainer | None = None
         self._active_pane: PaneName = "sources"
@@ -600,6 +608,10 @@ class FaramirTuiApp(App[None]):
         self._syncing_filters = False
         self._last_source_options: tuple[tuple[str, str], ...] = ()
         self._last_tag_options: tuple[tuple[str, str], ...] = ()
+        self._active_cancel_token: CancellationToken | None = None
+        self._active_job_label: str | None = None
+        self._active_job_started_at: float | None = None
+        self._progress_timer: Timer | None = None
 
         self._latest_runs: dict[str, ScrapeRun] = {}
         self._mention_counts: dict[str, int] = {}
@@ -727,6 +739,11 @@ class FaramirTuiApp(App[None]):
         self._apply_responsive_layout(width=event.size.width)
 
     def on_unmount(self) -> None:
+        if self._active_cancel_token is not None:
+            self._active_cancel_token.cancel()
+        if self._progress_timer is not None:
+            self._progress_timer.stop()
+            self._progress_timer = None
         self._log_silencer.restore()
         self._close_db_container()
 
@@ -734,13 +751,17 @@ class FaramirTuiApp(App[None]):
         """Gate Esc focus-escape and Ctrl+V paste cleanly, and show contextual Footer bindings."""
         if action == "paste_clipboard":
             return isinstance(self.focused, Input)
+        if action == "cancel_active_job":
+            return self._active_cancel_token is not None
         if action == "unfocus_input":
             if len(self.screen_stack) != 1:
                 return False
             focused = self.focused
-            return isinstance(focused, Input) or (
+            if isinstance(focused, Input) or (
                 isinstance(focused, Select) and not focused.expanded
-            )
+            ):
+                return True
+            return self._active_cancel_token is not None
         if action in {"run_selected", "run_all", "remove_selected"}:
             return self._active_pane in {"sources", "status"}
         if action in {"focus_search", "export_mentions", "clear_filters"}:
@@ -838,7 +859,8 @@ class FaramirTuiApp(App[None]):
         for name, selector in _PANE_IDS.items():
             self.query_one(selector, Vertical).set_class(name == pane, "active-pane")
 
-        self.query_one("#activity-tip", Static).update(_PANE_TIPS[pane])
+        if self._active_cancel_token is None:
+            self.query_one("#activity-tip", Static).update(_PANE_TIPS[pane])
 
         if focus_widget:
             if pane == "status":
@@ -1227,7 +1249,7 @@ class FaramirTuiApp(App[None]):
         focused.replace(pasted, start, end)
 
     def action_unfocus_input(self) -> None:
-        """Escape focus traps cleanly without intercepting Esc on modals or Command Palette."""
+        """Escape focus traps or cancel an active worker when no modal/input is focused."""
         if len(self.screen_stack) != 1:
             return
         focused = self.focused
@@ -1236,6 +1258,66 @@ class FaramirTuiApp(App[None]):
             return
         if isinstance(focused, (Input, Select)):
             self._set_active_pane("mentions", focus_widget=True)
+            return
+        if self._active_cancel_token is not None:
+            self.action_cancel_active_job()
+
+    def _begin_active_job(self, label: str) -> CancellationToken:
+        if self._progress_timer is not None:
+            self._progress_timer.stop()
+            self._progress_timer = None
+        token = CancellationToken()
+        self._active_cancel_token = token
+        self._active_job_label = label
+        self._active_job_started_at = time.monotonic()
+        self._progress_timer = self.set_interval(1.0, self._tick_active_job_progress)
+        self._tick_active_job_progress()
+        self.refresh_bindings()
+        return token
+
+    def _tick_active_job_progress(self) -> None:
+        if (
+            not self.is_running
+            or self._active_cancel_token is None
+            or self._active_job_label is None
+            or self._active_job_started_at is None
+        ):
+            return
+        elapsed = max(0, int(time.monotonic() - self._active_job_started_at))
+        if self._active_cancel_token.is_cancelled:
+            text = f"Cancelling: {self._active_job_label} ({elapsed}s)..."
+        else:
+            text = f"Working: {self._active_job_label} ({elapsed}s) — Ctrl+X to cancel"
+        self.query_one("#activity-tip", Static).update(text)
+
+    def _end_active_job(self, token: CancellationToken) -> None:
+        if self._active_cancel_token is not token:
+            return
+        if self._progress_timer is not None:
+            self._progress_timer.stop()
+            self._progress_timer = None
+        self._active_cancel_token = None
+        self._active_job_label = None
+        self._active_job_started_at = None
+        if self.is_running:
+            self.query_one("#activity-tip", Static).update(_PANE_TIPS[self._active_pane])
+            self.refresh_bindings()
+
+    def _end_active_job_from_thread(self, token: CancellationToken) -> None:
+        try:
+            self.call_from_thread(self._end_active_job, token)
+        except Exception:
+            return
+
+    def action_cancel_active_job(self) -> None:
+        if self._active_cancel_token is None:
+            return
+        self._active_cancel_token.cancel()
+        self._tick_active_job_progress()
+
+    def _on_job_cancelled(self) -> None:
+        self._refresh_all_panels()
+        self._notify_safe("Cancelled active job.", severity="warning")
 
     def action_focus_search(self) -> None:
         self._set_active_pane("mentions", focus_widget=False)
@@ -1366,11 +1448,14 @@ class FaramirTuiApp(App[None]):
 
     def action_configure_llm(self) -> None:
         env_path = self._config_path.resolve().parent / ".env"
+        existing_key = self._environ.get("FARAMIR_LLM_API_KEY", "").strip() or None
         modal = LlmSettingsModal(
             env_path=env_path,
             current_base_url=self._environ.get("FARAMIR_LLM_BASE_URL", ""),
             current_model=self._environ.get("FARAMIR_LLM_MODEL", ""),
-            has_api_key=bool(self._environ.get("FARAMIR_LLM_API_KEY", "").strip()),
+            has_api_key=bool(existing_key),
+            existing_api_key=existing_key,
+            probe_fn=self._probe_fn,
         )
         self.push_screen(modal, callback=self._on_llm_settings_dismissed)
 
@@ -1523,30 +1608,42 @@ class FaramirTuiApp(App[None]):
             self._notify_safe(f"Unknown source: {source_id}", severity="error")
             return
         self._notify_safe(f"Starting deterministic scrape for {target.source_id}...")
-        self._run_sources_worker((target,))
+        token = self._begin_active_job(f"scraping {target.source_id}")
+        self._run_sources_worker((target,), token)
 
     def action_run_all(self) -> None:
         if not self._config.sources:
             self._notify_safe("No sources configured.", severity="warning")
             return
         self._notify_safe(f"Running {len(self._config.sources)} configured source(s)...")
-        self._run_sources_worker(None)
+        token = self._begin_active_job(f"scraping {len(self._config.sources)} sources")
+        self._run_sources_worker(None, token)
 
     @work(thread=True, exclusive=True, group="scrape")
-    def _run_sources_worker(self, targets: tuple[SourceConfig, ...] | None) -> None:
+    def _run_sources_worker(
+        self,
+        targets: tuple[SourceConfig, ...] | None,
+        cancel_token: CancellationToken,
+    ) -> None:
         try:
             with self._container_factory(
                 self._config,
                 include_healing=False,
                 enable_llm=False,
                 environ=self._environ,
+                cancel_token=cancel_token,
             ) as container:
                 ensure_migrations_applied(container.pool)
                 runs: tuple[ScrapeRun, ...]
                 if targets is not None and len(targets) == 1:
-                    runs = (run_single_source(container, targets[0]),)
+                    runs = (
+                        run_single_source(container, targets[0], cancel_token=cancel_token),
+                    )
                 else:
-                    runs = run_configured_sources(container)
+                    runs = run_configured_sources(container, cancel_token=cancel_token)
+        except JobCancelledError:
+            self.call_from_thread(self._on_job_cancelled)
+            return
         except Exception as exc:
             self.call_from_thread(
                 self._notify_safe,
@@ -1554,6 +1651,8 @@ class FaramirTuiApp(App[None]):
                 severity="error",
             )
             return
+        finally:
+            self._end_active_job_from_thread(cancel_token)
 
         self.call_from_thread(self._after_runs_completed, runs)
 
@@ -1586,10 +1685,16 @@ class FaramirTuiApp(App[None]):
             )
             return
         self._notify_safe(f"Attempting self-healing for {batch.source_id}...")
-        self._heal_batch_worker(batch, target)
+        token = self._begin_active_job(f"healing {batch.source_id}")
+        self._heal_batch_worker(batch, target, token)
 
     @work(thread=True, exclusive=True, group="heal")
-    def _heal_batch_worker(self, batch: QuarantinedBatch, source: SourceConfig) -> None:
+    def _heal_batch_worker(
+        self,
+        batch: QuarantinedBatch,
+        source: SourceConfig,
+        cancel_token: CancellationToken,
+    ) -> None:
         has_llm_env = bool(
             self._environ.get("FARAMIR_LLM_BASE_URL", "").strip()
             and self._environ.get("FARAMIR_LLM_MODEL", "").strip()
@@ -1601,6 +1706,7 @@ class FaramirTuiApp(App[None]):
                 include_healing=True,
                 enable_llm=has_llm_env,
                 environ=self._environ,
+                cancel_token=cancel_token,
             ) as container:
                 if container.healing_engine is None:
                     raise RuntimeError("Healing engine is not configured on container.")
@@ -1625,6 +1731,7 @@ class FaramirTuiApp(App[None]):
                     current_spec_yaml=active_record.spec_yaml,
                     contract=contract,
                     fixture_cases=fixture_cases,
+                    cancel_token=cancel_token,
                 )
 
                 replayed_upserted = 0
@@ -1640,6 +1747,9 @@ class FaramirTuiApp(App[None]):
                         selector_version=repaired_version,
                     )
                     replayed_upserted = replay_outcome.items_upserted
+        except JobCancelledError:
+            self.call_from_thread(self._on_job_cancelled)
+            return
         except Exception as exc:
             self.call_from_thread(
                 self._notify_safe,
@@ -1647,6 +1757,8 @@ class FaramirTuiApp(App[None]):
                 severity="error",
             )
             return
+        finally:
+            self._end_active_job_from_thread(cancel_token)
 
         severity: SeverityLevel = "information"
         if outcome.status == "healed_from_memory":
@@ -1659,6 +1771,9 @@ class FaramirTuiApp(App[None]):
                 f"healed_by_llm: {batch.source_id} "
                 f"(replayed {replayed_upserted} mention(s))."
             )
+        elif outcome.diagnostic is not None:
+            severity = "error" if outcome.diagnostic.permanent else "warning"
+            message = f"{batch.source_id}: {outcome.diagnostic.action_hint}"
         elif not has_llm_env:
             severity = "warning"
             message = (
@@ -1667,9 +1782,10 @@ class FaramirTuiApp(App[None]):
             )
         else:
             severity = "warning"
+            detail = f" — {outcome.errors[0]}" if outcome.errors else ""
             message = (
                 f"{outcome.status}: {batch.source_id} "
-                f"(attempts={outcome.attempts_used})."
+                f"(attempts={outcome.attempts_used}){detail}"
             )
 
         self.call_from_thread(self._refresh_all_panels)
