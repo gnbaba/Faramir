@@ -29,9 +29,11 @@ INSERT INTO mentions (
     near_dup_cluster_id,
     selector_version,
     run_id,
-    raw_meta
+    raw_meta,
+    schema_preset,
+    extra_fields
 )
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 ON CONFLICT (source_id, external_id) DO UPDATE SET
     canonical_url = EXCLUDED.canonical_url,
     thread_id = EXCLUDED.thread_id,
@@ -48,10 +50,26 @@ ON CONFLICT (source_id, external_id) DO UPDATE SET
     selector_version = EXCLUDED.selector_version,
     run_id = EXCLUDED.run_id,
     raw_meta = EXCLUDED.raw_meta,
+    schema_preset = EXCLUDED.schema_preset,
+    extra_fields = EXCLUDED.extra_fields,
     updated_at = CASE
-        WHEN (mentions.title, mentions.body, mentions.rating, mentions.tags, mentions.content_hash)
+        WHEN (
+            mentions.title,
+            mentions.body,
+            mentions.rating,
+            mentions.tags,
+            mentions.content_hash,
+            mentions.extra_fields
+        )
             IS DISTINCT FROM
-            (EXCLUDED.title, EXCLUDED.body, EXCLUDED.rating, EXCLUDED.tags, EXCLUDED.content_hash)
+            (
+                EXCLUDED.title,
+                EXCLUDED.body,
+                EXCLUDED.rating,
+                EXCLUDED.tags,
+                EXCLUDED.content_hash,
+                EXCLUDED.extra_fields
+            )
         THEN NOW()
         ELSE mentions.updated_at
     END
@@ -61,7 +79,7 @@ ON CONFLICT (source_id, external_id) DO UPDATE SET
 _SELECT_MENTION_COLS = (
     "source_id, external_id, canonical_url, thread_id, author_handle, "
     "published_at, fetched_at, title, body, rating, tags, content_hash, "
-    "simhash, near_dup_cluster_id, selector_version, raw_meta"
+    "simhash, near_dup_cluster_id, selector_version, raw_meta, schema_preset, extra_fields"
 )
 
 
@@ -73,6 +91,8 @@ def _escape_like(value: str) -> str:
 def _row_to_mention(row: tuple[Any, ...]) -> Mention:
     raw_tags = row[10] or ()
     raw_meta = row[15]
+    schema_preset = str(row[16]) if len(row) > 16 and row[16] is not None else "mention"
+    extra_fields = row[17] if len(row) > 17 else None
     return Mention(
         source_id=str(row[0]),
         external_id=str(row[1]),
@@ -89,6 +109,8 @@ def _row_to_mention(row: tuple[Any, ...]) -> Mention:
         simhash=from_pg_bigint(int(row[12])),
         near_dup_cluster_id=str(row[13]) if row[13] is not None else None,
         selector_version=str(row[14]),
+        schema_preset=schema_preset,
+        extra_fields=dict(extra_fields) if isinstance(extra_fields, Mapping) else {},
         raw_meta=dict(raw_meta) if raw_meta is not None else {},
     )
 
@@ -127,6 +149,8 @@ class PostgresMentionRepository:
                 strip_nul_required(m.selector_version),
                 run_id,
                 Jsonb(strip_nul_json(m.raw_meta)),
+                strip_nul_required(m.schema_preset),
+                Jsonb(strip_nul_json(m.extra_fields)),
             )
             for m in deduped.values()
         ]

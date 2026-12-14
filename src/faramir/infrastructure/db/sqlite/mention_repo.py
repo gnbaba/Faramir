@@ -39,9 +39,11 @@ INSERT INTO mentions (
     run_id,
     raw_meta,
     created_at,
-    updated_at
+    updated_at,
+    schema_preset,
+    extra_fields
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (source_id, external_id) DO UPDATE SET
     canonical_url = excluded.canonical_url,
     thread_id = excluded.thread_id,
@@ -58,12 +60,15 @@ ON CONFLICT (source_id, external_id) DO UPDATE SET
     selector_version = excluded.selector_version,
     run_id = excluded.run_id,
     raw_meta = excluded.raw_meta,
+    schema_preset = excluded.schema_preset,
+    extra_fields = excluded.extra_fields,
     updated_at = CASE
         WHEN mentions.title IS NOT excluded.title
           OR mentions.body IS NOT excluded.body
           OR mentions.rating IS NOT excluded.rating
           OR mentions.tags IS NOT excluded.tags
           OR mentions.content_hash IS NOT excluded.content_hash
+          OR mentions.extra_fields IS NOT excluded.extra_fields
         THEN excluded.updated_at
         ELSE mentions.updated_at
     END
@@ -72,7 +77,7 @@ ON CONFLICT (source_id, external_id) DO UPDATE SET
 _SELECT_MENTION_COLS = (
     "source_id, external_id, canonical_url, thread_id, author_handle, "
     "published_at, fetched_at, title, body, rating, tags, content_hash, "
-    "simhash, near_dup_cluster_id, selector_version, raw_meta"
+    "simhash, near_dup_cluster_id, selector_version, raw_meta, schema_preset, extra_fields"
 )
 
 
@@ -84,6 +89,10 @@ def _escape_like(value: str) -> str:
 def _row_to_mention(row: tuple[Any, ...]) -> Mention:
     raw_tags = json.loads(str(row[10])) if row[10] is not None else []
     raw_meta = json.loads(str(row[15])) if row[15] is not None else {}
+    schema_preset = str(row[16]) if len(row) > 16 and row[16] is not None else "mention"
+    extra_fields = (
+        json.loads(str(row[17])) if len(row) > 17 and row[17] is not None else {}
+    )
     return Mention(
         source_id=str(row[0]),
         external_id=str(row[1]),
@@ -100,6 +109,8 @@ def _row_to_mention(row: tuple[Any, ...]) -> Mention:
         simhash=from_pg_bigint(int(row[12])),
         near_dup_cluster_id=str(row[13]) if row[13] is not None else None,
         selector_version=str(row[14]),
+        schema_preset=schema_preset,
+        extra_fields=dict(extra_fields) if isinstance(extra_fields, dict) else {},
         raw_meta=dict(raw_meta) if isinstance(raw_meta, dict) else {},
     )
 
@@ -142,6 +153,8 @@ class SqliteMentionRepository:
                 json.dumps(strip_nul_json(m.raw_meta)),
                 now_str,
                 now_str,
+                strip_nul_required(m.schema_preset),
+                json.dumps(strip_nul_json(m.extra_fields), sort_keys=True, separators=(",", ":")),
             )
             for m in deduped.values()
         ]
