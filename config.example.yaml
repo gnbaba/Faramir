@@ -1,7 +1,8 @@
 # Faramir example configuration
-# Copy to config.yaml and set DATABASE_URL in your environment before running.
+# Copy to config.yaml. Defaults to local SQLite (faramir.db); set DATABASE_URL
+# to a postgresql:// DSN to run against PostgreSQL 16 in production.
 
-database_url: "${DATABASE_URL}"
+database_url: "${DATABASE_URL:-sqlite:///faramir.db}"
 schedule_interval_minutes: 360
 
 # Optional webhook alerting (supported formats: generic, slack, discord)

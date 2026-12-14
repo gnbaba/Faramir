@@ -23,3 +23,8 @@ htmlcov/
 
 # Local runtime config (config.example.yaml stays tracked)
 config.yaml
+
+# Local SQLite databases
+*.db
+*.db-wal
+*.db-shm
