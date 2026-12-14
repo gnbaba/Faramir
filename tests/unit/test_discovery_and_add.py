@@ -40,6 +40,12 @@ from faramir.domain import (
 )
 from faramir.domain.enums import LlmErrorCategory
 from faramir.domain.exceptions import JobCancelledError, LlmPermanentError, LlmTransientError
+from faramir.domain.schemas import (
+    ExtractionFieldSpec,
+    ExtractionFieldType,
+    ExtractionPreset,
+    ExtractionSchema,
+)
 from faramir.harness.validator import DataContractValidator
 from faramir.healing.loop import validate_repair_boundaries
 from faramir.infrastructure.config import (
@@ -454,8 +460,14 @@ def test_discovery_static_html_llm_drafter_boundaries_and_no_llm_fallback() -> N
             api_key="sk-secret",
         )
 
-        def _guarded(doc: RawDocument, tmpl: SelectorConfig) -> tuple[SelectorConfig, str] | None:
-            proposal = repairer.draft_static_html_selectors(doc, tmpl)
+        def _guarded(
+            doc: RawDocument,
+            tmpl: SelectorConfig,
+            extraction_schema: ExtractionSchema | None = None,
+        ) -> tuple[SelectorConfig, str] | None:
+            proposal = repairer.draft_static_html_selectors(
+                doc, tmpl, extraction_schema=extraction_schema
+            )
             if proposal is None:
                 return None
             cand = parse_selector_yaml(proposal.proposed_yaml)
@@ -1052,7 +1064,11 @@ def test_discovery_catches_llm_errors_into_manual_preview_and_reraises_cancel(
     )
     seen_bodies: list[str] = []
 
-    def _failing_drafter(doc: RawDocument, _tmpl: SelectorConfig) -> None:
+    def _failing_drafter(
+        doc: RawDocument,
+        _tmpl: SelectorConfig,
+        _schema: ExtractionSchema | None = None,
+    ) -> None:
         seen_bodies.append(doc.body)
         raise exc
 
@@ -1066,7 +1082,11 @@ def test_discovery_catches_llm_errors_into_manual_preview_and_reraises_cancel(
     assert any(expected_hint in note for note in preview.notes)
     assert seen_bodies and "<style>" not in seen_bodies[0]
 
-    def _cancelling_drafter(_doc: RawDocument, _tmpl: SelectorConfig) -> None:
+    def _cancelling_drafter(
+        _doc: RawDocument,
+        _tmpl: SelectorConfig,
+        _schema: ExtractionSchema | None = None,
+    ) -> None:
         raise JobCancelledError("Cancelled by operator")
 
     cancel_service, _ = _build_service(
@@ -1075,3 +1095,96 @@ def test_discovery_catches_llm_errors_into_manual_preview_and_reraises_cancel(
     )
     with pytest.raises(JobCancelledError):
         cancel_service.discover(target_url)
+
+
+def test_discovery_stamps_preset_and_cli_add_writes_plain_yaml_primitives(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target_url = "https://books.toscrape.com/index.html"
+    product_html = (
+        "<!doctype html><html><body>"
+        '<article class="product_pod">'
+        '<h3><a href="catalogue/book-1/index.html" title="A Light in the Attic">Book 1</a></h3>'
+        '<p class="price_color">£51.77</p>'
+        "</article>"
+        "</body></html>"
+    )
+    draft_yaml = (
+        "version: '1.0.0'\n"
+        "connector_type: static_html\n"
+        "tier: 2\n"
+        "engine: parsel_html\n"
+        "item_selector: 'css:article.product_pod'\n"
+        "fields:\n"
+        "  title:\n"
+        "    expr:\n"
+        "      - 'css:h3 a::attr(title)'\n"
+        "  canonical_url:\n"
+        "    expr:\n"
+        "      - 'css:h3 a::attr(href)'\n"
+        "extra_fields:\n"
+        "  price: 'css:.price_color::text'\n"
+    )
+    seen_schemas: list[ExtractionSchema | None] = []
+
+    def _product_drafter(
+        _doc: RawDocument,
+        _tmpl: SelectorConfig,
+        schema: ExtractionSchema | None = None,
+    ) -> tuple[SelectorConfig, str]:
+        seen_schemas.append(schema)
+        return parse_selector_yaml(draft_yaml), draft_yaml
+
+    service, _ = _build_service(
+        {target_url: _doc(target_url, product_html)},
+        selector_drafter=_product_drafter,
+    )
+    preview = service.discover(
+        target_url,
+        preset=ExtractionPreset.PRODUCT,
+        fields=(ExtractionFieldSpec(name="sku", field_type=ExtractionFieldType.STRING),),
+    )
+    assert seen_schemas and seen_schemas[0] is not None
+    assert seen_schemas[0].preset == ExtractionPreset.PRODUCT
+    assert preview.contract_passed is True
+    assert preview.sample_mentions[0].schema_preset == "product"
+    assert preview.sample_mentions[0].extra_fields["price"] == pytest.approx(51.77)
+
+    # Verify CLI `faramir add --preset product --field sku:string:required` persists plain YAML
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text('database_url: "sqlite:///faramir.db"\nsources: []\n', encoding="utf-8")
+
+    @contextmanager
+    def _fake_discovery_ctx(*, enable_llm: bool = True) -> Iterator[Any]:
+        class _Holder:
+            def __init__(self, svc: SourceDiscoveryService) -> None:
+                self.service = svc
+
+        yield _Holder(service)
+
+    monkeypatch.setattr(cli_mod, "build_discovery_service", _fake_discovery_ctx)
+
+    result = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "add",
+            target_url,
+            "--config",
+            str(cfg_path),
+            "--preset",
+            "product",
+            "--field",
+            "sku:string",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    raw_yaml = cfg_path.read_text(encoding="utf-8")
+    assert "!!python" not in raw_yaml
+    assert "ExtractionPreset" not in raw_yaml
+    reloaded = load_app_config(cfg_path, environ={})
+    assert len(reloaded.sources) == 1
+    assert reloaded.sources[0].preset == ExtractionPreset.PRODUCT
+    assert reloaded.sources[0].fields[0].name == "sku"
+

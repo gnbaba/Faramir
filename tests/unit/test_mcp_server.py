@@ -798,3 +798,37 @@ def test_cli_mcp_autoloads_sibling_dotenv_with_zero_stdout(
     assert result.stderr == ""
     assert len(captured) == 1
     assert captured[0].database_url == "postgresql://u:p@localhost:5432/faramir"
+
+
+def test_mcp_extra_fields_full_on_get_and_bounded_preview_on_search(tmp_path: Path) -> None:
+    long_desc = "A" * 260
+    many_tags = [f"item-{idx}" for idx in range(9)]
+    product = _make_mention("prod-99", title="Book 99", body="Product body").model_copy(
+        update={
+            "schema_preset": "product",
+            "extra_fields": {
+                "price": 51.77,
+                "summary": long_desc,
+                "categories": many_tags,
+            },
+        }
+    )
+    _, db, _, _, _ = _make_db_container(tmp_path, mentions=[product])
+    service = FaramirMcpService(db)
+
+    full = service.get_mention(source_id="hn-search", external_id="prod-99")
+    assert full["found"] is True
+    assert full["mention"]["schema_preset"] == "product"
+    assert full["mention"]["extra_fields"]["summary"] == long_desc
+    assert full["mention"]["extra_fields"]["categories"] == many_tags
+    assert full["mention"]["extra_fields"]["price"] == 51.77
+
+    search = service.search_mentions(limit=5)
+    assert search["returned"] == 1
+    item = search["items"][0]
+    assert item["schema_preset"] == "product"
+    assert item["extra_fields"]["price"] == 51.77
+    assert len(item["extra_fields"]["summary"]) <= 200
+    assert item["extra_fields"]["summary"].endswith("...")
+    assert item["extra_fields"]["categories"] == many_tags[:5]
+

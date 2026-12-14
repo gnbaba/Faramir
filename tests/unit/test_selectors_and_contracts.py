@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from faramir.connectors.transforms import _TRANSFORMS, apply_transform
 from faramir.domain.contracts import ContractReport, ContractViolation, FieldRule
 from faramir.domain.enums import (
     ConnectorType,
@@ -10,7 +11,9 @@ from faramir.domain.enums import (
     PaginationMode,
     ParserEngine,
 )
+from faramir.domain.exceptions import SelectorConfigError
 from faramir.domain.selectors import (
+    ALLOWED_TRANSFORMS,
     FieldSelector,
     PaginationSpec,
     SelectorConfig,
@@ -18,6 +21,7 @@ from faramir.domain.selectors import (
     build_versioned_id,
     compute_spec_hash,
 )
+from faramir.infrastructure.config import parse_selector_yaml
 
 
 def test_selector_config_prefix_validation() -> None:
@@ -139,3 +143,27 @@ def test_field_rule_and_contract_report_invariants() -> None:
 
     with pytest.raises(ValidationError):
         ContractReport(passed=False, violations=())
+
+
+def test_allowed_transforms_sync_and_strict_field_selector_validation() -> None:
+    assert set(_TRANSFORMS) == ALLOWED_TRANSFORMS
+    assert apply_transform("£51.77", "unknown") is None
+
+    with pytest.raises(ValidationError, match="Unknown transform 'strip_price'"):
+        FieldSelector(expr=("css:.price_color::text",), transform="strip_price")
+
+    bad_yaml = (
+        "version: '1.0.0'\n"
+        "connector_type: static_html\n"
+        "engine: parsel_html\n"
+        "tier: 2\n"
+        "item_selector: 'css:article.product_pod'\n"
+        "extra_fields:\n"
+        "  price:\n"
+        "    expr:\n"
+        "      - 'css:.price_color::text'\n"
+        "    transform: strip_price\n"
+    )
+    with pytest.raises(SelectorConfigError, match="strip_price"):
+        parse_selector_yaml(bad_yaml)
+

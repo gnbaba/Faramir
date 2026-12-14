@@ -14,9 +14,12 @@ from faramir.domain.contracts import MAX_DOM_SNIPPET_BYTES, ContractViolation
 from faramir.domain.enums import LlmErrorCategory, SelectorOrigin
 from faramir.domain.exceptions import JobCancelledError, LlmPermanentError, LlmTransientError
 from faramir.domain.healing import FailureReport
+from faramir.domain.models import RawDocument
+from faramir.domain.schemas import PRESET_SCHEMAS, ExtractionPreset
 from faramir.domain.selectors import SelectorConfig
 from faramir.infrastructure.config import parse_selector_yaml
 from faramir.infrastructure.llm import OpenAICompatibleRepairer, probe_llm_endpoint
+from faramir.infrastructure.llm.openai_repairer import _normalize_llm_selector_yaml
 from faramir.ports.healing import SelectorRepairer
 
 CURRENT_YAML = (
@@ -277,7 +280,6 @@ def test_parses_plain_fenced_chatty_prose_and_inner_fenced_responses(content: st
         _chat_response(json.dumps({"proposed_yaml": 123, "rationale": "bad type"})),
         _chat_response(json.dumps({"proposed_yaml": PROPOSED_YAML, "rationale": ["bad"]})),
         _chat_response(json.dumps(["not-a-dict"])),
-        _chat_response(json.dumps({"proposed_yaml": "item_selector: no_prefix", "rationale": "x"})),
         httpx.Response(200, json={"choices": []}),
         _chat_response(None),
         httpx.Response(200, content=b"not-json"),
@@ -716,3 +718,185 @@ def test_double_escaped_single_line_yaml_with_newlines_tabs_and_quotes_parses_cl
     prop_multi = repairer_multi.propose_repair(_report(), _current_spec())
     assert prop_multi is not None
     assert prop_multi.proposed_spec.fields["external_id"].pattern == r"([^\n]+)"
+
+
+def test_repairer_and_drafter_prompts_include_target_extraction_schema_and_yaml_example() -> None:
+    from datetime import UTC, datetime
+
+    captured_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_prompts.append(body["messages"][1]["content"])
+        return _chat_response(
+            json.dumps({"proposed_yaml": PROPOSED_YAML, "rationale": "Schema-aware proposal"})
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    repairer = OpenAICompatibleRepairer(
+        base_url="https://api.example.com/v1",
+        model="gpt-4o-mini",
+        client=client,
+    )
+    product_schema = PRESET_SCHEMAS[ExtractionPreset.PRODUCT]
+
+    repair_prop = repairer.propose_repair(
+        _report(),
+        _current_spec(),
+        extraction_schema=product_schema,
+    )
+    assert repair_prop is not None
+    assert "preset=product" in captured_prompts[0]
+    assert "price: type=price, required" in captured_prompts[0]
+    assert "extra_fields:" in captured_prompts[0]
+    assert "css:.price_color::text" in captured_prompts[0]
+
+    doc = RawDocument(
+        url="https://books.toscrape.com/",
+        status_code=200,
+        content_type="text/html",
+        body="<article class='product_pod'><p class='price_color'>£51.77</p></article>",
+        fetched_at=datetime(2026, 12, 14, 12, 0, tzinfo=UTC),
+    )
+    draft_prop = repairer.draft_static_html_selectors(
+        doc,
+        _current_spec(),
+        extraction_schema=product_schema,
+    )
+    assert draft_prop is not None
+    assert "preset=product" in captured_prompts[1]
+    assert "item_selector: 'css:article.product_pod'" in captured_prompts[1]
+    assert "extra_fields:" in captured_prompts[1]
+    assert "image_url" in captured_prompts[1]
+
+
+def test_html_llm_normalization_prefixes_pseudo_elements_extra_transforms_and_non_html_gate(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_key = "sk-normalize-secret-55555"
+    caplog.set_level(logging.DEBUG)
+
+    # 1. HTML proposal missing css: prefixes, using :text() / :attr(), and hallucinated extra
+    #    transform normalizes cleanly and stores normalized YAML on RepairProposal.proposed_yaml
+    messy_html_yaml = (
+        "version: '1.0.1'\n"
+        "connector_type: static_html\n"
+        "engine: parsel_html\n"
+        "tier: 2\n"
+        "item_selector: 'article.product_pod'\n"
+        "pagination:\n"
+        "  mode: next_link\n"
+        "  next_selector: 'a.next:attr(href)'\n"
+        "  max_pages: 1\n"
+        "fields:\n"
+        "  title:\n"
+        "    expr:\n"
+        "      - 'h3 span:text()'\n"
+        "      - './/h3/a/@title'\n"
+        "  canonical_url:\n"
+        "    expr:\n"
+        "      - 'h3 a:attr(href)'\n"
+        "    transform: resolve_relative_url\n"
+        "extra_fields:\n"
+        "  price:\n"
+        "    expr:\n"
+        "      - '.price_color:text()'\n"
+        "    transform: strip_price\n"
+        "  availability: 'p.instock:text()'\n"
+        "  image_url:\n"
+        "    - 'img.thumb:attr(src)'\n"
+    )
+    client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: _chat_response(
+                json.dumps({"proposed_yaml": messy_html_yaml, "rationale": "Normalized HTML"})
+            )
+        )
+    )
+    repairer = OpenAICompatibleRepairer(
+        base_url="https://api.example.com/v1",
+        model="gpt-4o-mini",
+        client=client,
+        api_key=secret_key,
+    )
+    proposal = repairer.propose_repair(_report(), _current_spec())
+    assert proposal is not None
+    spec = proposal.proposed_spec
+    assert spec.item_selector == "css:article.product_pod"
+    assert spec.pagination.next_selector == "css:a.next::attr(href)"
+    assert spec.fields["title"].expr == ("css:h3 span::text", "xpath:.//h3/a/@title")
+    assert spec.fields["canonical_url"].expr == ("css:h3 a::attr(href)",)
+    assert spec.extra_fields["price"].expr == ("css:.price_color::text",)
+    assert spec.extra_fields["price"].transform is None
+    assert spec.extra_fields["availability"].expr == ("css:p.instock::text",)
+    assert spec.extra_fields["image_url"].expr == ("css:img.thumb::attr(src)",)
+    # proposed_yaml itself must be normalized so SelfHealingEngine._spec_loader parses it cleanly
+    assert parse_selector_yaml(proposal.proposed_yaml) == spec
+    assert "strip_price" not in proposal.proposed_yaml
+
+    # 2. Empty / whitespace expressions are left untouched (never turned into "css:")
+    empty_expr_yaml = (
+        "version: '1.0.1'\n"
+        "connector_type: static_html\n"
+        "engine: parsel_html\n"
+        "tier: 2\n"
+        "item_selector: ''\n"
+        "fields:\n"
+        "  title:\n"
+        "    expr:\n"
+        "      - '   '\n"
+    )
+    normalized_empty = yaml.safe_load(_normalize_llm_selector_yaml(empty_expr_yaml))
+    assert normalized_empty["item_selector"] == ""
+    assert normalized_empty["fields"]["title"]["expr"] == ["   "]
+
+    # 3. Non-HTML proposal is NOT auto-prefixed with css:
+    non_html_yaml = (
+        "version: '1.0.1'\n"
+        "connector_type: hacker_news\n"
+        "engine: json_path\n"
+        "tier: 1\n"
+        "item_selector: '$.hits'\n"
+    )
+    assert _normalize_llm_selector_yaml(non_html_yaml) == non_html_yaml
+
+    # 4. Genuinely invalid selector YAML (core field unknown transform or missing prefix on
+    #    non-HTML) raises LlmTransientError(INVALID_RESPONSE) with Pydantic details & no key leak
+    bad_core_transform_yaml = (
+        "version: '1.0.1'\n"
+        "connector_type: static_html\n"
+        "engine: parsel_html\n"
+        "tier: 2\n"
+        "item_selector: 'css:article.card'\n"
+        "fields:\n"
+        "  body:\n"
+        "    expr:\n"
+        "      - 'css:p.body::text'\n"
+        "    transform: strip_price\n"
+    )
+    for bad_yaml, expected_substr in (
+        ("item_selector: no_prefix", "Invalid proposed selector YAML"),
+        (bad_core_transform_yaml, "strip_price"),
+        (empty_expr_yaml, "Selector must start with"),
+    ):
+        bad_client = httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req, y=bad_yaml: _chat_response(
+                    json.dumps({"proposed_yaml": y, "rationale": "bad"})
+                )
+            )
+        )
+        bad_repairer = OpenAICompatibleRepairer(
+            base_url="https://api.example.com/v1",
+            model="gpt-4o-mini",
+            client=bad_client,
+            api_key=secret_key,
+        )
+        with pytest.raises(LlmTransientError) as exc_info:
+            bad_repairer.propose_repair(_report(), _current_spec())
+        assert exc_info.value.category == LlmErrorCategory.INVALID_RESPONSE
+        assert expected_substr in exc_info.value.action_hint
+        assert secret_key not in exc_info.value.action_hint
+        assert secret_key not in caplog.text
+
+

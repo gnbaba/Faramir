@@ -37,6 +37,7 @@ from faramir.domain import (
 from faramir.domain.cancellation import CancellationToken
 from faramir.domain.enums import LlmErrorCategory
 from faramir.domain.healing import LlmDiagnostic, LlmProbeResult
+from faramir.domain.schemas import ExtractionPreset
 from faramir.healing.loop import HealOutcome
 from faramir.infrastructure.config import AppConfig, load_app_config
 from faramir.infrastructure.db.sqlite import (
@@ -180,6 +181,7 @@ class _FakeDiscoveryService:
         source_id: str | None = None,
         existing_source_ids: Collection[str] = (),
         keywords: Sequence[str] = (),
+        preset: ExtractionPreset = ExtractionPreset.MENTION,
     ) -> DiscoveryPreview:
         self.calls.append(
             {
@@ -187,6 +189,7 @@ class _FakeDiscoveryService:
                 "source_id": source_id,
                 "existing_source_ids": tuple(existing_source_ids),
                 "keywords": tuple(keywords),
+                "preset": preset,
             }
         )
         return self._preview
@@ -1259,3 +1262,129 @@ def test_tui_active_job_cancellation_clears_progress_and_logs_cleanly(tmp_path: 
             assert "Cancelled active job." in activity
 
     asyncio.run(_run())
+
+
+def test_tui_add_source_modal_preset_selector_and_extra_fields_safe_reader(
+    tmp_path: Path,
+) -> None:
+    config_path, app_config, db_path = _write_sqlite_config(tmp_path)
+    db_url = f"sqlite:///{db_path.as_posix()}"
+    with SqliteDatabase(db_url) as db:
+        ensure_migrations_applied(db)
+        run_repo = SqliteRunRepository(db)
+        mention_repo = SqliteMentionRepository(db)
+        run_id = uuid4()
+        run_repo.create_run(
+            ScrapeRun(
+                run_id=run_id,
+                source_id="eng-feed",
+                connector_type=ConnectorType.STATIC_HTML,
+                selector_version="1.0.0+deadbeef",
+                started_at=_NOW,
+                finished_at=_NOW,
+                status=RunStatus.SUCCEEDED,
+                items_fetched=1,
+                items_upserted=1,
+            )
+        )
+        mention_repo.upsert_batch(
+            (
+                Mention(
+                    source_id="eng-feed",
+                    external_id="prod-markup",
+                    canonical_url="https://books.toscrape.com/catalogue/book-1/index.html",
+                    fetched_at=_NOW,
+                    published_at=_NOW,
+                    title="A Light in the Attic",
+                    body="Book description",
+                    content_hash="e" * 64,
+                    simhash=111,
+                    selector_version="1.0.0+deadbeef",
+                    schema_preset="product",
+                    extra_fields={
+                        "price": 51.77,
+                        "availability": "[bold]In Stock[/bold] [red]",
+                        "tags": ["poetry", "[classic]"],
+                    },
+                ),
+            ),
+            run_id,
+        )
+
+    preview = DiscoveryPreview(
+        source_id="books-shop",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://books.toscrape.com",
+        sample_mentions=(
+            RawMention(
+                source_id="books-shop",
+                external_id="b-1",
+                canonical_url="https://books.toscrape.com/book-1",
+                fetched_at=_NOW,
+                title="A Light in the Attic",
+                selector_version="1.0.0",
+                schema_preset="product",
+                extra_fields={"price": 51.77},
+            ),
+        ),
+        contract_passed=True,
+        contract_violations=(),
+        preset=ExtractionPreset.PRODUCT,
+    )
+    fake_service = _FakeDiscoveryService(preview)
+
+    def _fake_discovery_factory(
+        *,
+        user_agent: str = "FaramirBot/0.1",
+        default_rate_limit_seconds: float = 1.0,
+        enable_llm: bool = True,
+        environ: Mapping[str, str] | None = None,
+    ) -> _FakeDiscoveryContext:
+        return _FakeDiscoveryContext(fake_service)
+
+    async def _run() -> None:
+        app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            discovery_factory=_fake_discovery_factory,
+            environ={},
+        )
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+
+            # 1. Mention detail pane renders Extracted Fields safely with [bold] brackets
+            await pilot.press("3")
+            await pilot.pause()
+            inspector = app.query_one("#inspector-content", Static)
+            assert isinstance(inspector.content, Content)
+            reader_text = str(inspector.content)
+            assert "Extracted Fields" in reader_text
+            assert "51.77" in reader_text
+            assert "[bold]In Stock[/bold] [red]" in reader_text
+            assert "poetry, [classic]" in reader_text
+
+            # 2. AddSourceModal preset dropdown passes selected preset and saves it
+            await pilot.press("a")
+            await pilot.pause()
+            assert isinstance(app.screen, AddSourceModal)
+            app.screen.query_one("#add-url-input", Input).value = "https://books.toscrape.com"
+            preset_select: Select[str] = app.screen.query_one("#add-preset-select", Select)
+            preset_select.value = ExtractionPreset.PRODUCT.value
+            await pilot.click("#btn-probe")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert len(fake_service.calls) == 1
+            assert fake_service.calls[0]["preset"] == ExtractionPreset.PRODUCT
+
+            await pilot.click("#btn-save")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not isinstance(app.screen, AddSourceModal)
+
+        reloaded = load_app_config(config_path, environ={})
+        by_id = {src.source_id: src for src in reloaded.sources}
+        assert by_id["books-shop"].preset == ExtractionPreset.PRODUCT
+
+    asyncio.run(_run())
+

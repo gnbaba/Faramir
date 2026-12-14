@@ -17,6 +17,7 @@ from faramir.connectors import (
 from faramir.connectors.static_html import extract_next_page_url
 from faramir.domain.enums import ConnectorTier, ConnectorType, PaginationMode, ParserEngine
 from faramir.domain.models import RawDocument, RawMention, SourceCheckpoint, SourceConfig
+from faramir.domain.schemas import ExtractionFieldSpec, ExtractionFieldType, ExtractionPreset
 from faramir.domain.selectors import FieldSelector, PaginationSpec, SelectorConfig
 from faramir.infrastructure.config import load_data_contract, load_selector_config
 from faramir.ports.connectors import Connector, Parser
@@ -410,3 +411,75 @@ def test_connector_registry_defaults_and_error_handling() -> None:
         empty_registry.get_default_selector_path(ConnectorType.DISCOURSE)
     with pytest.raises(KeyError, match="Unregistered connector type"):
         empty_registry.get_default_contract_path(ConnectorType.RSS_ATOM)
+
+
+def test_static_html_extra_fields_shorthand_strip_html_and_schema_coercion() -> None:
+    spec = SelectorConfig.model_validate(
+        {
+            "version": "1.0.0",
+            "connector_type": "static_html",
+            "tier": 2,
+            "engine": "parsel_html",
+            "item_selector": "css:article.product_pod",
+            "fields": {
+                "title": {"expr": ["css:h3 a::attr(title)", "css:h3 a::text"]},
+                "canonical_url": {"expr": ["css:h3 a::attr(href)"]},
+            },
+            "extra_fields": {
+                "price": "css:.price_color",
+                "availability": ["css:.missing-stock::text", "css:.availability"],
+                "image_url": {"expr": ["css:img::attr(src)"]},
+                "in_stock": "css:.availability",
+                "title": "css:h3 a::text",
+            },
+        }
+    )
+    assert spec.extra_fields["price"].expr == ("css:.price_color",)
+    assert spec.extra_fields["availability"].expr == (
+        "css:.missing-stock::text",
+        "css:.availability",
+    )
+
+    product_source = SourceConfig(
+        source_id="books-catalog",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://books.toscrape.com/index.html",
+        preset=ExtractionPreset.PRODUCT,
+        fields=(ExtractionFieldSpec(name="in_stock", field_type=ExtractionFieldType.BOOLEAN),),
+    )
+    html = (
+        '<article class="product_pod">'
+        '<img src="media/cache/book1.jpg" />'
+        '<h3><a href="catalogue/light-in-attic/index.html" '
+        'title="A Light in the Attic">Light</a></h3>'
+        '<p class="price_color">£51.77</p>'
+        '<p class="availability"><i></i> In stock </p>'
+        "</article>"
+        '<article class="product_pod">'
+        '<h3><a href="catalogue/free-book/index.html" title="Free Book">Free</a></h3>'
+        '<p class="price_color">Free</p>'
+        "</article>"
+    )
+    parsed = list(
+        StaticHtmlParser().parse(
+            _doc("https://books.toscrape.com/index.html", html),
+            product_source,
+            spec,
+        )
+    )
+    assert len(parsed) == 2
+
+    first = parsed[0]
+    assert first.schema_preset == "product"
+    assert first.title == "A Light in the Attic"
+    assert first.canonical_url == "https://books.toscrape.com/catalogue/light-in-attic/index.html"
+    assert "title" not in first.extra_fields
+    assert first.extra_fields["price"] == pytest.approx(51.77)
+    assert first.extra_fields["availability"] == "In stock"
+    assert first.extra_fields["image_url"] == "https://books.toscrape.com/media/cache/book1.jpg"
+    assert first.extra_fields["in_stock"] is True
+
+    second = parsed[1]
+    assert second.extra_fields["price"] is None
+    assert second.extra_fields["availability"] is None
+

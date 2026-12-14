@@ -153,6 +153,7 @@ class FakeContractValidator:
     def validate(
         self, raw_mentions: Sequence[d.RawMention], contract: d.DataContract,
         baseline: d.VolumeBaseline, *, all_not_modified: bool = False,
+        extraction_schema: d.ExtractionSchema | None = None,
     ) -> d.ContractReport:
         return d.ContractReport(passed=True)
 
@@ -162,7 +163,11 @@ class FakeAlertSink:
 
 class FakeSelectorRepairer:
     def propose_repair(
-        self, report: d.FailureReport, current_spec: d.SelectorConfig
+        self,
+        report: d.FailureReport,
+        current_spec: d.SelectorConfig,
+        *,
+        extraction_schema: d.ExtractionSchema | None = None,
     ) -> d.RepairProposal | None:
         return None
 

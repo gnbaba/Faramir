@@ -336,8 +336,10 @@ def test_mention_repo_upsert_dedupes_high_bit_simhash_and_16_columns() -> None:
         "selector_version = EXCLUDED.selector_version",
         "run_id = EXCLUDED.run_id",
         "raw_meta = EXCLUDED.raw_meta",
-        "updated_at = CASE WHEN (mentions.title, mentions.body, mentions.rating, "
-        "mentions.tags, mentions.content_hash) IS DISTINCT FROM",
+        "schema_preset = EXCLUDED.schema_preset",
+        "extra_fields = EXCLUDED.extra_fields",
+        "updated_at = CASE WHEN ( mentions.title, mentions.body, mentions.rating, "
+        "mentions.tags, mentions.content_hash, mentions.extra_fields ) IS DISTINCT FROM",
     ):
         assert col in sql_norm
 
@@ -822,6 +824,8 @@ def test_non_selector_repositories_strip_nul_bytes_before_cursor_execution() -> 
             "tags": ("tag\x00one",),
             "selector_version": "1.0\x00.0",
             "raw_meta": {"foo": "good", "foo\x00": "evil", "url": "https://ex.com/\x00a"},
+            "schema_preset": "prod\x00uct",
+            "extra_fields": {"sku": "A\x001", "sku\x00": "bad"},
         }
     )
     assert mention_repo.upsert_batch([tainted_mention], uuid4()) == 1
@@ -836,6 +840,9 @@ def test_non_selector_repositories_strip_nul_bytes_before_cursor_execution() -> 
     assert m_row[14] == "1.0.0"
     assert isinstance(m_row[16], Jsonb)
     assert m_row[16].obj == {"foo": "good", "url": "https://ex.com/a"}
+    assert m_row[17] == "product"
+    assert isinstance(m_row[18], Jsonb)
+    assert m_row[18].obj == {"sku": "A1"}
 
     # 2. QuarantineRepository
     violation = ContractViolation(

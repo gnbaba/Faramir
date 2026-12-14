@@ -202,3 +202,61 @@ def test_csv_exporter_neutralizes_formula_injection_on_text_fields(
     assert row["tags"] == f"'{payload}|safe"
     assert row["rating"] == "4.5"
     assert row["simhash"] == "9876543210"
+
+
+def test_csv_exporter_extra_fields_columns_collision_lists_and_formula_safety(
+    tmp_path: Path,
+) -> None:
+    dest = tmp_path / "products.csv"
+    m1 = _make_mention(external_id="p-1").model_copy(
+        update={
+            "schema_preset": "product",
+            "extra_fields": {
+                "price": 51.77,
+                "in_stock": True,
+                "categories": ["poetry", "classics"],
+                "title": "Custom subtitle",
+                "rating": "=CMD('calc')",
+                "note": "+1+1",
+            },
+        }
+    )
+    m2 = _make_mention(external_id="p-2").model_copy(
+        update={
+            "schema_preset": "product",
+            "extra_fields": {"price": 19.5, "in_stock": False},
+        }
+    )
+
+    count = CsvExporter().export([m1, m2], str(dest))
+    assert count == 2
+
+    with dest.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+
+    headers = rows[0]
+    assert headers[:15] == EXPECTED_CSV_HEADERS
+    assert headers[15:] == [
+        "categories",
+        "in_stock",
+        "note",
+        "price",
+        "extra_rating",
+        "extra_title",
+    ]
+    assert len(headers) == len(set(h.lower() for h in headers))
+
+    row1 = dict(zip(headers, rows[1], strict=True))
+    row2 = dict(zip(headers, rows[2], strict=True))
+    assert row1["price"] == "51.77"
+    assert row1["in_stock"] == "true"
+    assert row1["categories"] == "poetry|classics"
+    assert row1["extra_title"] == "Custom subtitle"
+    assert row1["extra_rating"] == "'=CMD('calc')"
+    assert row1["note"] == "'+1+1"
+
+    assert row2["price"] == "19.5"
+    assert row2["in_stock"] == "false"
+    assert row2["categories"] == ""
+    assert row2["extra_title"] == ""
+

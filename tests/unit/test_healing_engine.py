@@ -40,6 +40,7 @@ from faramir.domain.models import (
     SimHashCandidate,
     SourceConfig,
 )
+from faramir.domain.schemas import ExtractionPreset, ExtractionSchema
 from faramir.domain.selectors import (
     FieldSelector,
     PaginationSpec,
@@ -57,6 +58,7 @@ from faramir.healing import (
     SelfHealingEngine,
     validate_repair_boundaries,
 )
+from faramir.healing.memory import verify_candidate_spec
 from faramir.infrastructure.config import parse_selector_yaml
 from faramir.pipeline.deduplicator import TwoStageDeduplicator
 from faramir.pipeline.normalizer import MentionNormalizer
@@ -319,11 +321,17 @@ class ScriptedRepairer:
     def __init__(self, proposals: Sequence[RepairProposal | None]) -> None:
         self._proposals = list(proposals)
         self.reports: list[FailureReport] = []
+        self.schemas: list[ExtractionSchema | None] = []
 
     def propose_repair(
-        self, report: FailureReport, current_spec: SelectorConfig
+        self,
+        report: FailureReport,
+        current_spec: SelectorConfig,
+        *,
+        extraction_schema: ExtractionSchema | None = None,
     ) -> RepairProposal | None:
         self.reports.append(report)
+        self.schemas.append(extraction_schema)
         if not self._proposals:
             return None
         return self._proposals.pop(0)
@@ -1093,7 +1101,11 @@ def test_permanent_llm_errors_fail_fast_on_attempt_1(
 
     class _PermanentErrorRepairer:
         def propose_repair(
-            self, report: FailureReport, current_spec: SelectorConfig
+            self,
+            report: FailureReport,
+            current_spec: SelectorConfig,
+            *,
+            extraction_schema: ExtractionSchema | None = None,
         ) -> RepairProposal | None:
             nonlocal calls
             calls += 1
@@ -1132,7 +1144,11 @@ def test_transient_llm_error_retries_bounded_and_cancellation_aborts_heal_loop()
 
     class _TransientThenCancelRepairer:
         def propose_repair(
-            self, report: FailureReport, current_spec: SelectorConfig
+            self,
+            report: FailureReport,
+            current_spec: SelectorConfig,
+            *,
+            extraction_schema: ExtractionSchema | None = None,
         ) -> RepairProposal | None:
             nonlocal attempts_seen
             attempts_seen += 1
@@ -1162,3 +1178,259 @@ def test_transient_llm_error_retries_bounded_and_cancellation_aborts_heal_loop()
             cancel_token=token,
         )
     assert attempts_seen == 2
+
+
+def test_validate_repair_boundaries_enforces_redos_guards_on_extra_fields() -> None:
+    base_spec = parse_selector_yaml(_spec_yaml(version="1.0.0", item_selector="css:article.card"))
+    redos_candidate = base_spec.model_copy(
+        update={
+            "extra_fields": {
+                "price": FieldSelector(
+                    expr=("css:.price::text",),
+                    transform="regex_group",
+                    pattern=r"([0-9]+)+",
+                )
+            }
+        }
+    )
+    err = validate_repair_boundaries(base_spec, redos_candidate)
+    assert err is not None
+    assert "extra_fields.price" in err
+    assert "ReDoS" in err
+
+    too_long_candidate = base_spec.model_copy(
+        update={
+            "extra_fields": {
+                "sku": FieldSelector(
+                    expr=("css:.sku::text",),
+                    transform="regex_group",
+                    pattern="a" * 260,
+                )
+            }
+        }
+    )
+    len_err = validate_repair_boundaries(base_spec, too_long_candidate)
+    assert len_err is not None
+    assert "extra_fields.sku" in len_err
+
+
+def test_healing_engine_verifies_and_heals_product_preset_without_body_or_published_at() -> None:
+    product_source = SourceConfig(
+        source_id="books-shop",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://books.toscrape.com/index.html",
+        preset=ExtractionPreset.PRODUCT,
+    )
+    product_html = (
+        '<article class="product_pod">'
+        '<h3><a href="catalogue/book-1/index.html" title="A Light in the Attic">Book 1</a></h3>'
+        '<p class="price_color">£51.77</p>'
+        "</article>"
+    )
+    broken_yaml = yaml.safe_dump(
+        {
+            "version": "1.0.0",
+            "connector_type": "static_html",
+            "tier": 2,
+            "engine": "parsel_html",
+            "item_selector": "css:article.old_pod",
+            "fields": {
+                "title": {"expr": ["css:h3 a::attr(title)"]},
+                "canonical_url": {"expr": ["css:h3 a::attr(href)"]},
+            },
+            "extra_fields": {"price": "css:.old_price::text"},
+        },
+        sort_keys=False,
+    )
+    healed_yaml = yaml.safe_dump(
+        {
+            "version": "1.0.1",
+            "connector_type": "static_html",
+            "tier": 2,
+            "engine": "parsel_html",
+            "item_selector": "css:article.product_pod",
+            "fields": {
+                "title": {"expr": ["css:h3 a::attr(title)"]},
+                "canonical_url": {"expr": ["css:h3 a::attr(href)"]},
+            },
+            "extra_fields": {"price": "css:.price_color::text"},
+        },
+        sort_keys=False,
+    )
+    missing_price_yaml = yaml.safe_dump(
+        {
+            "version": "1.0.2",
+            "connector_type": "static_html",
+            "tier": 2,
+            "engine": "parsel_html",
+            "item_selector": "css:article.product_pod",
+            "fields": {
+                "title": {"expr": ["css:h3 a::attr(title)"]},
+                "canonical_url": {"expr": ["css:h3 a::attr(href)"]},
+            },
+            "extra_fields": {"price": "css:.nonexistent_price::text"},
+        },
+        sort_keys=False,
+    )
+    broken_spec = parse_selector_yaml(broken_yaml)
+    healed_spec = parse_selector_yaml(healed_yaml)
+    missing_price_spec = parse_selector_yaml(missing_price_yaml)
+
+    # Legacy forum contract requires body + published_at, which must NOT block product preset!
+    forum_contract = DataContract(
+        source_id="books-shop",
+        field_rules=(
+            FieldRule(field_name="body", expected_type=ExpectedFieldType.STR, required=True),
+            FieldRule(
+                field_name="published_at",
+                expected_type=ExpectedFieldType.DATETIME_UTC,
+                required=True,
+            ),
+        ),
+    )
+    doc = RawDocument(
+        url="https://books.toscrape.com/index.html",
+        status_code=200,
+        content_type="text/html",
+        body=product_html,
+        fetched_at=NOW,
+    )
+    validator = DataContractValidator(clock=lambda: NOW)
+    fixture_runner = GoldenFixtureRunner(validator=validator, clock=lambda: NOW)
+
+    # 1. verify_candidate_spec passes quarantine check for valid product spec, fails on null price
+    q_ok, _f_ok, _errs = verify_candidate_spec(
+        candidate_spec=healed_spec,
+        doc=doc,
+        parser=StaticHtmlParser(),
+        source=product_source,
+        contract=forum_contract,
+        validator=validator,
+        fixture_runner=fixture_runner,
+        fixture_cases=(),
+    )
+    assert q_ok is True
+
+    q_fail, _, fail_errs = verify_candidate_spec(
+        candidate_spec=missing_price_spec,
+        doc=doc,
+        parser=StaticHtmlParser(),
+        source=product_source,
+        contract=forum_contract,
+        validator=validator,
+        fixture_runner=fixture_runner,
+        fixture_cases=(),
+    )
+    assert q_fail is False
+    assert any("price" in e for e in fail_errs)
+
+    # 2. heal_batch passes product ExtractionSchema into repairer and drafts working spec
+    repairer = ScriptedRepairer(
+        [
+            RepairProposal(
+                source_id="books-shop",
+                origin=SelectorOrigin.SELF_HEAL_LLM,
+                proposed_spec=healed_spec,
+                proposed_yaml=healed_yaml,
+                rationale="Fixed product pod and price selectors",
+            )
+        ]
+    )
+    batch = _batch(source_id="books-shop", raw_payload=product_html).model_copy(
+        update={"source_url": "https://books.toscrape.com/index.html"}
+    )
+    engine = _make_engine(
+        selector_repo=FakeSelectorRepo(),
+        quarantine_repo=FakeQuarantineRepo(),
+        repairer=repairer,
+    )
+    outcome = engine.heal_batch(
+        batch=batch,
+        parser=StaticHtmlParser(),
+        source=product_source,
+        current_spec=broken_spec,
+        current_spec_yaml=broken_yaml,
+        contract=forum_contract,
+    )
+    assert outcome.status == "needs_human_review"
+    assert outcome.draft_record is not None
+    assert repairer.schemas[0] is not None
+    assert repairer.schemas[0].preset == ExtractionPreset.PRODUCT
+
+
+def test_invalid_selector_yaml_transient_error_feeds_validation_error_to_attempt_2() -> None:
+    import httpx
+
+    from faramir.infrastructure.llm import OpenAICompatibleRepairer
+
+    broken_yaml = _spec_yaml(version="1.0.0", item_selector="css:article.broken")
+    broken_spec = parse_selector_yaml(broken_yaml)
+    invalid_attempt_1_yaml = (
+        "version: '1.0.1'\n"
+        "connector_type: static_html\n"
+        "engine: parsel_html\n"
+        "tier: 2\n"
+        "item_selector: 'css:article.review-card'\n"
+        "fields:\n"
+        "  body:\n"
+        "    expr:\n"
+        "      - 'css:div.review-body p::text'\n"
+        "    transform: strip_price\n"
+    )
+    fixed_attempt_2_yaml = _spec_yaml(
+        version="1.0.2",
+        item_selector="css:article.card-v2",
+    )
+
+    seen_prompts: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_prompts.append(body["messages"][1]["content"])
+        proposed = invalid_attempt_1_yaml if len(seen_prompts) == 1 else fixed_attempt_2_yaml
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {"proposed_yaml": proposed, "rationale": "attempt"}
+                            ),
+                        },
+                    }
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        repairer = OpenAICompatibleRepairer(
+            base_url="https://api.example.com/v1",
+            model="gpt-4o-mini",
+            client=client,
+        )
+        engine = _make_engine(
+            selector_repo=FakeSelectorRepo(),
+            quarantine_repo=FakeQuarantineRepo(),
+            repairer=repairer,  # type: ignore[arg-type]
+            max_attempts=3,
+        )
+        outcome = engine.heal_batch(
+            batch=_batch(),
+            parser=StaticHtmlParser(),
+            source=_source(),
+            current_spec=broken_spec,
+            current_spec_yaml=broken_yaml,
+            contract=_contract(),
+        )
+
+    assert len(seen_prompts) == 2
+    assert "llm_invalid_response" in seen_prompts[1]
+    assert "strip_price" in seen_prompts[1]
+    assert outcome.status == "needs_human_review"
+    assert outcome.attempts_used == 2
+    assert outcome.draft_record is not None
+
+

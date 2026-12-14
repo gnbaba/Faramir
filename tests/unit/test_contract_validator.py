@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from faramir.domain.contracts import DataContract, FieldRule, VolumeBaseline, VolumeRule
 from faramir.domain.enums import ExpectedFieldType
 from faramir.domain.models import RawMention
+from faramir.domain.schemas import PRESET_SCHEMAS, ExtractionPreset
 from faramir.harness.validator import DataContractValidator
 from faramir.ports.quality import ContractValidator
 
@@ -246,3 +247,74 @@ def test_unrounded_null_rate_catches_tiny_breach_and_truncates_observed_strings(
     assert len(by_rule["pattern_mismatch"].observed) == 200
     assert isinstance(by_rule["invalid_url"].observed, str)
     assert len(by_rule["invalid_url"].observed) == 200
+
+
+def test_schema_aware_validation_for_article_and_product_presets() -> None:
+    validator = DataContractValidator(clock=lambda: NOW)
+    legacy_forum_contract = DataContract(
+        source_id="catalog-src",
+        field_rules=(
+            FieldRule(field_name="body", expected_type=ExpectedFieldType.STR, required=True),
+            FieldRule(
+                field_name="published_at",
+                expected_type=ExpectedFieldType.DATETIME_UTC,
+                required=True,
+            ),
+        ),
+    )
+
+    # Article batch without body or published_at passes under article preset
+    article_item = _raw(
+        external_id=None,
+        body=None,
+        published_at=None,
+        title="Next.js 16 Release",
+        canonical_url="https://vercel.com/changelog/nextjs-16",
+        schema_preset="article",
+        extra_fields={"summary": "Release notes"},
+    )
+    article_report = validator.validate(
+        [article_item],
+        legacy_forum_contract,
+        _baseline(run_count=0),
+        extraction_schema=PRESET_SCHEMAS[ExtractionPreset.ARTICLE],
+    )
+    assert article_report.passed is True
+    assert article_report.null_rates["title"] == 0.0
+    assert article_report.null_rates["url"] == 0.0
+
+    # Product batch passes with required title, url, price (no body/published_at needed)
+    product_item = _raw(
+        external_id=None,
+        body=None,
+        published_at=None,
+        title="A Light in the Attic",
+        canonical_url="https://books.toscrape.com/catalogue/a-light/index.html",
+        schema_preset="product",
+        extra_fields={"price": 51.77, "availability": "In stock"},
+    )
+    product_ok = validator.validate(
+        [product_item],
+        legacy_forum_contract,
+        _baseline(run_count=0),
+        extraction_schema=PRESET_SCHEMAS[ExtractionPreset.PRODUCT],
+    )
+    assert product_ok.passed is True
+    assert product_ok.null_rates["price"] == 0.0
+
+    # Product batch quarantines when required price is missing/None
+    product_missing_price = product_item.model_copy(
+        update={"extra_fields": {"price": None, "availability": "In stock"}}
+    )
+    product_fail = validator.validate(
+        [product_missing_price],
+        legacy_forum_contract,
+        _baseline(run_count=0),
+        extraction_schema=PRESET_SCHEMAS[ExtractionPreset.PRODUCT],
+    )
+    assert product_fail.passed is False
+    assert product_fail.null_rates["price"] == 1.0
+    assert any(
+        v.field_name == "price" and v.rule_name == "max_null_rate" for v in product_fail.violations
+    )
+

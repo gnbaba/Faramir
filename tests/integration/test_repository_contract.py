@@ -173,7 +173,7 @@ def repo_bundle(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Repo
     db = SqliteDatabase(db_url)
     try:
         applied = run_sqlite_migrations(db, _SQLITE_MIGRATIONS_DIR)
-        assert applied == ("001_initial_schema.sql",)
+        assert applied == ("001_initial_schema.sql", "002_extraction_schemas.sql")
         assert run_sqlite_migrations(db, _SQLITE_MIGRATIONS_DIR) == ()
         yield RepoBundle(
             backend=backend,
@@ -400,7 +400,62 @@ def test_repository_contract_full_parity(repo_bundle: RepoBundle) -> None:
     by_key = repo_bundle.mention_repo.get_by_key(source_id, "item-1")
     assert by_key is not None
     assert by_key.body == "Edited body"
+    assert by_key.schema_preset == "mention"
+    assert by_key.extra_fields == {}
     assert repo_bundle.mention_repo.get_by_key(source_id, "missing") is None
+
+    # 2b. Phase 2.2: schema_preset, NUL-sanitized extra_fields & extra_fields updated_at dirty check
+    product_item = Mention(
+        source_id=source_id,
+        external_id="prod-1",
+        canonical_url=f"https://example.com/{source_id}/prod-1",
+        fetched_at=now,
+        published_at=now,
+        title="A Light in the Attic",
+        body="A Light in the Attic",
+        content_hash="d" * 64,
+        simhash=999,
+        selector_version="1.0.0+aaaaaaaa",
+        schema_preset="product",
+        extra_fields={
+            "price": 51.77,
+            "availability": "In\x00 stock",
+            "sku": "BK-100",
+            "sku\x00": "tainted",
+        },
+    )
+    assert repo_bundle.mention_repo.upsert_batch([product_item], parent_run.run_id) == 1
+    loaded_prod = repo_bundle.mention_repo.get_by_key(source_id, "prod-1")
+    assert loaded_prod is not None
+    assert loaded_prod.schema_preset == "product"
+    assert loaded_prod.extra_fields == {
+        "price": 51.77,
+        "availability": "In stock",
+        "sku": "BK-100",
+    }
+
+    clean_prod = loaded_prod
+    prod_backdated = repo_bundle.backdate_mention_updated_at(source_id, "prod-1")
+    assert repo_bundle.mention_repo.upsert_batch([clean_prod], parent_run.run_id) == 1
+    prod_after_noop, _ = repo_bundle.read_mention_updated_and_cluster(source_id, "prod-1")
+    assert prod_after_noop == prod_backdated
+
+    # Updating ONLY extra_fields["price"] (same content_hash) strictly advances updated_at
+    price_changed = clean_prod.model_copy(
+        update={
+            "extra_fields": {
+                "price": 45.0,
+                "availability": "In stock",
+                "sku": "BK-100",
+            }
+        }
+    )
+    assert repo_bundle.mention_repo.upsert_batch([price_changed], parent_run.run_id) == 1
+    prod_after_price, _ = repo_bundle.read_mention_updated_and_cluster(source_id, "prod-1")
+    assert prod_after_price > prod_backdated
+    reloaded_prod = repo_bundle.mention_repo.get_by_key(source_id, "prod-1")
+    assert reloaded_prod is not None
+    assert reloaded_prod.extra_fields["price"] == 45.0
 
     # 3. CheckpointRepository
     assert repo_bundle.checkpoint_repo.get(source_id) is None

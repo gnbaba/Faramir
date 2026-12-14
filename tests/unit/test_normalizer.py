@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from faramir.domain.enums import ConnectorType
 from faramir.domain.models import RawMention, SourceConfig
+from faramir.domain.schemas import ExtractionPreset
 from faramir.pipeline.normalizer import (
     MentionNormalizer,
     canonicalize_url,
@@ -244,3 +245,87 @@ def test_mention_normalizer_strips_nul_bytes_before_hashing_and_drops_invalid() 
         "missing_body": 1,
         "invalid_canonical_url": 1,
     }
+
+
+def test_mention_normalizer_non_mention_presets_synthesis_pruning_and_content_hash() -> None:
+    import hashlib
+
+    normalizer = MentionNormalizer()
+    product_source = SourceConfig(
+        source_id="books-shop",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://books.toscrape.com",
+        preset=ExtractionPreset.PRODUCT,
+    )
+    article_source = SourceConfig(
+        source_id="vercel-changelog",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://vercel.com/changelog",
+        preset=ExtractionPreset.ARTICLE,
+    )
+
+    # 1. Product preset without external_id/body synthesizes both, prunes None, strips NUL
+    raw_product = _make_raw(
+        source_id="books-shop",
+        external_id=None,
+        canonical_url="https://books.toscrape.com/catalogue/book-1/?utm_source=test",
+        title="A Light in the Attic",
+        body=None,
+        schema_preset="product",
+        extra_fields={
+            "price": 51.77,
+            "availability": "In\x00 stock",
+            "sku": None,
+            "image_url": None,
+        },
+    )
+    res_prod = normalizer.normalize([raw_product], product_source)
+    assert res_prod.dropped_count == 0
+    assert len(res_prod.mentions) == 1
+    prod = res_prod.mentions[0]
+    expected_url = "https://books.toscrape.com/catalogue/book-1"
+    assert prod.canonical_url == expected_url
+    assert prod.external_id == hashlib.sha256(expected_url.encode("utf-8")).hexdigest()[:16]
+    assert prod.body == "A Light in the Attic"
+    assert prod.schema_preset == "product"
+    assert prod.extra_fields == {"price": 51.77, "availability": "In stock"}
+    assert "sku" not in prod.extra_fields
+    assert "image_url" not in prod.extra_fields
+
+    # 2. Content hash changes when extra_fields changes, and matches v0.1.0 when extra_fields == {}
+    raw_price_drop = raw_product.model_copy(
+        update={"extra_fields": {"price": 39.99, "availability": "In stock"}}
+    )
+    prod_drop = normalizer.normalize([raw_price_drop], product_source).mentions[0]
+    assert prod_drop.content_hash != prod.content_hash
+
+    v010_hash = hashlib.sha256(b"Hello\nWorld").hexdigest()
+    assert compute_content_hash("Hello", "World") == v010_hash
+    assert compute_content_hash("Hello", "World", {}) == v010_hash
+
+    # 3. Article preset prefers summary for body synthesis, and falls back to extra_fields/url
+    raw_article = _make_raw(
+        source_id="vercel-changelog",
+        external_id=None,
+        canonical_url="https://vercel.com/changelog/new-feature",
+        title="New Feature",
+        body=None,
+        schema_preset="article",
+        extra_fields={"summary": "Fast edge deploys.", "category": None},
+    )
+    art = normalizer.normalize([raw_article], article_source).mentions[0]
+    assert art.body == "Fast edge deploys."
+    assert art.extra_fields == {"summary": "Fast edge deploys."}
+
+    raw_no_title = _make_raw(
+        source_id="books-shop",
+        external_id=None,
+        canonical_url="https://books.toscrape.com/catalogue/book-2",
+        title=None,
+        body=None,
+        schema_preset="product",
+        extra_fields={"price": 12.5, "sku": "B2"},
+    )
+    fallback_m = normalizer.normalize([raw_no_title], product_source).mentions[0]
+    assert fallback_m.body == "price: 12.5 | sku: B2"
+
