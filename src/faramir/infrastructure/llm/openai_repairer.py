@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -10,15 +11,28 @@ from urllib.parse import urlsplit
 import httpx
 import yaml
 
+from faramir.domain.cancellation import CancellationToken
 from faramir.domain.contracts import MAX_DOM_SNIPPET_BYTES
-from faramir.domain.enums import SelectorOrigin
-from faramir.domain.exceptions import SelectorConfigError
-from faramir.domain.healing import FailureReport, RepairProposal, truncate_utf8
+from faramir.domain.enums import LlmErrorCategory, SelectorOrigin
+from faramir.domain.exceptions import (
+    JobCancelledError,
+    LlmPermanentError,
+    LlmTransientError,
+    SelectorConfigError,
+)
+from faramir.domain.healing import FailureReport, LlmProbeResult, RepairProposal, truncate_utf8
+from faramir.domain.html_cleaner import extract_llm_dom_snippet
 from faramir.domain.models import RawDocument, validate_http_url
 from faramir.domain.selectors import SelectorConfig
 from faramir.infrastructure.config import parse_selector_yaml
 
 logger = logging.getLogger(__name__)
+
+_MIN_MAX_TOKENS = 512
+_MAX_MAX_TOKENS = 32768
+_NVIDIA_API_HOST = "integrate.api.nvidia.com"
+_OPTIONAL_CHAT_PARAMS = ("chat_template_kwargs", "response_format", "temperature")
+_NON_HTML_TOKENS = ("json", "xml", "rss", "atom", "plain")
 
 _LINE_FENCE_RE = re.compile(
     r"```(?:[a-zA-Z0-9_-]+)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```",
@@ -58,15 +72,30 @@ _DRAFT_SYSTEM_PROMPT = (
 )
 
 
-def _normalize_endpoint(base_url: str) -> str:
-    validate_http_url(base_url)
-    parsed = urlsplit(base_url)
+def _normalize_base_url(base_url: str) -> str:
+    cleaned = base_url.strip()
+    validate_http_url(cleaned)
+    parsed = urlsplit(cleaned)
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("base_url must not contain embedded username or password")
-    stripped = base_url.rstrip("/")
+    stripped = cleaned.rstrip("/")
     if stripped.endswith("/chat/completions"):
-        return stripped
-    return f"{stripped}/chat/completions"
+        stripped = stripped[: -len("/chat/completions")].rstrip("/")
+    return stripped
+
+
+def _normalize_endpoint(base_url: str) -> str:
+    return f"{_normalize_base_url(base_url)}/chat/completions"
+
+
+def _is_html_snippet(content_type: str | None, text: str) -> bool:
+    ctype = (content_type or "").lower()
+    if "html" in ctype:
+        return True
+    if any(token in ctype for token in _NON_HTML_TOKENS):
+        return False
+    lead = text.lstrip()[:64].lower()
+    return lead.startswith(("<!doctype html", "<html", "<head", "<body", "<article", "<div"))
 
 
 def _strip_inner_fence(text: str) -> str:
@@ -75,6 +104,14 @@ def _strip_inner_fence(text: str) -> str:
     if match is not None:
         return match.group(1).strip()
     return stripped
+
+
+def _normalize_proposed_yaml(raw_yaml: str) -> str:
+    text = _strip_inner_fence(raw_yaml)
+    if "\n" not in text and "\\n" in text:
+        text = text.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "  ")
+        text = _strip_inner_fence(text)
+    return text
 
 
 def _extract_json_object(content: str) -> dict[str, Any] | None:
@@ -139,6 +176,183 @@ def _build_draft_user_prompt(doc: RawDocument, template_yaml: str, safe_dom: str
     )
 
 
+def _raise_for_llm_status(status_code: int, source_id: str, action: str) -> None:
+    logger.warning("LLM %s returned HTTP %s for %s", action, status_code, source_id)
+    if status_code in (401, 403):
+        raise LlmPermanentError(
+            LlmErrorCategory.AUTH_FAILED,
+            status_code=status_code,
+            action_hint=(
+                "API key rejected (HTTP 401/403). Press 'k' to check your BYOK API key."
+            ),
+        )
+    if status_code == 404:
+        raise LlmPermanentError(
+            LlmErrorCategory.MODEL_NOT_FOUND,
+            status_code=404,
+            action_hint=(
+                "Model or endpoint not found (HTTP 404). "
+                "Press 'k' to verify Base URL and Model ID."
+            ),
+        )
+    if status_code == 410:
+        raise LlmPermanentError(
+            LlmErrorCategory.MODEL_GONE,
+            status_code=410,
+            action_hint="Model retired/gone (HTTP 410). Press 'k' to switch to an active model.",
+        )
+    if status_code == 429:
+        raise LlmTransientError(
+            LlmErrorCategory.RATE_LIMITED,
+            status_code=429,
+            action_hint=(
+                "Rate limited by LLM provider (HTTP 429). Wait ~30s or switch models ('k')."
+            ),
+        )
+    if 500 <= status_code < 600:
+        raise LlmTransientError(
+            LlmErrorCategory.PROVIDER_ERROR,
+            status_code=status_code,
+            action_hint=(
+                "LLM provider server error (HTTP 5xx). Retry shortly or switch models ('k')."
+            ),
+        )
+    raise LlmPermanentError(
+        LlmErrorCategory.PROVIDER_ERROR,
+        status_code=status_code,
+        action_hint=(
+            f"LLM provider rejected request (HTTP {status_code}). "
+            "Press 'k' to verify Base URL and Model ID."
+        ),
+    )
+
+
+def probe_llm_endpoint(
+    base_url: str,
+    model: str,
+    api_key: str | None = None,
+    *,
+    timeout_seconds: float = 8.0,
+    client: httpx.Client | None = None,
+) -> LlmProbeResult:
+    """Zero-token GET {base_url}/models connectivity and catalog probe."""
+    try:
+        normalized_base = _normalize_base_url(base_url)
+    except ValueError as exc:
+        return LlmProbeResult(
+            ok=False,
+            message=f"Invalid Base URL: {exc}",
+            category=LlmErrorCategory.CONNECTION_ERROR,
+        )
+
+    models_url = f"{normalized_base}/models"
+    cleaned_key = api_key.strip() if api_key and api_key.strip() else None
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if cleaned_key is not None:
+        headers["Authorization"] = f"Bearer {cleaned_key}"
+
+    try:
+        if client is not None:
+            response = client.get(models_url, headers=headers, timeout=timeout_seconds)
+        else:
+            with httpx.Client(timeout=timeout_seconds) as local_client:
+                response = local_client.get(models_url, headers=headers, timeout=timeout_seconds)
+    except httpx.TimeoutException:
+        return LlmProbeResult(
+            ok=False,
+            message="LLM probe timed out. Check Base URL and network connectivity.",
+            category=LlmErrorCategory.TIMEOUT,
+        )
+    except (httpx.HTTPError, OSError):
+        return LlmProbeResult(
+            ok=False,
+            message="Could not reach LLM Base URL. Check Base URL and network/Ollama status.",
+            category=LlmErrorCategory.CONNECTION_ERROR,
+        )
+
+    status = response.status_code
+    if 200 <= status < 300:
+        try:
+            body: Any = response.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict) and isinstance(body.get("data"), list):
+            catalog_ids = {
+                item["id"]
+                for item in body["data"]
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+            }
+            target_model = model.strip()
+            if not target_model:
+                return LlmProbeResult(
+                    ok=True,
+                    message="Connected ✓ (model catalog listed)",
+                    model_found=None,
+                    status_code=status,
+                )
+            if target_model in catalog_ids:
+                return LlmProbeResult(
+                    ok=True,
+                    message="Connected ✓ (model found in catalog)",
+                    model_found=True,
+                    status_code=status,
+                )
+            return LlmProbeResult(
+                ok=True,
+                message=f"Connected ✓ (warning: model '{target_model}' not listed in /models)",
+                model_found=False,
+                status_code=status,
+            )
+        return LlmProbeResult(
+            ok=True,
+            message="Connected ✓ (model catalog not listed)",
+            model_found=None,
+            status_code=status,
+        )
+
+    if status in (401, 403):
+        return LlmProbeResult(
+            ok=False,
+            message=f"API key rejected (HTTP {status}). Check your BYOK API key.",
+            status_code=status,
+            category=LlmErrorCategory.AUTH_FAILED,
+        )
+    if status == 404:
+        return LlmProbeResult(
+            ok=False,
+            message="Endpoint not found (HTTP 404). Verify Base URL.",
+            status_code=404,
+            category=LlmErrorCategory.MODEL_NOT_FOUND,
+        )
+    if status == 410:
+        return LlmProbeResult(
+            ok=False,
+            message="Model or endpoint retired/gone (HTTP 410).",
+            status_code=410,
+            category=LlmErrorCategory.MODEL_GONE,
+        )
+    if status == 429:
+        return LlmProbeResult(
+            ok=False,
+            message="Rate limited by LLM provider (HTTP 429). Wait ~30s and retry.",
+            status_code=429,
+            category=LlmErrorCategory.RATE_LIMITED,
+        )
+    if 500 <= status < 600:
+        return LlmProbeResult(
+            ok=False,
+            message=f"LLM provider server error (HTTP {status}). Retry shortly.",
+            status_code=status,
+            category=LlmErrorCategory.PROVIDER_ERROR,
+        )
+    return LlmProbeResult(
+        ok=False,
+        message=f"LLM endpoint returned HTTP {status}.",
+        status_code=status,
+        category=LlmErrorCategory.PROVIDER_ERROR,
+    )
+
+
 class OpenAICompatibleRepairer:
     """Opt-in SelectorRepairer using any OpenAI-compatible chat completions API."""
 
@@ -152,13 +366,17 @@ class OpenAICompatibleRepairer:
         temperature: float = 0.0,
         timeout_seconds: float = 90.0,
         reasoning_effort: str | None = None,
+        disable_thinking: bool = False,
+        cancel_token: CancellationToken | None = None,
     ) -> None:
         self._endpoint = _normalize_endpoint(base_url)
         cleaned_model = model.strip()
         if not cleaned_model:
             raise ValueError("model must not be blank")
-        if isinstance(max_tokens, bool) or max_tokens < 1:
-            raise ValueError("max_tokens must be >= 1")
+        if isinstance(max_tokens, bool) or not (_MIN_MAX_TOKENS <= max_tokens <= _MAX_MAX_TOKENS):
+            raise ValueError(
+                f"max_tokens must be between {_MIN_MAX_TOKENS} and {_MAX_MAX_TOKENS}"
+            )
         if (
             isinstance(temperature, bool)
             or not math.isfinite(temperature)
@@ -184,18 +402,25 @@ class OpenAICompatibleRepairer:
         self._temperature = float(temperature)
         self._timeout_seconds = float(timeout_seconds)
         self._reasoning_effort = cleaned_reasoning_effort
+        self._cancel_token = cancel_token
+        host = (urlsplit(self._endpoint).hostname or "").lower()
+        self._send_disable_thinking = bool(disable_thinking) or host == _NVIDIA_API_HOST
 
     def propose_repair(
         self,
         report: FailureReport,
         current_spec: SelectorConfig,
     ) -> RepairProposal | None:
-        """Request a candidate selector YAML fix for report, returning None on any error."""
+        """Request a candidate selector YAML fix, raising Llm*Error on transport/provider errors."""
         current_yaml = yaml.safe_dump(
             current_spec.model_dump(mode="json"),
             sort_keys=False,
         )
-        safe_dom = truncate_utf8(report.dom_snippet or "", MAX_DOM_SNIPPET_BYTES)[0]
+        raw_dom = report.dom_snippet or ""
+        if _is_html_snippet(report.content_type, raw_dom):
+            safe_dom = extract_llm_dom_snippet(raw_dom, max_bytes=MAX_DOM_SNIPPET_BYTES)
+        else:
+            safe_dom = truncate_utf8(raw_dom, MAX_DOM_SNIPPET_BYTES)[0]
         return self._request_proposal(
             system_prompt=_SYSTEM_PROMPT,
             user_prompt=_build_user_prompt(report, current_yaml, safe_dom),
@@ -208,12 +433,12 @@ class OpenAICompatibleRepairer:
         doc: RawDocument,
         template_spec: SelectorConfig,
     ) -> RepairProposal | None:
-        """Draft initial static_html selectors for doc, returning None on any error."""
+        """Draft initial static_html selectors for doc using cleaned DOM markup."""
         template_yaml = yaml.safe_dump(
             template_spec.model_dump(mode="json"),
             sort_keys=False,
         )
-        safe_dom = truncate_utf8(doc.body, MAX_DOM_SNIPPET_BYTES)[0]
+        safe_dom = extract_llm_dom_snippet(doc.body, max_bytes=MAX_DOM_SNIPPET_BYTES)
         return self._request_proposal(
             system_prompt=_DRAFT_SYSTEM_PROMPT,
             user_prompt=_build_draft_user_prompt(doc, template_yaml, safe_dom),
@@ -241,36 +466,94 @@ class OpenAICompatibleRepairer:
             ],
             "max_tokens": self._max_tokens,
             "temperature": self._temperature,
+            "response_format": {"type": "json_object"},
         }
         if self._reasoning_effort is not None:
             payload["reasoning_effort"] = self._reasoning_effort
+        if self._send_disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
 
-        try:
-            response = self._client.post(
-                self._endpoint,
-                headers=headers,
-                json=payload,
-                timeout=self._timeout_seconds,
+        response = self._send_with_optional_fallback(headers, payload, source_id, action)
+        if not (200 <= response.status_code < 300):
+            _raise_for_llm_status(response.status_code, source_id, action)
+
+        return self._parse_response(response, source_id)
+
+    def _send_with_optional_fallback(
+        self,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        source_id: str,
+        action: str,
+    ) -> httpx.Response:
+        response = self._post_chat(headers, payload, source_id, action)
+        if response.status_code in (400, 422) and any(
+            key in payload for key in _OPTIONAL_CHAT_PARAMS
+        ):
+            stripped_payload = {
+                key: value for key, value in payload.items() if key not in _OPTIONAL_CHAT_PARAMS
+            }
+            logger.warning(
+                "LLM %s HTTP %s with optional params for %s; retrying once without optional params",
+                action,
+                response.status_code,
+                source_id,
             )
-        except httpx.HTTPError as exc:
+            response = self._post_chat(headers, stripped_payload, source_id, action)
+        return response
+
+    def _post_chat(
+        self,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        source_id: str,
+        action: str,
+    ) -> httpx.Response:
+        if self._cancel_token is not None:
+            self._cancel_token.raise_if_cancelled()
+        tracker = (
+            self._cancel_token.track(self._client)
+            if self._cancel_token is not None
+            else contextlib.nullcontext()
+        )
+        try:
+            with tracker:
+                response = self._client.post(
+                    self._endpoint,
+                    headers=headers,
+                    json=payload,
+                    timeout=self._timeout_seconds,
+                )
+        except (httpx.HTTPError, RuntimeError, OSError) as exc:
+            if self._cancel_token is not None and self._cancel_token.is_cancelled:
+                raise JobCancelledError("Cancelled by operator") from exc
+            if isinstance(exc, RuntimeError):
+                raise
             logger.warning(
                 "LLM %s HTTP error for %s (%s)",
                 action,
                 source_id,
                 type(exc).__name__,
             )
-            return None
+            if isinstance(exc, httpx.TimeoutException):
+                raise LlmTransientError(
+                    LlmErrorCategory.TIMEOUT,
+                    action_hint=(
+                        "LLM request timed out. Try a faster non-reasoning model ('k') "
+                        "or raise FARAMIR_LLM_TIMEOUT_SECONDS."
+                    ),
+                ) from exc
+            raise LlmTransientError(
+                LlmErrorCategory.CONNECTION_ERROR,
+                action_hint=(
+                    "Could not reach LLM Base URL. Check Base URL and "
+                    "internet/local Ollama status ('k')."
+                ),
+            ) from exc
 
-        if not (200 <= response.status_code < 300):
-            logger.warning(
-                "LLM %s returned non-2xx status %s for %s",
-                action,
-                response.status_code,
-                source_id,
-            )
-            return None
-
-        return self._parse_response(response, source_id)
+        if self._cancel_token is not None:
+            self._cancel_token.raise_if_cancelled()
+        return response
 
     def _parse_response(
         self,
@@ -293,9 +576,28 @@ class OpenAICompatibleRepairer:
             return None
         finish_reason = first_choice.get("finish_reason")
         message = first_choice.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        parsed = (
+            _extract_json_object(content)
+            if isinstance(content, str) and content.strip()
+            else None
+        )
+
+        if finish_reason == "length" and parsed is None:
+            logger.warning(
+                "LLM repair exhausted output tokens for %s (finish_reason=length)",
+                source_id,
+            )
+            raise LlmTransientError(
+                category=LlmErrorCategory.TOKEN_LIMIT_EXHAUSTED,
+                action_hint=(
+                    "Model ran out of output tokens (finish_reason=length) before finishing JSON. "
+                    "Raise FARAMIR_LLM_MAX_TOKENS or switch to a faster non-reasoning model ('k')."
+                ),
+            )
+
         if not isinstance(message, dict):
             return None
-        content = message.get("content")
         if not isinstance(content, str) or not content.strip():
             logger.warning(
                 "LLM repair returned empty content for %s (finish_reason=%s)",
@@ -304,7 +606,6 @@ class OpenAICompatibleRepairer:
             )
             return None
 
-        parsed = _extract_json_object(content)
         if parsed is None:
             logger.warning(
                 "LLM repair content did not contain a JSON object for %s (finish_reason=%s)",
@@ -318,7 +619,8 @@ class OpenAICompatibleRepairer:
         if not isinstance(raw_yaml, str) or not isinstance(raw_rationale, str):
             return None
 
-        proposed_yaml = _strip_inner_fence(raw_yaml)
+        stripped_yaml = _strip_inner_fence(raw_yaml)
+        proposed_yaml = _normalize_proposed_yaml(raw_yaml)
         if not proposed_yaml:
             return None
         rationale = raw_rationale.strip() or "LLM selector repair proposal"
@@ -326,8 +628,25 @@ class OpenAICompatibleRepairer:
         try:
             proposed_spec = parse_selector_yaml(proposed_yaml)
         except SelectorConfigError as exc:
-            logger.warning("LLM repair proposed invalid selector YAML for %s: %s", source_id, exc)
-            return None
+            if proposed_yaml != stripped_yaml and '\\"' in proposed_yaml:
+                fallback_yaml = proposed_yaml.replace('\\"', '"')
+                try:
+                    proposed_spec = parse_selector_yaml(fallback_yaml)
+                except SelectorConfigError as fallback_exc:
+                    logger.warning(
+                        "LLM repair proposed invalid selector YAML for %s: %s",
+                        source_id,
+                        fallback_exc,
+                    )
+                    return None
+                proposed_yaml = fallback_yaml
+            else:
+                logger.warning(
+                    "LLM repair proposed invalid selector YAML for %s: %s",
+                    source_id,
+                    exc,
+                )
+                return None
 
         raw_confidence = parsed.get("confidence", 0.0)
         confidence = (
