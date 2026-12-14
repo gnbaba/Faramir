@@ -69,6 +69,7 @@ from faramir.infrastructure.http import (
     ProtegoRobotsPolicy,
 )
 from faramir.infrastructure.llm import OpenAICompatibleRepairer
+from faramir.infrastructure.memory_store import FileSiteMemoryStore
 from faramir.pipeline.deduplicator import TwoStageDeduplicator
 from faramir.pipeline.normalizer import MentionNormalizer
 from faramir.pipeline.orchestrator import PipelineOrchestrator
@@ -971,6 +972,7 @@ def build_discovery_service(
     enable_llm: bool = True,
     environ: Mapping[str, str] | None = None,
     cancel_token: CancellationToken | None = None,
+    memory_dir: Path | None = None,
 ) -> DiscoveryContainer:
     """Wire an HTTP-only SourceDiscoveryService with optional boundary-guarded LLM drafting."""
     http_client: httpx.Client | None = None
@@ -1039,11 +1041,13 @@ def build_discovery_service(
                     doc: RawDocument,
                     template_spec: SelectorConfig,
                     extraction_schema: ExtractionSchema | None = None,
+                    site_playbook: str | None = None,
                 ) -> tuple[SelectorConfig, str] | None:
                     proposal = repairer.draft_static_html_selectors(
                         doc,
                         template_spec,
                         extraction_schema=extraction_schema,
+                        site_playbook=site_playbook,
                     )
                     if proposal is None:
                         return None
@@ -1067,6 +1071,7 @@ def build_discovery_service(
             validator=validator,
             default_spec_loader=_default_spec_loader,
             selector_drafter=selector_drafter,
+            memory_store=FileSiteMemoryStore(memory_dir) if memory_dir is not None else None,
         )
         return DiscoveryContainer(
             service=service,
@@ -1146,6 +1151,7 @@ def build_container(
     enable_llm: bool = False,
     environ: Mapping[str, str] | None = None,
     cancel_token: CancellationToken | None = None,
+    memory_dir: Path | None = None,
 ) -> AppContainer:
     """Wire all synchronous ports and adapters with cleanup on partial-init error."""
     pool: ClosablePool | None = None
@@ -1214,6 +1220,7 @@ def build_container(
         normalizer = MentionNormalizer()
         deduplicator = TwoStageDeduplicator(mention_repo)
         tagger = RuleBasedTagger(tuple(rule.to_tag_rule() for rule in config.tag_rules))
+        memory_store = FileSiteMemoryStore(memory_dir) if memory_dir is not None else None
         orchestrator = PipelineOrchestrator(
             run_repo=run_repo,
             mention_repo=mention_repo,
@@ -1224,6 +1231,7 @@ def build_container(
             deduplicator=deduplicator,
             tagger=tagger,
             alert_sink=alert_sink,
+            memory_store=memory_store,
         )
 
         healing_engine: SelfHealingEngine | None = None
@@ -1280,6 +1288,7 @@ def build_container(
                 validator=validator,
                 fixture_runner=fixture_runner,
                 repairer=repairer,
+                memory_store=memory_store,
             )
             replayer = QuarantineReplayer(
                 mention_repo=mention_repo,

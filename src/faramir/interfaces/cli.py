@@ -49,6 +49,7 @@ from faramir.infrastructure.config import (
 from faramir.infrastructure.db import create_pool, run_migrations
 from faramir.infrastructure.db.sqlite import SqliteDatabase, run_sqlite_migrations
 from faramir.infrastructure.exports import CsvExporter, JsonlExporter, write_compiled_dataset
+from faramir.infrastructure.memory_store import FileSiteMemoryStore
 from faramir.infrastructure.recipes import (
     exports_dir_for_config,
     list_recipes,
@@ -80,6 +81,8 @@ from faramir.interfaces.console import (
     SourceStatusRow,
     is_rich_enabled,
     render_discovery_preview,
+    render_memory_list,
+    render_memory_show,
     render_mentions_table,
     render_runs_summary,
     render_status_dashboard,
@@ -90,6 +93,11 @@ from faramir.interfaces.scheduler import SourceScheduler
 from faramir.pipeline.compiler import MentionCompiler
 
 app = typer.Typer(name="faramir", no_args_is_help=False)
+memory_app = typer.Typer(
+    name="memory",
+    help="Inspect offline per-domain scraping memory playbooks.",
+)
+app.add_typer(memory_app, name="memory")
 
 _ALL_CONNECTOR_TYPES: tuple[ConnectorType, ...] = (
     ConnectorType.DISCOURSE,
@@ -528,7 +536,10 @@ def add(
     try:
         with (
             status_spinner("Discovering public source...", enabled=rich_enabled),
-            build_discovery_service(enable_llm=not no_llm) as discovery,
+            build_discovery_service(
+                enable_llm=not no_llm,
+                memory_dir=config.resolve().parent / "memory",
+            ) as discovery,
         ):
             preview = discovery.service.discover(
                 url,
@@ -796,7 +807,12 @@ def run(
     try:
         with (
             status_spinner("Running configured sources...", enabled=rich_enabled),
-            build_container(app_config, include_healing=False, enable_llm=False) as container,
+            build_container(
+                app_config,
+                include_healing=False,
+                enable_llm=False,
+                memory_dir=config.resolve().parent / "memory",
+            ) as container,
         ):
             if not no_auto_migrate:
                 ensure_migrations_applied(container.pool)
@@ -932,7 +948,12 @@ def heal(
     healed_records_by_source: dict[str, SelectorVersionRecord] = {}
     had_failure = False
 
-    with build_container(app_config, include_healing=True, enable_llm=use_llm) as container:
+    with build_container(
+        app_config,
+        include_healing=True,
+        enable_llm=use_llm,
+        memory_dir=config.resolve().parent / "memory",
+    ) as container:
         assert container.healing_engine is not None
         assert container.replayer is not None
         seed_source_selectors(container)
@@ -1143,7 +1164,12 @@ def export(
 
     app_config = _load_config_or_exit(config)
     try:
-        with build_container(app_config, include_healing=False, enable_llm=False) as container:
+        with build_container(
+        app_config,
+        include_healing=False,
+        enable_llm=False,
+        memory_dir=config.resolve().parent / "memory",
+    ) as container:
             mentions = container.mention_repo.list_mentions(
                 source_id=source,
                 since=since_utc,
@@ -1237,11 +1263,17 @@ def compile_mentions(
     ] = None,
     fmt: Annotated[
         str | None,
-        typer.Option("--format", help="Output format: csv, jsonl, markdown, or obsidian."),
+        typer.Option(
+            "--format",
+            help="Output format: csv, jsonl, markdown, obsidian, or obsidian_vault.",
+        ),
     ] = None,
     output: Annotated[
         Path | None,
-        typer.Option("--output", help="Explicit output file path (defaults under exports/)."),
+        typer.Option(
+            "--output",
+            help="Explicit output file or vault directory path (defaults under exports/).",
+        ),
     ] = None,
     save_recipe_slug: Annotated[
         str | None,
@@ -1284,7 +1316,7 @@ def compile_mentions(
         )
     except ValueError as exc:
         raise typer.BadParameter(
-            "Expected --format to be 'csv', 'jsonl', 'markdown', or 'obsidian'."
+            "Expected --format to be 'csv', 'jsonl', 'markdown', 'obsidian', or 'obsidian_vault'."
         ) from exc
 
     try:
@@ -1381,10 +1413,18 @@ def compile_mentions(
         typer.echo(f"Compile failed: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
 
-    typer.echo(
-        f"Compiled {result.row_count} row(s) ({result.format.value}, "
-        f"dupes_removed={result.duplicates_removed}) to {result.output_path}"
-    )
+    if result.format == CompileFormat.OBSIDIAN_VAULT:
+        typer.echo(
+            f"Compiled {result.row_count} row(s) ({result.format.value}, "
+            f"written={result.notes_written}, unchanged={result.notes_unchanged}, "
+            f"skipped_unmanaged={result.notes_skipped_unmanaged}, "
+            f"dupes_removed={result.duplicates_removed}) to {result.output_path}"
+        )
+    else:
+        typer.echo(
+            f"Compiled {result.row_count} row(s) ({result.format.value}, "
+            f"dupes_removed={result.duplicates_removed}) to {result.output_path}"
+        )
     if saved_recipe_path is not None:
         typer.echo(f"Saved recipe '{effective_recipe.name}' to {saved_recipe_path}")
     for warning in result.warnings:
@@ -1422,7 +1462,12 @@ def schedule(
         raise typer.BadParameter("Expected --health-port between 1 and 65535.")
 
     app_config = _load_config_or_exit(config)
-    with build_container(app_config, include_healing=False, enable_llm=False) as container:
+    with build_container(
+        app_config,
+        include_healing=False,
+        enable_llm=False,
+        memory_dir=config.resolve().parent / "memory",
+    ) as container:
         if not no_auto_migrate:
             ensure_migrations_applied(container.pool)
         runner = SourceScheduler(
@@ -1499,6 +1544,58 @@ def ui(
         raise typer.Exit(code=1)
 
     _launch_tui_with_config(config, run_tui_fn)
+
+
+def _resolve_memory_dir(config: Path | None, memory_dir: Path | None) -> Path:
+    if memory_dir is not None:
+        return memory_dir
+    if config is not None:
+        return config.resolve().parent / "memory"
+    return Path("memory")
+
+
+@memory_app.command(name="list")
+def memory_list(
+    ctx: typer.Context,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional config.yaml path to resolve sibling memory/ dir."),
+    ] = None,
+    memory_dir: Annotated[
+        Path | None,
+        typer.Option("--memory-dir", help="Explicit memory/ directory override."),
+    ] = None,
+) -> None:
+    """List per-domain scraping memory playbooks offline (zero DB connection)."""
+    store = FileSiteMemoryStore(_resolve_memory_dir(config, memory_dir))
+    playbooks = [
+        pb
+        for domain in store.list_domains()
+        if (pb := store.load(domain)) is not None
+    ]
+    render_memory_list(playbooks, rich_enabled=_use_rich(ctx))
+
+
+@memory_app.command(name="show")
+def memory_show(
+    ctx: typer.Context,
+    domain: Annotated[str, typer.Argument(help="Domain or URL to display scraping memory for.")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional config.yaml path to resolve sibling memory/ dir."),
+    ] = None,
+    memory_dir: Annotated[
+        Path | None,
+        typer.Option("--memory-dir", help="Explicit memory/ directory override."),
+    ] = None,
+) -> None:
+    """Display structured facts and operator notes for one domain playbook offline."""
+    store = FileSiteMemoryStore(_resolve_memory_dir(config, memory_dir))
+    playbook = store.load(domain)
+    if playbook is None:
+        typer.echo(f"No site memory playbook found for: {domain}", err=True)
+        raise typer.Exit(code=1)
+    render_memory_show(playbook, rich_enabled=_use_rich(ctx))
 
 
 if __name__ == "__main__":

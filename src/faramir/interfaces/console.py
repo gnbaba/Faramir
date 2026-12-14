@@ -14,6 +14,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from faramir.connectors.discovery import DiscoveryPreview
+from faramir.domain.memory import SitePlaybook
 from faramir.domain.models import Mention, ScrapeRun
 from faramir.harness.fixture_runner import FixtureCaseResult
 
@@ -362,3 +363,84 @@ def render_discovery_preview(
             escape(url),
         )
     out.print(table)
+
+
+def render_memory_list(
+    playbooks: Sequence[SitePlaybook],
+    *,
+    rich_enabled: bool = False,
+    console: Console | None = None,
+) -> None:
+    """Render `faramir memory list` playbooks as plain lines or a Rich table."""
+    if not playbooks:
+        msg = "No site memory playbooks found."
+        if rich_enabled:
+            _resolve_rich_console(console).print(msg)
+        else:
+            typer.echo(msg)
+        return
+
+    if not rich_enabled:
+        for pb in playbooks:
+            typer.echo(
+                f"{pb.domain}: requires_js={str(pb.requires_js).lower()} "
+                f"verified_preset={pb.verified_preset or '-'} "
+                f"last_status={pb.last_status or '-'}"
+            )
+        return
+
+    table = Table(title="Site Scraping Memory", box=box.ROUNDED)
+    table.add_column("domain", style="bold", overflow="fold")
+    table.add_column("requires_js")
+    table.add_column("verified_preset", overflow="fold")
+    table.add_column("last_status", overflow="fold")
+    for pb in playbooks:
+        js_badge = "[bold yellow]true[/bold yellow]" if pb.requires_js else "[green]false[/green]"
+        table.add_row(
+            escape(pb.domain),
+            js_badge,
+            escape(pb.verified_preset or "-"),
+            _format_status_badge(pb.last_status or "never"),
+        )
+    _resolve_rich_console(console).print(table)
+
+
+def render_memory_show(
+    playbook: SitePlaybook,
+    *,
+    rich_enabled: bool = False,
+    console: Console | None = None,
+) -> None:
+    """Render `faramir memory show <domain>` frontmatter summary and operator notes."""
+    verified_at = (
+        playbook.last_verified_at.isoformat() if playbook.last_verified_at is not None else "-"
+    )
+    extra_fields = (
+        ", ".join(playbook.verified_extra_fields) if playbook.verified_extra_fields else "-"
+    )
+    notes = playbook.operator_notes.strip()
+
+    if not rich_enabled:
+        typer.echo(f"domain: {playbook.domain}")
+        typer.echo(f"requires_js: {str(playbook.requires_js).lower()}")
+        typer.echo(f"verified_preset: {playbook.verified_preset or '-'}")
+        typer.echo(f"verified_item_selector: {playbook.verified_item_selector or '-'}")
+        typer.echo(f"verified_extra_fields: {extra_fields}")
+        typer.echo(f"last_verified_at: {verified_at}")
+        typer.echo(f"last_status: {playbook.last_status or '-'}")
+        if notes:
+            typer.echo("")
+            typer.echo(notes)
+        return
+
+    out = _resolve_rich_console(console)
+    out.print(f"[bold]{escape(playbook.domain)}[/bold]")
+    out.print(f"  requires_js: {str(playbook.requires_js).lower()}")
+    out.print(f"  verified_preset: {escape(playbook.verified_preset or '-')}")
+    out.print(f"  verified_item_selector: {escape(playbook.verified_item_selector or '-')}")
+    out.print(f"  verified_extra_fields: {escape(extra_fields)}")
+    out.print(f"  last_verified_at: {escape(verified_at)}")
+    out.print(f"  last_status: {_format_status_badge(playbook.last_status or 'never')}")
+    if notes:
+        out.print("")
+        out.print(escape(notes))

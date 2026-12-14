@@ -122,6 +122,7 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
             ("Format: JSONL (.jsonl)", CompileFormat.JSONL.value),
             ("Format: Markdown (.md)", CompileFormat.MARKDOWN.value),
             ("Format: Obsidian (.md)", CompileFormat.OBSIDIAN.value),
+            ("Obsidian Vault (folder)", CompileFormat.OBSIDIAN_VAULT.value),
         )
         dedupe_options: tuple[tuple[str, str], ...] = (
             ("Dedupe: Canonical URL", CompileDedupeMode.CANONICAL_URL.value),
@@ -385,9 +386,15 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
 
     def _apply_compile_success(self, result: CompileResult) -> None:
         self._set_busy(False)
+        vault_counts = (
+            f" — written={result.notes_written}, unchanged={result.notes_unchanged}, "
+            f"skipped={result.notes_skipped_unmanaged}"
+            if result.format == CompileFormat.OBSIDIAN_VAULT
+            else ""
+        )
         self.app.notify(
             escape(
-                f"Compiled {result.row_count} row(s) ({result.format.value}) "
+                f"Compiled {result.row_count} row(s) ({result.format.value}){vault_counts} "
                 f"to {result.output_path}"
             ),
             severity="information",

@@ -72,6 +72,7 @@ class DiscoveryFactory(Protocol):
         default_rate_limit_seconds: float = ...,
         enable_llm: bool = ...,
         environ: Mapping[str, str] | None = ...,
+        memory_dir: Path | None = ...,
     ) -> DiscoveryContextLike: ...
 
 
@@ -229,6 +230,7 @@ class AddSourceModal(ModalScreen[bool]):
                 default_rate_limit_seconds=self._default_rate_limit_seconds,
                 enable_llm=True,
                 environ=self._environ,
+                memory_dir=self._config_path.resolve().parent / "memory",
             ) as discovery:
                 preview = discovery.service.discover(
                     url,

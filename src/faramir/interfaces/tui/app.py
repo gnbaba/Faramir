@@ -25,7 +25,7 @@ from textual.timer import Timer
 from textual.widgets import Button, DataTable, Footer, Input, Select, Static
 
 from faramir.domain.cancellation import CancellationToken
-from faramir.domain.compile import CompileResult
+from faramir.domain.compile import CompileFormat, CompileResult
 from faramir.domain.enums import QuarantineStatus
 from faramir.domain.exceptions import JobCancelledError
 from faramir.domain.healing import QuarantinedBatch
@@ -1573,9 +1573,15 @@ class FaramirTuiApp(App[None]):
 
     def _on_compile_dismissed(self, result: CompileResult | None) -> None:
         if result is not None:
+            w, u, s = result.notes_written, result.notes_unchanged, result.notes_skipped_unmanaged
+            extra = (
+                f", written={w}, unchanged={u}, skipped={s}"
+                if result.format == CompileFormat.OBSIDIAN_VAULT
+                else ""
+            )
             self._append_activity(
                 "ok",
-                f"compiled {result.row_count} row(s) ({result.format.value}) "
+                f"compiled {result.row_count} row(s) ({result.format.value}{extra}) "
                 f"-> {result.output_path}",
             )
 
@@ -1613,6 +1619,7 @@ class FaramirTuiApp(App[None]):
                 enable_llm=False,
                 environ=self._environ,
                 cancel_token=cancel_token,
+                memory_dir=self._config_path.resolve().parent / "memory",
             ) as container:
                 ensure_migrations_applied(container.pool)
                 runs: tuple[ScrapeRun, ...]
@@ -1688,6 +1695,7 @@ class FaramirTuiApp(App[None]):
                 enable_llm=has_llm_env,
                 environ=self._environ,
                 cancel_token=cancel_token,
+                memory_dir=self._config_path.resolve().parent / "memory",
             ) as container:
                 if container.healing_engine is None:
                     raise RuntimeError("Healing engine is not configured on container.")
