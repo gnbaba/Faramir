@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 from faramir.connectors.discourse import DiscourseConnector, DiscourseParser
+from faramir.connectors.discovery import (
+    DiscoveryPreview,
+    SourceDiscoveryService,
+    slugify_source_id,
+)
 from faramir.connectors.hacker_news import HackerNewsConnector, HackerNewsParser
 from faramir.connectors.registry import (
     ConnectorRegistration,
@@ -26,10 +31,12 @@ __all__ = [
     "ConnectorRegistry",
     "DiscourseConnector",
     "DiscourseParser",
+    "DiscoveryPreview",
     "HackerNewsConnector",
     "HackerNewsParser",
     "RssAtomConnector",
     "RssAtomParser",
+    "SourceDiscoveryService",
     "StaticHtmlConnector",
     "StaticHtmlParser",
     "apply_transform",
@@ -41,5 +48,6 @@ __all__ = [
     "extract_field_from_mapping",
     "extract_json_path",
     "parse_datetime_utc",
+    "slugify_source_id",
     "strip_html",
 ]

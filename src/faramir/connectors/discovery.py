@@ -1,0 +1,376 @@
+from __future__ import annotations
+
+import io
+import json
+import re
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+
+import feedparser
+from parsel import Selector
+
+from faramir.connectors.registry import ConnectorRegistry
+from faramir.domain.contracts import DataContract, VolumeBaseline
+from faramir.domain.enums import ConnectorType
+from faramir.domain.exceptions import FetchError, NeedsPaidApiError, PolicyBlockedError
+from faramir.domain.models import RawDocument, RawMention, SourceConfig, validate_http_url
+from faramir.domain.selectors import SelectorConfig
+from faramir.ports.fetching import Fetcher
+from faramir.ports.quality import ContractValidator
+
+_NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_FEED_MIME_TYPES = frozenset({"application/rss+xml", "application/atom+xml"})
+_MAX_PREVIEW_ITEMS = 3
+_MAX_SLUG_LEN = 64
+
+DefaultSpecLoader = Callable[[ConnectorType, str], tuple[SelectorConfig, DataContract]]
+SelectorDrafter = Callable[[RawDocument, SelectorConfig], tuple[SelectorConfig, str] | None]
+
+
+@dataclass(frozen=True)
+class DiscoveryPreview:
+    """Result of auto-detecting and previewing a candidate public URL."""
+
+    source_id: str
+    connector_type: ConnectorType
+    base_url: str
+    sample_mentions: tuple[RawMention, ...]
+    contract_passed: bool
+    contract_violations: tuple[str, ...]
+    custom_selector_yaml: str | None = None
+    custom_selector_config: SelectorConfig | None = None
+    needs_manual_selectors: bool = False
+    notes: tuple[str, ...] = ()
+
+
+def slugify_source_id(url: str, existing_ids: Collection[str] = ()) -> str:
+    """Derive a valid SourceConfig.source_id slug from url, avoiding collisions."""
+    hostname = (urlsplit(url).hostname or "").lower().strip(".")
+    if hostname.startswith("www.") and len(hostname) > 4:
+        hostname = hostname[4:]
+    base = _NON_SLUG_RE.sub("-", hostname).strip("-_")
+    if not base:
+        base = "source"
+    elif len(base) < 2:
+        base = f"{base}-src"
+    base = base[:_MAX_SLUG_LEN].rstrip("-_")
+    if len(base) < 2:
+        base = "source"
+
+    taken = set(existing_ids)
+    if base not in taken:
+        return base
+
+    counter = 2
+    while True:
+        suffix = f"_{counter}"
+        prefix = base[: _MAX_SLUG_LEN - len(suffix)].rstrip("-_") or "s"
+        candidate = f"{prefix}{suffix}"
+        if candidate not in taken:
+            return candidate
+        counter += 1
+
+
+def _validate_discovery_url(url: str) -> None:
+    validate_http_url(url)
+    parsed = urlsplit(url)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL must not contain embedded username or password")
+
+
+def _normalized_origin(url: str) -> str:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    host_part = f"[{host}]" if ":" in host else host
+    is_default = port is None or (scheme == "http" and port == 80) or (
+        scheme == "https" and port == 443
+    )
+    return f"{scheme}://{host_part}" if is_default else f"{scheme}://{host_part}:{port}"
+
+
+def _has_feed_entries(body: str) -> bool:
+    if not body.strip():
+        return False
+    parsed_feed: Any = feedparser.parse(io.BytesIO(body.encode("utf-8")))
+    entries = (
+        parsed_feed.get("entries")
+        if isinstance(parsed_feed, Mapping)
+        else getattr(parsed_feed, "entries", None)
+    )
+    return isinstance(entries, Sequence) and len(entries) > 0
+
+
+def _is_discourse_posts_json(body: str) -> bool:
+    if not body.strip():
+        return False
+    try:
+        payload: Any = json.loads(body)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(payload, dict) and isinstance(payload.get("latest_posts"), list)
+
+
+def _discover_alternate_feed_urls(doc: RawDocument) -> tuple[str, ...]:
+    if not doc.body.strip() or "\x00" in doc.body:
+        return ()
+    try:
+        root = Selector(text=doc.body)
+    except Exception:
+        return ()
+
+    discovered: list[str] = []
+    seen: set[str] = set()
+    for link in root.css('link[rel~="alternate"]'):
+        mime = (link.attrib.get("type") or "").split(";", 1)[0].strip().lower()
+        if mime not in _FEED_MIME_TYPES:
+            continue
+        href = (link.attrib.get("href") or "").strip()
+        if not href:
+            continue
+        resolved = urljoin(doc.url, href)
+        try:
+            _validate_discovery_url(resolved)
+        except ValueError:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            discovered.append(resolved)
+    return tuple(discovered)
+
+
+class SourceDiscoveryService:
+    """Reusable HTTP-only URL auto-detection and preview service."""
+
+    def __init__(
+        self,
+        *,
+        fetcher: Fetcher,
+        registry: ConnectorRegistry,
+        validator: ContractValidator,
+        default_spec_loader: DefaultSpecLoader,
+        selector_drafter: SelectorDrafter | None = None,
+    ) -> None:
+        self._fetcher = fetcher
+        self._registry = registry
+        self._validator = validator
+        self._default_spec_loader = default_spec_loader
+        self._selector_drafter = selector_drafter
+
+    def discover(
+        self,
+        url: str,
+        *,
+        source_id: str | None = None,
+        existing_source_ids: Collection[str] = (),
+        keywords: Sequence[str] = (),
+    ) -> DiscoveryPreview:
+        """Fetch url with compliance checks, detect connector type, and preview up to 3 rows."""
+        _validate_discovery_url(url)
+        resolved_id = source_id or slugify_source_id(url, existing_source_ids)
+        cleaned_keywords = tuple(kw.strip() for kw in keywords if kw.strip())
+
+        doc = self._fetcher.fetch(url)
+
+        # 1. Hacker News Algolia API
+        doc_split = urlsplit(doc.url)
+        if (doc_split.hostname or "").lower() == "hn.algolia.com" and doc_split.path.startswith(
+            "/api/v1/search"
+        ):
+            preview, _ = self._evaluate(
+                connector_type=ConnectorType.HACKER_NEWS,
+                source_id=resolved_id,
+                base_url=doc.url,
+                keywords=cleaned_keywords,
+                target_doc=doc,
+            )
+            return preview
+
+        # 2. Direct RSS / Atom Feed (strict BytesIO parsing)
+        if _has_feed_entries(doc.body):
+            preview, _ = self._evaluate(
+                connector_type=ConnectorType.RSS_ATOM,
+                source_id=resolved_id,
+                base_url=doc.url,
+                keywords=cleaned_keywords,
+                target_doc=doc,
+            )
+            return preview
+
+        # 3. Discourse Forum Probe ({origin}/posts.json with strict JSON schema check)
+        discourse_preview = self._probe_discourse(
+            doc=doc,
+            source_id=resolved_id,
+            keywords=cleaned_keywords,
+        )
+        if discourse_preview is not None:
+            return discourse_preview
+
+        # 4. HTML <link rel="alternate"> RSS/Atom Feed Discovery
+        alt_preview = self._probe_alternate_feeds(
+            doc=doc,
+            source_id=resolved_id,
+            keywords=cleaned_keywords,
+        )
+        if alt_preview is not None:
+            return alt_preview
+
+        # 5. Tier 2 static_html fallback (default selectors -> optional LLM drafter -> manual)
+        return self._fallback_static_html(
+            doc=doc,
+            source_id=resolved_id,
+            keywords=cleaned_keywords,
+        )
+
+    def _evaluate(
+        self,
+        *,
+        connector_type: ConnectorType,
+        source_id: str,
+        base_url: str,
+        keywords: tuple[str, ...],
+        target_doc: RawDocument,
+        selector_override: SelectorConfig | None = None,
+        custom_selector_yaml: str | None = None,
+        notes: tuple[str, ...] = (),
+    ) -> tuple[DiscoveryPreview, int]:
+        default_spec, contract = self._default_spec_loader(connector_type, source_id)
+        spec = selector_override if selector_override is not None else default_spec
+        source_cfg = SourceConfig(
+            source_id=source_id,
+            connector_type=connector_type,
+            base_url=base_url,
+            keywords=keywords,
+        )
+        parser = self._registry.create(connector_type, self._fetcher).parser
+        parsed = tuple(parser.parse(target_doc, source_cfg, spec))
+        baseline = VolumeBaseline(
+            source_id=source_id,
+            window_days=contract.volume_rule.window_days,
+        )
+        report = self._validator.validate(parsed, contract, baseline)
+        preview = DiscoveryPreview(
+            source_id=source_id,
+            connector_type=connector_type,
+            base_url=base_url,
+            sample_mentions=parsed[:_MAX_PREVIEW_ITEMS],
+            contract_passed=report.passed,
+            contract_violations=tuple(v.message for v in report.violations),
+            custom_selector_yaml=custom_selector_yaml,
+            custom_selector_config=selector_override if custom_selector_yaml is not None else None,
+            needs_manual_selectors=False,
+            notes=notes,
+        )
+        return preview, len(parsed)
+
+    def _probe_discourse(
+        self,
+        *,
+        doc: RawDocument,
+        source_id: str,
+        keywords: tuple[str, ...],
+    ) -> DiscoveryPreview | None:
+        origin = _normalized_origin(doc.url)
+        posts_url = f"{origin}/posts.json"
+        if doc.url.split("?", 1)[0].rstrip("/") == posts_url:
+            probe_doc: RawDocument | None = doc
+        else:
+            try:
+                probe_doc = self._fetcher.fetch(posts_url, headers={"Accept": "application/json"})
+            except (PolicyBlockedError, NeedsPaidApiError, FetchError):
+                probe_doc = None
+
+        if probe_doc is None or not _is_discourse_posts_json(probe_doc.body):
+            return None
+
+        preview, _ = self._evaluate(
+            connector_type=ConnectorType.DISCOURSE,
+            source_id=source_id,
+            base_url=origin,
+            keywords=keywords,
+            target_doc=probe_doc,
+        )
+        return preview
+
+    def _probe_alternate_feeds(
+        self,
+        *,
+        doc: RawDocument,
+        source_id: str,
+        keywords: tuple[str, ...],
+    ) -> DiscoveryPreview | None:
+        for feed_url in _discover_alternate_feed_urls(doc):
+            try:
+                feed_doc = self._fetcher.fetch(feed_url)
+            except (PolicyBlockedError, NeedsPaidApiError, FetchError):
+                continue
+            if not _has_feed_entries(feed_doc.body):
+                continue
+            preview, _ = self._evaluate(
+                connector_type=ConnectorType.RSS_ATOM,
+                source_id=source_id,
+                base_url=feed_url,
+                keywords=keywords,
+                target_doc=feed_doc,
+                notes=(f"Discovered RSS/Atom feed link: {feed_url}",),
+            )
+            return preview
+        return None
+
+    def _fallback_static_html(
+        self,
+        *,
+        doc: RawDocument,
+        source_id: str,
+        keywords: tuple[str, ...],
+    ) -> DiscoveryPreview:
+        default_spec, _ = self._default_spec_loader(ConnectorType.STATIC_HTML, source_id)
+        default_preview, default_count = self._evaluate(
+            connector_type=ConnectorType.STATIC_HTML,
+            source_id=source_id,
+            base_url=doc.url,
+            keywords=keywords,
+            target_doc=doc,
+        )
+        if default_count >= 1 and default_preview.contract_passed:
+            return default_preview
+
+        if self._selector_drafter is not None:
+            drafted = self._selector_drafter(doc, default_spec)
+            if drafted is not None:
+                candidate_spec, candidate_yaml = drafted
+                draft_preview, _ = self._evaluate(
+                    connector_type=ConnectorType.STATIC_HTML,
+                    source_id=source_id,
+                    base_url=doc.url,
+                    keywords=keywords,
+                    target_doc=doc,
+                    selector_override=candidate_spec,
+                    custom_selector_yaml=candidate_yaml,
+                    notes=("Drafted static_html selectors using configured LLM.",),
+                )
+                return draft_preview
+
+        note = (
+            "No RSS/Discourse feed detected and no LLM key configured. "
+            "Configure FARAMIR_LLM_BASE_URL + FARAMIR_LLM_MODEL or customize "
+            f"selectors/{source_id}.yaml manually."
+            if self._selector_drafter is None
+            else "No RSS/Discourse feed detected and LLM selector drafting returned no valid "
+            f"selectors. Customize selectors/{source_id}.yaml manually."
+        )
+        return DiscoveryPreview(
+            source_id=source_id,
+            connector_type=ConnectorType.STATIC_HTML,
+            base_url=doc.url,
+            sample_mentions=(),
+            contract_passed=False,
+            contract_violations=(),
+            custom_selector_yaml=None,
+            custom_selector_config=None,
+            needs_manual_selectors=True,
+            notes=(note,),
+        )
