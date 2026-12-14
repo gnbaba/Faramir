@@ -636,6 +636,248 @@ def append_source_to_config(
     return config_path
 
 
+_LIST_ITEM_RE = re.compile(r"^([ \t]+)-[ \t]+")
+
+
+def _remove_source_block(raw_text: str, source_id: str) -> str:
+    lines = raw_text.splitlines(keepends=True)
+    sources_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if _SOURCES_HEADER_RE.match(line.rstrip("\r\n")):
+            sources_idx = idx
+            break
+    if sources_idx is None:
+        raise ValueError(f"Unknown source_id: {source_id}")
+
+    section_end = sources_idx + 1
+    while section_end < len(lines):
+        if _TOP_LEVEL_KEY_RE.match(lines[section_end].rstrip("\r\n")):
+            break
+        section_end += 1
+
+    # Preserve comments/blank lines immediately preceding the next top-level key.
+    items_end = section_end
+    if section_end < len(lines):
+        while items_end > sources_idx + 1:
+            stripped = lines[items_end - 1].strip()
+            if not stripped or stripped.startswith("#"):
+                items_end -= 1
+            else:
+                break
+
+    item_starts: list[int] = []
+    item_indent: int | None = None
+    for idx in range(sources_idx + 1, items_end):
+        match = _LIST_ITEM_RE.match(lines[idx])
+        if match is None:
+            continue
+        indent_len = len(match.group(1))
+        if item_indent is None:
+            item_indent = indent_len
+        if indent_len == item_indent:
+            item_starts.append(idx)
+
+    if not item_starts:
+        raise ValueError(f"Unknown source_id: {source_id}")
+
+    target_span: tuple[int, int] | None = None
+    for pos, start in enumerate(item_starts):
+        next_boundary = item_starts[pos + 1] if pos + 1 < len(item_starts) else items_end
+        block_end = next_boundary
+        # Do not swallow comment lines belonging to the next source item.
+        while block_end > start + 1:
+            prev = lines[block_end - 1].strip()
+            if prev.startswith("#"):
+                block_end -= 1
+            else:
+                break
+        parsed = yaml.safe_load("".join(lines[start:block_end]))
+        if (
+            isinstance(parsed, list)
+            and len(parsed) == 1
+            and isinstance(parsed[0], dict)
+            and parsed[0].get("source_id") == source_id
+        ):
+            target_span = (start, block_end)
+            break
+
+    if target_span is None:
+        raise ValueError(f"Unknown source_id: {source_id}")
+
+    if len(item_starts) == 1:
+        newline = "\r\n" if lines[sources_idx].endswith("\r\n") else "\n"
+        new_lines = [*lines[:sources_idx], f"sources: []{newline}", *lines[items_end:]]
+        return "".join(new_lines)
+
+    remove_start, remove_end = target_span
+    new_lines = [*lines[:remove_start], *lines[remove_end:]]
+    return "".join(new_lines)
+
+
+def remove_source_from_config(
+    *,
+    config_path: Path,
+    source_id: str,
+) -> Path:
+    """Remove source_id from config_path preserving comments, validated and written atomically."""
+    raw_text = config_path.read_text(encoding="utf-8")
+    raw = yaml.safe_load(raw_text)
+    if not isinstance(raw, dict):
+        raise ValueError(f"App config YAML must be a mapping: {config_path}")
+
+    existing_sources = raw.get("sources")
+    found = isinstance(existing_sources, list) and any(
+        isinstance(entry, dict) and entry.get("source_id") == source_id
+        for entry in existing_sources
+    )
+    if not found:
+        raise ValueError(f"Unknown source_id: {source_id}")
+
+    candidate_text = _remove_source_block(raw_text, source_id)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        tmp_cfg = tmp_root / "config.yaml"
+        tmp_cfg.write_text(candidate_text, encoding="utf-8")
+
+        existing_selectors_dir = config_path.parent / "selectors"
+        tmp_selectors_dir = tmp_root / "selectors"
+        if existing_selectors_dir.is_dir():
+            tmp_selectors_dir.mkdir(parents=True, exist_ok=True)
+            for sel_file in existing_selectors_dir.glob("*.yaml"):
+                if sel_file.is_file():
+                    (tmp_selectors_dir / sel_file.name).write_text(
+                        sel_file.read_text(encoding="utf-8"),
+                        encoding="utf-8",
+                    )
+
+        validated = load_app_config(tmp_cfg, environ=_dummy_env_for_yaml(candidate_text))
+        if any(src.source_id == source_id for src in validated.sources):
+            raise ValueError(f"Failed to remove source_id from config: {source_id}")
+
+    _atomic_write_text(config_path, candidate_text)
+    return config_path
+
+
+_LLM_ENV_KEYS: tuple[str, ...] = (
+    "FARAMIR_LLM_BASE_URL",
+    "FARAMIR_LLM_MODEL",
+    "FARAMIR_LLM_API_KEY",
+)
+_ENV_ASSIGN_RE = re.compile(r"^[ \t]*(?:#[ \t]*)?(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=")
+
+
+def _reject_control_chars(value: str, field_name: str) -> None:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{field_name} must not contain newlines or control characters")
+
+
+def _validate_llm_base_url(base_url: str) -> str:
+    cleaned = base_url.strip()
+    _reject_control_chars(cleaned, "FARAMIR_LLM_BASE_URL")
+    if not cleaned:
+        raise ValueError("FARAMIR_LLM_BASE_URL is required")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("FARAMIR_LLM_BASE_URL must be a valid http:// or https:// URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("FARAMIR_LLM_BASE_URL must not embed username or password")
+    return cleaned
+
+
+def _format_dotenv_assignment(key: str, value: str) -> str:
+    escaped = value.replace("'", "\\'")
+    return f"{key}='{escaped}'\n"
+
+
+def _atomic_write_secret_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.tmp"
+    try:
+        with tmp_path.open("w", encoding="utf-8") as handle:
+            handle.write(content)
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        raise
+
+
+def save_llm_env_settings(
+    *,
+    env_path: Path,
+    base_url: str = "",
+    model: str = "",
+    api_key: str | None = None,
+    keep_existing_key: bool = False,
+    clear: bool = False,
+) -> Path:
+    """Atomically update BYOK FARAMIR_LLM_* keys in .env while preserving unrelated entries."""
+    updates: dict[str, str | None]
+    if clear:
+        updates = {key: None for key in _LLM_ENV_KEYS}
+    else:
+        valid_url = _validate_llm_base_url(base_url)
+        valid_model = model.strip()
+        _reject_control_chars(valid_model, "FARAMIR_LLM_MODEL")
+        if not valid_model:
+            raise ValueError("FARAMIR_LLM_MODEL is required")
+        updates = {
+            "FARAMIR_LLM_BASE_URL": valid_url,
+            "FARAMIR_LLM_MODEL": valid_model,
+        }
+        if not keep_existing_key:
+            cleaned_key = (api_key or "").strip()
+            _reject_control_chars(cleaned_key, "FARAMIR_LLM_API_KEY")
+            updates["FARAMIR_LLM_API_KEY"] = cleaned_key if cleaned_key else None
+
+    existing_lines = (
+        env_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        if env_path.is_file()
+        else [
+            "# Faramir local environment (auto-loaded from next to config.yaml)\n",
+        ]
+    )
+
+    seen_keys: set[str] = set()
+    output_lines: list[str] = []
+    for line in existing_lines:
+        match = _ENV_ASSIGN_RE.match(line)
+        if match is None:
+            output_lines.append(line)
+            continue
+        key = match.group(1)
+        if key not in updates:
+            output_lines.append(line)
+            continue
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        new_value = updates[key]
+        if new_value is None:
+            output_lines.append(f"# {key}=\n")
+        else:
+            output_lines.append(_format_dotenv_assignment(key, new_value))
+
+    missing_keys = [key for key in _LLM_ENV_KEYS if key in updates and key not in seen_keys]
+    if missing_keys:
+        if output_lines and not output_lines[-1].endswith("\n"):
+            output_lines[-1] = f"{output_lines[-1]}\n"
+        for key in missing_keys:
+            new_value = updates[key]
+            if new_value is None:
+                output_lines.append(f"# {key}=\n")
+            else:
+                output_lines.append(_format_dotenv_assignment(key, new_value))
+
+    _atomic_write_secret_text(env_path, "".join(output_lines))
+    return env_path
+
+
 def build_mcp_client_config(config_path: Path) -> dict[str, Any]:
     """Build a secret-free MCP client config snippet with Windows .venv shim resolution."""
     exe_name = "faramir.exe" if os.name == "nt" else "faramir"
