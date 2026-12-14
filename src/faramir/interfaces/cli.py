@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 from datetime import UTC, datetime
@@ -7,10 +8,12 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+import yaml
 from pydantic import ValidationError
 
 from faramir.connectors.registry import build_default_registry
 from faramir.domain.enums import ConnectorType, QuarantineStatus, RunStatus
+from faramir.domain.exceptions import FetchError, NeedsPaidApiError, PolicyBlockedError
 from faramir.domain.models import RawDocument, SourceConfig
 from faramir.domain.selectors import SelectorVersionRecord
 from faramir.harness.fixture_runner import (
@@ -22,19 +25,25 @@ from faramir.infrastructure.config import (
     AppConfig,
     load_app_config,
     load_data_contract,
+    load_dotenv_if_present,
     load_selector_config,
     parse_selector_yaml,
 )
 from faramir.infrastructure.db import create_pool, run_migrations
 from faramir.infrastructure.exports import CsvExporter, JsonlExporter
 from faramir.interfaces.bootstrap import (
+    append_source_to_config,
     build_container,
     build_db_container,
+    build_discovery_service,
     build_initial_config_yaml,
+    build_mcp_client_config,
     derive_fixture_base_url,
     discover_fixture_cases,
+    ensure_migrations_applied,
     format_selector_version,
     resolve_default_fixtures_dir,
+    resolve_default_migrations_dir,
     resolve_source_specs,
     run_configured_sources,
     seed_source_selectors,
@@ -43,6 +52,7 @@ from faramir.interfaces.bootstrap import (
 from faramir.interfaces.console import (
     SourceStatusRow,
     is_rich_enabled,
+    render_discovery_preview,
     render_mentions_table,
     render_runs_summary,
     render_status_dashboard,
@@ -85,6 +95,7 @@ def _load_config_or_exit(config_path: Path) -> AppConfig:
     if not config_path.is_file():
         typer.echo(f"Config file not found: {config_path}", err=True)
         raise typer.Exit(code=2)
+    load_dotenv_if_present(config_path)
     try:
         return load_app_config(config_path)
     except (OSError, ValueError, ValidationError) as exc:
@@ -108,6 +119,7 @@ def _resolve_migrate_database_url(config: Path | None, database_url: str | None)
     if candidate.is_file():
         return _load_config_or_exit(candidate).database_url
 
+    load_dotenv_if_present(None)
     env_db = os.environ.get("DATABASE_URL", "").strip()
     if env_db:
         return env_db
@@ -117,6 +129,33 @@ def _resolve_migrate_database_url(config: Path | None, database_url: str | None)
         err=True,
     )
     raise typer.Exit(code=2)
+
+
+def _read_existing_source_ids(config_path: Path) -> tuple[str, ...]:
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return ()
+    if not isinstance(raw, dict):
+        return ()
+    sources = raw.get("sources")
+    if not isinstance(sources, list):
+        return ()
+    ids: list[str] = []
+    for item in sources:
+        if isinstance(item, dict) and isinstance(item.get("source_id"), str):
+            ids.append(item["source_id"])
+    return tuple(ids)
+
+
+_DOTENV_TEMPLATE = (
+    "# Faramir local environment (auto-loaded from next to config.yaml)\n"
+    'DATABASE_URL="postgresql://faramir:faramir@localhost:5432/faramir"\n'
+    "# Optional BYOK LLM for self-healing and static_html selector drafting:\n"
+    "# FARAMIR_LLM_BASE_URL=\n"
+    "# FARAMIR_LLM_MODEL=\n"
+    "# FARAMIR_LLM_API_KEY=\n"
+)
 
 
 def _parse_since_utc(raw_since: str | None) -> datetime | None:
@@ -241,13 +280,137 @@ def init(
         typer.echo(f"Failed to write config: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
 
+    dotenv_path = written_path.resolve().parent / ".env"
+    created_dotenv = False
+    if not non_interactive and not dotenv_path.exists():
+        try:
+            create_dotenv = typer.confirm(
+                f"Create a starter .env template at {dotenv_path}?",
+                default=True,
+            )
+        except typer.Abort:
+            create_dotenv = False
+        if create_dotenv and not dotenv_path.exists():
+            dotenv_path.write_text(_DOTENV_TEMPLATE, encoding="utf-8")
+            created_dotenv = True
+
     typer.echo(f"Wrote starter configuration to {written_path}")
+    if created_dotenv:
+        typer.echo(f"Wrote starter .env template to {dotenv_path}")
     typer.echo("Next steps:")
     typer.echo(
-        '  1. Set DATABASE_URL (e.g. export DATABASE_URL="postgresql://user:pass@localhost:5432/faramir")'
+        f"  1. Set DATABASE_URL in {dotenv_path} (auto-loaded) or your shell environment"
     )
     typer.echo(f"  2. Run: faramir migrate --config {written_path}")
     typer.echo(f"  3. Run: faramir run --config {written_path}")
+
+
+@app.command()
+def add(
+    ctx: typer.Context,
+    url: Annotated[str, typer.Argument(help="Public URL to detect and add to config.yaml.")],
+    config: Annotated[
+        Path,
+        typer.Option("--config", help="Path to Faramir YAML config file."),
+    ] = Path("config.yaml"),
+    source_id: Annotated[
+        str | None,
+        typer.Option("--source-id", help="Explicit source_id slug override."),
+    ] = None,
+    keywords: Annotated[
+        str | None,
+        typer.Option("--keywords", help="Comma-separated watchlist keywords (optional)."),
+    ] = None,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Save discovered source without prompting."),
+    ] = False,
+    no_llm: Annotated[
+        bool,
+        typer.Option("--no-llm", help="Disable optional LLM selector drafting."),
+    ] = False,
+) -> None:
+    """Auto-detect a public source URL, preview 3 rows, and append it to config.yaml."""
+    if not config.is_file():
+        typer.echo(
+            f"Config file not found: {config}. Run 'faramir init' first.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    load_dotenv_if_present(config)
+    existing_ids = _read_existing_source_ids(config)
+    parsed_keywords = tuple(
+        item.strip() for item in (keywords or "").split(",") if item.strip()
+    )
+    rich_enabled = _use_rich(ctx)
+
+    try:
+        with (
+            status_spinner("Discovering public source...", enabled=rich_enabled),
+            build_discovery_service(enable_llm=not no_llm) as discovery,
+        ):
+            preview = discovery.service.discover(
+                url,
+                source_id=source_id,
+                existing_source_ids=existing_ids,
+                keywords=parsed_keywords,
+            )
+    except (PolicyBlockedError, NeedsPaidApiError, FetchError, ValueError) as exc:
+        typer.echo(f"Discovery failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    render_discovery_preview(preview, rich_enabled=rich_enabled)
+
+    selector_yaml_to_save: str | None = preview.custom_selector_yaml
+    if preview.needs_manual_selectors:
+        should_save = yes or typer.confirm(
+            f"Save starter static_html entry and selectors/{preview.source_id}.yaml?",
+            default=False,
+        )
+        if not should_save:
+            typer.echo("Cancelled; config.yaml was not modified.")
+            return
+        registry = build_default_registry()
+        starter_yaml = registry.get_default_selector_path(ConnectorType.STATIC_HTML).read_text(
+            encoding="utf-8"
+        )
+        selector_yaml_to_save = (
+            f"# Starter selectors for {preview.source_id} (customize expressions below)\n"
+            f"{starter_yaml}"
+        )
+    elif not yes:
+        should_save = typer.confirm(
+            f"Add source '{preview.source_id}' ({preview.connector_type.value}) to {config}?",
+            default=True,
+        )
+        if not should_save:
+            typer.echo("Cancelled; config.yaml was not modified.")
+            return
+
+    try:
+        new_source = SourceConfig(
+            source_id=preview.source_id,
+            connector_type=preview.connector_type,
+            base_url=preview.base_url,
+            keywords=parsed_keywords,
+            selector_path=(
+                f"selectors/{preview.source_id}.yaml"
+                if selector_yaml_to_save is not None
+                else None
+            ),
+        )
+        append_source_to_config(
+            config_path=config,
+            source=new_source,
+            custom_selector_yaml=selector_yaml_to_save,
+        )
+    except (OSError, ValueError, ValidationError) as exc:
+        typer.echo(f"Failed to update config: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(f"Added source '{preview.source_id}' ({preview.connector_type.value}) to {config}")
+    typer.echo(f"Next: faramir run --config {config} --source {preview.source_id}")
 
 
 @app.command()
@@ -378,14 +541,15 @@ def migrate(
         typer.Option("--database-url", help="PostgreSQL connection URL override."),
     ] = None,
     migrations_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option("--migrations-dir", help="Directory containing SQL migrations."),
-    ] = Path("migrations"),
+    ] = None,
 ) -> None:
     """Apply pending PostgreSQL SQL migrations idempotently."""
     resolved_db_url = _resolve_migrate_database_url(config, database_url)
-    if not migrations_dir.is_dir():
-        typer.echo(f"Migrations directory not found: {migrations_dir}", err=True)
+    resolved_migrations_dir = resolve_default_migrations_dir(migrations_dir)
+    if not resolved_migrations_dir.is_dir():
+        typer.echo(f"Migrations directory not found: {resolved_migrations_dir}", err=True)
         raise typer.Exit(code=2)
 
     try:
@@ -393,7 +557,7 @@ def migrate(
             status_spinner("Applying database migrations...", enabled=_use_rich(ctx)),
             create_pool(resolved_db_url, min_size=1, max_size=2) as pool,
         ):
-            applied = run_migrations(pool, migrations_dir)
+            applied = run_migrations(pool, resolved_migrations_dir)
     except ValueError as exc:
         typer.echo(f"Migration parameter error: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=2) from exc
@@ -419,6 +583,13 @@ def run(
         str | None,
         typer.Option("--source", help="Run only the specified source_id."),
     ] = None,
+    no_auto_migrate: Annotated[
+        bool,
+        typer.Option(
+            "--no-auto-migrate",
+            help="Skip automatic idempotent SQL migrations before running.",
+        ),
+    ] = False,
 ) -> None:
     """Run configured sources once using the deterministic zero-LLM pipeline."""
     app_config = _load_config_or_exit(config)
@@ -432,6 +603,8 @@ def run(
             status_spinner("Running configured sources...", enabled=rich_enabled),
             build_container(app_config, include_healing=False, enable_llm=False) as container,
         ):
+            if not no_auto_migrate:
+                ensure_migrations_applied(container.pool)
             runs = run_configured_sources(container, source_id=source)
     except Exception as exc:
         typer.echo(f"Run failed: {_sanitize_error(exc)}", err=True)
@@ -808,6 +981,13 @@ def schedule(
         bool,
         typer.Option("--run-on-start", help="Execute one immediate pass before interval loop."),
     ] = False,
+    no_auto_migrate: Annotated[
+        bool,
+        typer.Option(
+            "--no-auto-migrate",
+            help="Skip automatic idempotent SQL migrations before scheduling.",
+        ),
+    ] = False,
 ) -> None:
     """Run the unattended APScheduler loop with /health endpoint (zero-LLM default path)."""
     if health_port is not None and not (1 <= health_port <= 65535):
@@ -815,6 +995,8 @@ def schedule(
 
     app_config = _load_config_or_exit(config)
     with build_container(app_config, include_healing=False, enable_llm=False) as container:
+        if not no_auto_migrate:
+            ensure_migrations_applied(container.pool)
         runner = SourceScheduler(
             container,
             health_host=health_host,
@@ -830,8 +1012,23 @@ def mcp(
         Path,
         typer.Option("--config", help="Path to Faramir YAML config file."),
     ] = Path("config.yaml"),
+    print_config: Annotated[
+        bool,
+        typer.Option(
+            "--print-config",
+            help="Print a secret-free MCP client JSON config snippet and exit.",
+        ),
+    ] = False,
 ) -> None:
     """Run the read-only Faramir MCP server over stdio (requires faramir[mcp])."""
+    if print_config:
+        typer.echo(json.dumps(build_mcp_client_config(config), indent=2))
+        typer.echo(
+            f"Note: Faramir auto-loads .env next to {config.resolve()} at runtime.",
+            err=True,
+        )
+        return
+
     try:
         from faramir.interfaces.mcp_server import run_mcp_stdio
     except ImportError as exc:
@@ -847,3 +1044,7 @@ def mcp(
     except Exception as exc:
         typer.echo(f"MCP server failed: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
+
+
+if __name__ == "__main__":
+    app()
