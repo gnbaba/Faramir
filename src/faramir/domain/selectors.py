@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Mapping
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Any
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 from faramir.domain.enums import (
     ConnectorTier,
@@ -17,6 +18,18 @@ from faramir.domain.enums import (
 from faramir.domain.models import ContentHashStr, SlugStr, UtcDatetime
 
 _VALID_SELECTOR_PREFIXES = frozenset({"css", "xpath", "json"})
+ALLOWED_TRANSFORMS: frozenset[str] = frozenset(
+    {
+        "strip",
+        "to_str",
+        "join_whitespace",
+        "strip_html",
+        "resolve_relative_url",
+        "regex_group",
+        "parse_iso_or_fuzzy_utc",
+        "to_float",
+    }
+)
 _VERSION_HASH_SUFFIX_RE = re.compile(r"\+[0-9a-fA-F]{8}$")
 _SPEC_HASH_RE = re.compile(r"[0-9a-fA-F]{8,}")
 
@@ -81,6 +94,11 @@ class FieldSelector(BaseModel):
 
     @model_validator(mode="after")
     def _validate_regex_transform(self) -> FieldSelector:
+        if self.transform is not None and self.transform not in ALLOWED_TRANSFORMS:
+            allowed = ", ".join(sorted(ALLOWED_TRANSFORMS))
+            raise ValueError(
+                f"Unknown transform {self.transform!r}; allowed transforms: {allowed}"
+            )
         if self.transform != "regex_group":
             return self
         if not self.pattern:
@@ -92,6 +110,20 @@ class FieldSelector(BaseModel):
         return self
 
 
+def _coerce_extra_fields(value: Any) -> Any:
+    if not isinstance(value, Mapping):
+        return value
+    normalized: dict[Any, Any] = {}
+    for key, item in value.items():
+        if isinstance(item, str):
+            normalized[key] = {"expr": (item,)}
+        elif isinstance(item, (list, tuple)):
+            normalized[key] = {"expr": tuple(item)}
+        else:
+            normalized[key] = item
+    return normalized
+
+
 class SelectorConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -100,6 +132,9 @@ class SelectorConfig(BaseModel):
     engine: ParserEngine
     item_selector: PrefixedSelector
     fields: dict[str, FieldSelector] = Field(default_factory=dict)
+    extra_fields: Annotated[
+        dict[str, FieldSelector], BeforeValidator(_coerce_extra_fields)
+    ] = Field(default_factory=dict)
     pagination: PaginationSpec = Field(default_factory=PaginationSpec)
     tier: ConnectorTier = ConnectorTier.API_FEED
 

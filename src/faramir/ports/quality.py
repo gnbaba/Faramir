@@ -10,6 +10,7 @@ from faramir.domain.contracts import (
     VolumeBaseline,
 )
 from faramir.domain.models import RawMention
+from faramir.domain.schemas import ExtractionSchema
 
 
 @runtime_checkable
@@ -23,6 +24,7 @@ class ContractValidator(Protocol):
         baseline: VolumeBaseline,
         *,
         all_not_modified: bool = False,
+        extraction_schema: ExtractionSchema | None = None,
     ) -> ContractReport:
         """Validate raw_mentions against contract and historical baseline.
 

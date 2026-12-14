@@ -33,6 +33,10 @@ from faramir.domain.exceptions import (
     PolicyBlockedError,
     SelectorConfigError,
 )
+from faramir.domain.field_coercion import (
+    coerce_extracted_field,
+    parse_datetime_utc,
+)
 from faramir.domain.healing import (
     FailureReport,
     QuarantinedBatch,
@@ -55,6 +59,17 @@ from faramir.domain.models import (
     to_pg_bigint,
     validate_http_url,
 )
+from faramir.domain.schemas import (
+    CORE_FIELD_ALIASES,
+    CORE_FIELDS,
+    PRESET_SCHEMAS,
+    ExtractionFieldSpec,
+    ExtractionFieldType,
+    ExtractionPreset,
+    ExtractionSchema,
+    resolve_core_field,
+    resolve_extraction_schema,
+)
 from faramir.domain.selectors import (
     FieldSelector,
     PaginationSpec,
@@ -66,6 +81,8 @@ from faramir.domain.selectors import (
 )
 
 __all__ = [
+    "CORE_FIELDS",
+    "CORE_FIELD_ALIASES",
     "AlertSeverity",
     "ConnectorTier",
     "ConnectorType",
@@ -75,6 +92,10 @@ __all__ = [
     "DataContract",
     "DedupeResult",
     "ExpectedFieldType",
+    "ExtractionFieldSpec",
+    "ExtractionFieldType",
+    "ExtractionPreset",
+    "ExtractionSchema",
     "FailureReport",
     "FaramirError",
     "FetchError",
@@ -89,6 +110,7 @@ __all__ = [
     "Mention",
     "NeedsPaidApiError",
     "NormalizeResult",
+    "PRESET_SCHEMAS",
     "PaginationMode",
     "PaginationSpec",
     "ParserEngine",
@@ -111,9 +133,13 @@ __all__ = [
     "VolumeBaseline",
     "VolumeRule",
     "build_versioned_id",
+    "coerce_extracted_field",
     "compute_spec_hash",
     "ensure_utc",
     "from_pg_bigint",
+    "parse_datetime_utc",
+    "resolve_core_field",
+    "resolve_extraction_schema",
     "to_pg_bigint",
     "truncate_utf8",
     "validate_http_url",

@@ -8,6 +8,7 @@ from uuid import UUID
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue
 
 from faramir.domain.enums import ConnectorType, RunStatus
+from faramir.domain.schemas import ExtractionFieldSpec, ExtractionPreset
 
 _U64_MAX = (1 << 64) - 1
 _I64_MIN = -(1 << 63)
@@ -63,6 +64,8 @@ class SourceConfig(BaseModel):
     require_keyword_match: bool = False
     selector_path: str | None = None
     contract_path: str | None = None
+    preset: ExtractionPreset = ExtractionPreset.MENTION
+    fields: tuple[ExtractionFieldSpec, ...] = ()
     extra_params: dict[str, JsonValue] = Field(default_factory=dict)
 
 
@@ -113,6 +116,8 @@ class RawMention(BaseModel):
     title: str | None = None
     body: str | None = None
     rating: float | None = None
+    schema_preset: str = "mention"
+    extra_fields: dict[str, JsonValue] = Field(default_factory=dict)
     raw_meta: dict[str, JsonValue] = Field(default_factory=dict)
 
 
@@ -134,6 +139,8 @@ class Mention(BaseModel):
     simhash: SimHashInt
     near_dup_cluster_id: str | None = None
     selector_version: str = Field(min_length=1)
+    schema_preset: str = "mention"
+    extra_fields: dict[str, JsonValue] = Field(default_factory=dict)
     raw_meta: dict[str, JsonValue] = Field(default_factory=dict)
 
 
