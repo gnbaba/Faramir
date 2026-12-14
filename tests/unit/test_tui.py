@@ -19,7 +19,7 @@ from dotenv import dotenv_values
 from textual.command import CommandPalette
 from textual.containers import Vertical
 from textual.content import Content
-from textual.widgets import Button, DataTable, Footer, Input, Select, Static
+from textual.widgets import Button, DataTable, Footer, Input, Select, SelectionList, Static
 from typer.testing import CliRunner
 
 from faramir.connectors.discovery import DiscoveryPreview
@@ -53,6 +53,7 @@ from faramir.interfaces.bootstrap import (
     save_llm_env_settings,
 )
 from faramir.interfaces.tui.app import FaramirTuiApp
+from faramir.interfaces.tui.compile_modal import CompileStudioModal
 from faramir.interfaces.tui.modals import (
     AddSourceModal,
     ConfirmRemoveModal,
@@ -1387,4 +1388,120 @@ def test_tui_add_source_modal_preset_selector_and_extra_fields_safe_reader(
         assert by_id["books-shop"].preset == ExtractionPreset.PRODUCT
 
     asyncio.run(_run())
+
+
+def test_tui_compile_studio_modal_compile_save_and_80x24_visibility(tmp_path: Path) -> None:
+    config_path, app_config, db_path = _write_sqlite_config(tmp_path)
+    _seed_sample_data(db_path)
+
+    # Seed an extra mention with dynamic extra_fields so column picker discovers them
+    db_url = f"sqlite:///{db_path.as_posix()}"
+    with SqliteDatabase(db_url) as db:
+        run_id = uuid4()
+        SqliteRunRepository(db).create_run(
+            ScrapeRun(
+                run_id=run_id,
+                source_id="books-feed",
+                connector_type=ConnectorType.STATIC_HTML,
+                selector_version="1.0.0+deadbeef",
+                started_at=_NOW,
+                finished_at=_NOW,
+                status=RunStatus.SUCCEEDED,
+            )
+        )
+        SqliteMentionRepository(db).upsert_batch(
+            [
+                Mention(
+                    source_id="books-feed",
+                    external_id="bk-1",
+                    canonical_url="https://books.example.com/1",
+                    published_at=_NOW,
+                    fetched_at=_NOW + timedelta(minutes=1),
+                    title="Dune",
+                    body="Arrakis",
+                    tags=("sci-fi",),
+                    content_hash="c" * 64,
+                    simhash=98765,
+                    selector_version="1.0.0+deadbeef",
+                    schema_preset="product",
+                    extra_fields={"price": 19.99, "availability": "in_stock"},
+                )
+            ],
+            run_id,
+        )
+
+    async def _run() -> None:
+        app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        async with app.run_test(size=(120, 36), notifications=True) as pilot:
+            await pilot.pause()
+
+            # Verify lowercase `c` in Mentions still triggers clear_filters (not Compile)
+            await pilot.press("3")
+            await pilot.pause()
+            search_input = app.query_one("#mentions-search", Input)
+            search_input.value = "sqlite"
+            await pilot.pause()
+            await pilot.press("c")
+            await pilot.pause()
+            assert not isinstance(app.screen, CompileStudioModal)
+            assert search_input.value == ""
+
+            # Press uppercase `C` -> opens CompileStudioModal
+            await pilot.press("C")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, CompileStudioModal)
+
+            sources_list: SelectionList[str] = app.screen.query_one(
+                "#compile-sources-list", SelectionList
+            )
+            columns_list: SelectionList[str] = app.screen.query_one(
+                "#compile-columns-list", SelectionList
+            )
+            source_values = set(sources_list.selected)
+            column_values = set(columns_list.selected)
+            assert {"eng-feed", "books-feed"}.issubset(source_values)
+            assert "extra.price" in column_values
+            assert "extra.availability" in column_values
+
+            # Save a recipe from the modal, then compile
+            app.screen.query_one("#compile-recipe-name", Input).value = "tui-digest"
+            app.screen.query_one("#compile-output-filename", Input).value = "tui-digest.csv"
+            await pilot.click("#btn-compile-save")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (tmp_path / "recipes" / "tui-digest.yaml").is_file()
+
+            await pilot.click("#btn-compile-run")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert not isinstance(app.screen, CompileStudioModal)
+            out_file = tmp_path / "exports" / "tui-digest.csv"
+            assert out_file.is_file()
+            csv_text = out_file.read_text(encoding="utf-8")
+            assert "Dune" in csv_text
+            assert "19.99" in csv_text
+
+            activity_text = str(app.query_one("#activity-log", Static).content)
+            assert "compiled" in activity_text
+            assert "tui-digest.csv" in activity_text
+
+        # Verify pinned footer buttons remain completely visible at 80x24 size
+        compact_app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        async with compact_app.run_test(size=(80, 24), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("C")
+            await compact_app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(compact_app.screen, CompileStudioModal)
+            for btn_id in ("#btn-compile-run", "#btn-compile-save", "#btn-compile-cancel"):
+                btn = compact_app.screen.query_one(btn_id, Button)
+                assert btn.region.width > 0
+                assert btn.region.height > 0
+                assert btn.region.y >= 0
+                assert btn.region.bottom <= 24
+
+    asyncio.run(_run())
+
 

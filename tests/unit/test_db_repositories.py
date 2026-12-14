@@ -1096,3 +1096,52 @@ def test_mention_repo_get_by_key_hit_and_miss() -> None:
     missing = repo.get_by_key("hn-main", "does-not-exist")
     assert missing is None
     assert pool.executed[1].params == ("hn-main", "does-not-exist")
+
+
+def test_postgres_mention_repo_compile_filters_and_extra_field_keys() -> None:
+    until = datetime(2026, 2, 10, 15, 0, tzinfo=UTC)
+    pool = FakePool(results=[[], [("availability",), ("price",)], [("price",)]])
+    repo = PostgresMentionRepository(pool)
+
+    # Empty-sequence guards short-circuit without executing SQL
+    assert repo.list_mentions(source_ids=[]) == ()
+    assert repo.list_mentions(presets=[]) == ()
+    assert repo.list_mentions(tags=[]) == ()
+    assert repo.list_extra_field_keys(source_ids=[]) == ()
+    assert len(pool.executed) == 0
+
+    # Multi-filter SQL generation
+    assert (
+        repo.list_mentions(
+            source_ids=["src-a", "src-b"],
+            presets=["product", "article"],
+            tags=["deals", "books"],
+            until=until,
+            limit=50,
+            offset=5,
+        )
+        == ()
+    )
+    sql_0 = pool.executed[0].sql
+    assert "source_id = ANY(%s)" in sql_0
+    assert "schema_preset = ANY(%s)" in sql_0
+    assert "fetched_at <= %s" in sql_0
+    assert "tags && %s::text[]" in sql_0
+    assert pool.executed[0].params == (
+        ["src-a", "src-b"],
+        ["product", "article"],
+        until,
+        ["deals", "books"],
+        50,
+        5,
+    )
+
+    # list_extra_field_keys global + filtered
+    assert repo.list_extra_field_keys() == ("availability", "price")
+    assert "LATERAL jsonb_object_keys(extra_fields) AS k ORDER BY k ASC" in pool.executed[1].sql
+    assert pool.executed[1].params == ()
+
+    assert repo.list_extra_field_keys(source_ids=["src-a"]) == ("price",)
+    assert "WHERE source_id = ANY(%s) ORDER BY k ASC" in pool.executed[2].sql
+    assert pool.executed[2].params == (["src-a"],)
+

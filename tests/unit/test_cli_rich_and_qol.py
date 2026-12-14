@@ -104,8 +104,12 @@ class _SpyMentionRepo:
         self,
         *,
         source_id: str | None = None,
+        source_ids: Sequence[str] | None = None,
+        presets: Sequence[str] | None = None,
         since: datetime | None = None,
+        until: datetime | None = None,
         tag: str | None = None,
+        tags: Sequence[str] | None = None,
         search: str | None = None,
         limit: int = 10_000,
         offset: int = 0,
@@ -120,6 +124,11 @@ class _SpyMentionRepo:
             }
         )
         return self._mentions[offset : offset + limit]
+
+    def list_extra_field_keys(
+        self, *, source_ids: Sequence[str] | None = None
+    ) -> tuple[str, ...]:
+        return ()
 
     def get_by_key(self, source_id: str, external_id: str) -> Mention | None:
         return next(

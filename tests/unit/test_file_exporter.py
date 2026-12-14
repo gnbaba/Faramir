@@ -7,7 +7,13 @@ from pathlib import Path
 import pytest
 
 from faramir.domain import Mention
-from faramir.infrastructure.exports import CsvExporter, JsonlExporter
+from faramir.infrastructure.exports import (
+    CsvExporter,
+    JsonlExporter,
+    atomic_write_file,
+    format_csv_cell_value,
+    sanitize_csv_cell,
+)
 from faramir.ports import Exporter
 
 EXPECTED_CSV_HEADERS = [
@@ -259,4 +265,22 @@ def test_csv_exporter_extra_fields_columns_collision_lists_and_formula_safety(
     assert row2["in_stock"] == "false"
     assert row2["categories"] == ""
     assert row2["extra_title"] == ""
+    assert b"\r\r\n" not in dest.read_bytes()
+
+
+def test_public_csv_helpers_and_atomic_write_file(tmp_path: Path) -> None:
+    assert sanitize_csv_cell(None) == ""
+    assert sanitize_csv_cell("=SUM(A1)") == "'=SUM(A1)"
+    assert format_csv_cell_value(True) == "true"
+    assert format_csv_cell_value(("a", "b")) == "a|b"
+    assert format_csv_cell_value(datetime(2026, 2, 1, 10, 0, tzinfo=UTC)) == (
+        "2026-02-01T10:00:00+00:00"
+    )
+
+    dest = tmp_path / "nested" / "atomic.txt"
+    written = atomic_write_file(dest, "line1\r\nline2\r\n")
+    assert written == dest
+    assert dest.read_bytes() == b"line1\r\nline2\r\n"
+    assert list(dest.parent.glob("*.tmp")) == []
+
 

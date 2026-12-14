@@ -765,6 +765,9 @@ def test_migrations_dir_resolution_default_migrate_and_write_only_auto_migrate(
         def list_mentions(self, **kwargs: Any) -> tuple[Any, ...]:
             return ()
 
+        def list_extra_field_keys(self, **kwargs: Any) -> tuple[str, ...]:
+            return ()
+
         def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
             return {}
 

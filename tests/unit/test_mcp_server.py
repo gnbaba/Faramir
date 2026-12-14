@@ -94,8 +94,12 @@ class _FakeMentionRepo:
         self,
         *,
         source_id: str | None = None,
+        source_ids: Sequence[str] | None = None,
+        presets: Sequence[str] | None = None,
         since: datetime | None = None,
+        until: datetime | None = None,
         tag: str | None = None,
+        tags: Sequence[str] | None = None,
         search: str | None = None,
         limit: int = 10_000,
         offset: int = 0,
@@ -141,6 +145,11 @@ class _FakeMentionRepo:
         if source_id is not None:
             return {source_id: self._counts[source_id]} if source_id in self._counts else {}
         return dict(self._counts)
+
+    def list_extra_field_keys(
+        self, *, source_ids: Sequence[str] | None = None
+    ) -> tuple[str, ...]:
+        return ()
 
 
 class _FakeRunRepo:

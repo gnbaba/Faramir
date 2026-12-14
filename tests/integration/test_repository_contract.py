@@ -720,3 +720,116 @@ def test_sqlite_multithreaded_concurrent_writes_and_windows_cleanup(tmp_path: Pa
     assert db_path.exists()
     db_path.unlink()
     assert not db_path.exists()
+
+
+def test_mention_repo_compile_filters_and_extra_field_keys(repo_bundle: RepoBundle) -> None:
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    src_a = f"compile-a-{uuid4().hex[:6]}"
+    src_b = f"compile-b-{uuid4().hex[:6]}"
+    src_c = f"compile-c-{uuid4().hex[:6]}"
+    run_id = uuid4()
+    repo_bundle.run_repo.create_run(
+        ScrapeRun(
+            run_id=run_id,
+            source_id=src_a,
+            connector_type=ConnectorType.STATIC_HTML,
+            selector_version="1.0.0+11111111",
+            started_at=now,
+            finished_at=now,
+            status=RunStatus.SUCCEEDED,
+        )
+    )
+    mentions = [
+        Mention(
+            source_id=src_a,
+            external_id="a-1",
+            canonical_url=f"https://example.com/{src_a}/1",
+            fetched_at=now - timedelta(hours=2),
+            published_at=now - timedelta(hours=2),
+            title="Alpha Product",
+            body="Alpha body",
+            tags=("deals", "books"),
+            content_hash="1" * 64,
+            simhash=101,
+            selector_version="1.0.0+11111111",
+            schema_preset="product",
+            extra_fields={"price": 15.0, "sku": "A1"},
+        ),
+        Mention(
+            source_id=src_b,
+            external_id="b-1",
+            canonical_url=f"https://example.com/{src_b}/1",
+            fetched_at=now - timedelta(hours=1),
+            published_at=now - timedelta(hours=1),
+            title="Beta Article",
+            body="Beta body",
+            tags=("engineering",),
+            content_hash="2" * 64,
+            simhash=102,
+            selector_version="1.0.0+11111111",
+            schema_preset="article",
+            extra_fields={"reading_time": 5, "price": 0.0},
+        ),
+        Mention(
+            source_id=src_c,
+            external_id="c-1",
+            canonical_url=f"https://example.com/{src_c}/1",
+            fetched_at=now,
+            published_at=now,
+            title="Gamma Job",
+            body="Gamma body",
+            tags=("hiring",),
+            content_hash="3" * 64,
+            simhash=103,
+            selector_version="1.0.0+11111111",
+            schema_preset="job",
+            extra_fields={"salary": "150k"},
+        ),
+    ]
+    assert repo_bundle.mention_repo.upsert_batch(mentions, run_id) == 3
+
+    # Multi-source source_ids filter + pagination ordering intact
+    page0 = repo_bundle.mention_repo.list_mentions(
+        source_ids=[src_a, src_b, src_c], limit=2, offset=0
+    )
+    page1 = repo_bundle.mention_repo.list_mentions(
+        source_ids=[src_a, src_b, src_c], limit=2, offset=2
+    )
+    assert [m.external_id for m in page0] == ["c-1", "b-1"]
+    assert [m.external_id for m in page1] == ["a-1"]
+
+    # Presets filter
+    by_presets = repo_bundle.mention_repo.list_mentions(
+        source_ids=[src_a, src_b, src_c], presets=["product", "job"]
+    )
+    assert {m.external_id for m in by_presets} == {"a-1", "c-1"}
+
+    # OR tags filter
+    by_tags = repo_bundle.mention_repo.list_mentions(
+        source_ids=[src_a, src_b, src_c], tags=["deals", "hiring"]
+    )
+    assert {m.external_id for m in by_tags} == {"a-1", "c-1"}
+
+    # until filter (inclusive <=)
+    by_until = repo_bundle.mention_repo.list_mentions(
+        source_ids=[src_a, src_b, src_c], until=now - timedelta(hours=1)
+    )
+    assert {m.external_id for m in by_until} == {"a-1", "b-1"}
+
+    with pytest.raises(ValueError, match="Naive datetime"):
+        repo_bundle.mention_repo.list_mentions(until=datetime(2026, 12, 10, 12, 0))
+
+    # Empty-sequence guards must return empty tuple without executing invalid IN () SQL
+    assert repo_bundle.mention_repo.list_mentions(source_ids=[]) == ()
+    assert repo_bundle.mention_repo.list_mentions(presets=[]) == ()
+    assert repo_bundle.mention_repo.list_mentions(tags=[]) == ()
+
+    # list_extra_field_keys: global, filtered by source_ids, and empty guard
+    all_keys = repo_bundle.mention_repo.list_extra_field_keys()
+    assert {"price", "reading_time", "salary", "sku"}.issubset(set(all_keys))
+    ab_keys = repo_bundle.mention_repo.list_extra_field_keys(source_ids=[src_a, src_b])
+    assert ab_keys == ("price", "reading_time", "sku")
+    c_keys = repo_bundle.mention_repo.list_extra_field_keys(source_ids=[src_c])
+    assert c_keys == ("salary",)
+    assert repo_bundle.mention_repo.list_extra_field_keys(source_ids=[]) == ()
+
