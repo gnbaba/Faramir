@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from faramir.domain.enums import LlmErrorCategory
+
 
 class FaramirError(Exception):
     """Base exception for all faramir domain errors."""
@@ -58,3 +60,41 @@ class ContractViolationError(FaramirError):
         super().__init__(
             f"Contract violated for {source_id} with {len(self.violations)} violation(s)"
         )
+
+
+class LlmPermanentError(FaramirError):
+    """Raised on non-retryable LLM provider errors (auth failure, missing/retired model)."""
+
+    def __init__(
+        self,
+        category: LlmErrorCategory,
+        action_hint: str = "",
+        *,
+        status_code: int | None = None,
+        message: str | None = None,
+    ) -> None:
+        self.category = category
+        self.status_code = status_code
+        self.action_hint = action_hint
+        super().__init__(message or action_hint or category.value)
+
+
+class LlmTransientError(FaramirError):
+    """Raised on retryable LLM transport, quota, server, or token-budget errors."""
+
+    def __init__(
+        self,
+        category: LlmErrorCategory,
+        action_hint: str = "",
+        *,
+        status_code: int | None = None,
+        message: str | None = None,
+    ) -> None:
+        self.category = category
+        self.status_code = status_code
+        self.action_hint = action_hint
+        super().__init__(message or action_hint or category.value)
+
+
+class JobCancelledError(FaramirError):
+    """Raised when an operator cancels an active background scrape or heal job."""

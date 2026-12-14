@@ -64,3 +64,15 @@ class ExpectedFieldType(StrEnum):
     DATETIME_UTC = "datetime_utc"
     FLOAT = "float"
     INT = "int"
+
+
+class LlmErrorCategory(StrEnum):
+    AUTH_FAILED = "auth_failed"
+    MODEL_NOT_FOUND = "model_not_found"
+    MODEL_GONE = "model_gone"
+    RATE_LIMITED = "rate_limited"
+    TIMEOUT = "timeout"
+    TOKEN_LIMIT_EXHAUSTED = "token_limit_exhausted"
+    CONNECTION_ERROR = "connection_error"
+    INVALID_RESPONSE = "invalid_response"
+    PROVIDER_ERROR = "provider_error"

@@ -15,5 +15,5 @@ class SelectorRepairer(Protocol):
         report: FailureReport,
         current_spec: SelectorConfig,
     ) -> RepairProposal | None:
-        """Analyze failure report against current_spec and propose a repair, if possible."""
+        """Propose a repair, return None on parse miss, or raise Llm*/JobCancelledError."""
         ...

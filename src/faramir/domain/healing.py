@@ -9,7 +9,7 @@ from faramir.domain.contracts import (
     MAX_RAW_PAYLOAD_BYTES,
     ContractViolation,
 )
-from faramir.domain.enums import QuarantineStatus, SelectorOrigin
+from faramir.domain.enums import LlmErrorCategory, QuarantineStatus, SelectorOrigin
 from faramir.domain.models import SlugStr, UtcDatetime
 from faramir.domain.selectors import SelectorConfig
 
@@ -83,3 +83,22 @@ class RepairProposal(BaseModel):
     proposed_yaml: str = Field(min_length=1)
     rationale: str = Field(min_length=1)
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+class LlmDiagnostic(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    category: LlmErrorCategory
+    action_hint: str = Field(min_length=1)
+    status_code: int | None = None
+    permanent: bool = False
+
+
+class LlmProbeResult(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ok: bool
+    message: str = Field(min_length=1)
+    model_found: bool | None = None
+    status_code: int | None = None
+    category: LlmErrorCategory | None = None
