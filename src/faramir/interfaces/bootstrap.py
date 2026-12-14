@@ -1,27 +1,35 @@
 from __future__ import annotations
 
+import contextlib
+import importlib.resources
 import json
 import logging
 import math
 import os
+import re
+import shutil
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 import httpx
+import yaml
 
+from faramir.connectors.discovery import SelectorDrafter, SourceDiscoveryService
 from faramir.connectors.registry import ConnectorRegistry, build_default_registry
 from faramir.domain.contracts import DataContract
 from faramir.domain.enums import ConnectorType, SelectorOrigin
-from faramir.domain.models import ScrapeRun, SourceConfig
+from faramir.domain.exceptions import SelectorConfigError
+from faramir.domain.models import RawDocument, ScrapeRun, SourceConfig
 from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord, build_versioned_id
 from faramir.harness.fixture_runner import GoldenFixtureRunner
 from faramir.harness.validator import DataContractValidator
-from faramir.healing.loop import SelfHealingEngine
+from faramir.healing.loop import SelfHealingEngine, validate_repair_boundaries
 from faramir.healing.memory import FixtureCaseSpec, SelectorMemoryReplayer
 from faramir.healing.replay import QuarantineReplayer
 from faramir.infrastructure.alerts import LoggingAlertSink, WebhookAlertSink
@@ -41,6 +49,7 @@ from faramir.infrastructure.db import (
     PostgresRunRepository,
     PostgresSelectorRepository,
     create_pool,
+    run_migrations,
 )
 from faramir.infrastructure.http import (
     CompliantHttpFetcher,
@@ -171,6 +180,39 @@ def resolve_default_fixtures_dir(environ: Mapping[str, str] | None = None) -> Pa
     if container_path.is_dir():
         return container_path
     return local_path
+
+
+def resolve_default_migrations_dir(
+    explicit: Path | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve SQL migrations dir from explicit path, env, repo, container, or wheel."""
+    if explicit is not None:
+        return explicit
+    env = os.environ if environ is None else environ
+    configured = env.get("FARAMIR_MIGRATIONS_DIR", "").strip()
+    if configured:
+        return Path(configured)
+    local_path = Path("migrations")
+    if local_path.is_dir():
+        return local_path
+    container_path = Path("/app/migrations")
+    if container_path.is_dir():
+        return container_path
+    resource = importlib.resources.files("faramir").joinpath("migrations")
+    packaged_path = resource if isinstance(resource, Path) else Path(str(resource))
+    if packaged_path.is_dir():
+        return packaged_path
+    return local_path
+
+
+def ensure_migrations_applied(
+    pool: ConnectionPoolLike,
+    migrations_dir: Path | None = None,
+) -> tuple[str, ...]:
+    """Idempotently apply pending SQL migrations using the resolved migrations directory."""
+    return run_migrations(pool, resolve_default_migrations_dir(migrations_dir))
 
 
 def _parse_positive_int_env(env: Mapping[str, str], name: str, default: int) -> int:
@@ -394,6 +436,311 @@ def write_config_safely(yaml_text: str, destination: Path, *, force: bool = Fals
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(yaml_text, encoding="utf-8")
     return destination
+
+
+_ENV_PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_TOP_LEVEL_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+:")
+_SOURCES_HEADER_RE = re.compile(r"^sources:[ \t]*(?:#.*)?$")
+_SOURCES_EMPTY_RE = re.compile(r"^sources:[ \t]*\[\][ \t]*(?:#.*)?$")
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.tmp"
+    try:
+        with tmp_path.open("w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        raise
+
+
+def _dummy_env_for_yaml(yaml_text: str) -> dict[str, str]:
+    dummy: dict[str, str] = {}
+    for var_name in _ENV_PLACEHOLDER_RE.findall(yaml_text):
+        upper = var_name.upper()
+        if var_name == "DATABASE_URL" or "DATABASE" in upper or "DSN" in upper:
+            dummy[var_name] = "postgresql://faramir:faramir@localhost:5432/faramir"
+        elif "URL" in upper or "WEBHOOK" in upper:
+            dummy[var_name] = "https://example.invalid/placeholder"
+        else:
+            dummy[var_name] = "placeholder"
+    return dummy
+
+
+def _splice_source_block(raw_text: str, indented_block: str) -> str:
+    lines = raw_text.splitlines(keepends=True)
+    for idx, line in enumerate(lines):
+        stripped_eol = line.rstrip("\r\n")
+        if _SOURCES_EMPTY_RE.match(stripped_eol):
+            lines[idx] = f"sources:\n{indented_block}"
+            return "".join(lines)
+        if _SOURCES_HEADER_RE.match(stripped_eol):
+            end_idx = idx + 1
+            while end_idx < len(lines):
+                if _TOP_LEVEL_KEY_RE.match(lines[end_idx].rstrip("\r\n")):
+                    break
+                end_idx += 1
+
+            insert_at = end_idx
+            if end_idx < len(lines):
+                while insert_at > idx + 1:
+                    prev_stripped = lines[insert_at - 1].strip()
+                    if not prev_stripped or prev_stripped.startswith("#"):
+                        insert_at -= 1
+                    else:
+                        break
+
+            prefix = "".join(lines[:insert_at])
+            suffix = "".join(lines[insert_at:])
+            if prefix and not prefix.endswith("\n"):
+                prefix += "\n"
+            if suffix and not indented_block.endswith("\n\n") and not suffix.startswith("\n"):
+                return f"{prefix}{indented_block}\n{suffix}"
+            return f"{prefix}{indented_block}{suffix}"
+
+    prefix = raw_text
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    separator = "\n" if prefix.strip() else ""
+    return f"{prefix}{separator}sources:\n{indented_block}"
+
+
+def append_source_to_config(
+    *,
+    config_path: Path,
+    source: SourceConfig,
+    custom_selector_yaml: str | None = None,
+) -> Path:
+    """Append source to config_path preserving comments, validated and written atomically."""
+    raw_text = config_path.read_text(encoding="utf-8")
+    raw = yaml.safe_load(raw_text)
+    if not isinstance(raw, dict):
+        raise ValueError(f"App config YAML must be a mapping: {config_path}")
+
+    existing_sources = raw.get("sources")
+    if isinstance(existing_sources, list):
+        for entry in existing_sources:
+            if isinstance(entry, dict) and entry.get("source_id") == source.source_id:
+                raise ValueError(f"Duplicate source_id in app config: {source.source_id}")
+
+    if custom_selector_yaml is not None:
+        parse_selector_yaml(custom_selector_yaml)
+
+    effective_selector_path = (
+        source.selector_path
+        if source.selector_path is not None
+        else (f"selectors/{source.source_id}.yaml" if custom_selector_yaml is not None else None)
+    )
+    source_dict: dict[str, Any] = {
+        "source_id": source.source_id,
+        "connector_type": source.connector_type.value,
+        "base_url": source.base_url,
+        "keywords": list(source.keywords),
+        "require_keyword_match": source.require_keyword_match,
+    }
+    if effective_selector_path is not None:
+        source_dict["selector_path"] = effective_selector_path
+    if source.contract_path is not None:
+        source_dict["contract_path"] = source.contract_path
+    if source.extra_params:
+        source_dict["extra_params"] = dict(source.extra_params)
+
+    dumped = yaml.safe_dump([source_dict], sort_keys=False, allow_unicode=True)
+    indented_block = (
+        "\n".join(f"  {line}" if line else "" for line in dumped.splitlines()).rstrip("\n") + "\n"
+    )
+    candidate_text = _splice_source_block(raw_text, indented_block)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        tmp_cfg = tmp_root / "config.yaml"
+        tmp_cfg.write_text(candidate_text, encoding="utf-8")
+
+        existing_selectors_dir = config_path.parent / "selectors"
+        tmp_selectors_dir = tmp_root / "selectors"
+        if existing_selectors_dir.is_dir():
+            tmp_selectors_dir.mkdir(parents=True, exist_ok=True)
+            for sel_file in existing_selectors_dir.glob("*.yaml"):
+                if sel_file.is_file():
+                    (tmp_selectors_dir / sel_file.name).write_text(
+                        sel_file.read_text(encoding="utf-8"),
+                        encoding="utf-8",
+                    )
+
+        if custom_selector_yaml is not None:
+            tmp_selectors_dir.mkdir(parents=True, exist_ok=True)
+            (tmp_selectors_dir / f"{source.source_id}.yaml").write_text(
+                custom_selector_yaml,
+                encoding="utf-8",
+            )
+
+        load_app_config(tmp_cfg, environ=_dummy_env_for_yaml(candidate_text))
+
+    if custom_selector_yaml is not None:
+        selector_dest = config_path.parent / "selectors" / f"{source.source_id}.yaml"
+        _atomic_write_text(selector_dest, custom_selector_yaml)
+
+    _atomic_write_text(config_path, candidate_text)
+    return config_path
+
+
+def build_mcp_client_config(config_path: Path) -> dict[str, Any]:
+    """Build a secret-free MCP client config snippet with Windows .venv shim resolution."""
+    exe_name = "faramir.exe" if os.name == "nt" else "faramir"
+    venv_shim = Path(sys.executable).with_name(exe_name)
+    resolved_config = str(config_path.resolve())
+    if venv_shim.is_file():
+        command = str(venv_shim)
+        args = ["mcp", "--config", resolved_config]
+    elif (which_shim := shutil.which("faramir")) is not None:
+        command = which_shim
+        args = ["mcp", "--config", resolved_config]
+    else:
+        command = sys.executable
+        args = ["-m", "faramir.interfaces.cli", "mcp", "--config", resolved_config]
+    return {
+        "mcpServers": {
+            "faramir": {
+                "command": command,
+                "args": args,
+            }
+        }
+    }
+
+
+@dataclass
+class DiscoveryContainer:
+    """Context-managed HTTP-only container for SourceDiscoveryService (zero DB pool)."""
+
+    service: SourceDiscoveryService
+    http_client: httpx.Client
+    llm_client: httpx.Client | None
+    llm_enabled: bool
+    _closed: bool = field(default=False, init=False, repr=False)
+
+    def __enter__(self) -> DiscoveryContainer:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Idempotently close both HTTP and optional LLM clients."""
+        if self._closed:
+            return
+        self._closed = True
+        _close_quietly(self.llm_client, "llm_client")
+        _close_quietly(self.http_client, "http_client")
+
+
+def build_discovery_service(
+    *,
+    user_agent: str = "FaramirBot/0.1",
+    default_rate_limit_seconds: float = 1.0,
+    enable_llm: bool = True,
+    environ: Mapping[str, str] | None = None,
+) -> DiscoveryContainer:
+    """Wire an HTTP-only SourceDiscoveryService with optional boundary-guarded LLM drafting."""
+    http_client: httpx.Client | None = None
+    llm_client: httpx.Client | None = None
+    try:
+        http_client = httpx.Client(timeout=30.0)
+        robots = ProtegoRobotsPolicy(http_client, user_agent=user_agent)
+        rate_limiter = DomainRateLimiter(default_interval_seconds=default_rate_limit_seconds)
+        fetcher = CompliantHttpFetcher(
+            http_client,
+            robots,
+            rate_limiter,
+            http_cache=None,
+            user_agent=user_agent,
+        )
+        registry = build_default_registry()
+        validator = DataContractValidator()
+
+        def _default_spec_loader(
+            connector_type: ConnectorType,
+            source_id: str,
+        ) -> tuple[SelectorConfig, DataContract]:
+            spec, _ = load_selector_config(registry.get_default_selector_path(connector_type))
+            contract = load_data_contract(
+                registry.get_default_contract_path(connector_type),
+                source_id=source_id,
+            )
+            return spec, contract
+
+        selector_drafter: SelectorDrafter | None = None
+        llm_enabled = False
+        if enable_llm:
+            env = os.environ if environ is None else environ
+            llm_base_url = env.get("FARAMIR_LLM_BASE_URL", "").strip()
+            llm_model = env.get("FARAMIR_LLM_MODEL", "").strip()
+            llm_api_key = env.get("FARAMIR_LLM_API_KEY", "").strip() or None
+            if llm_base_url and llm_model:
+                llm_max_tokens = _parse_positive_int_env(env, "FARAMIR_LLM_MAX_TOKENS", 8192)
+                llm_timeout_seconds = _parse_positive_float_env(
+                    env, "FARAMIR_LLM_TIMEOUT_SECONDS", 90.0
+                )
+                llm_reasoning_effort = (
+                    env.get("FARAMIR_LLM_REASONING_EFFORT", "").strip() or None
+                )
+                llm_client = httpx.Client(timeout=llm_timeout_seconds)
+                repairer = OpenAICompatibleRepairer(
+                    base_url=llm_base_url,
+                    model=llm_model,
+                    client=llm_client,
+                    api_key=llm_api_key,
+                    max_tokens=llm_max_tokens,
+                    timeout_seconds=llm_timeout_seconds,
+                    reasoning_effort=llm_reasoning_effort,
+                )
+
+                def _guarded_drafter(
+                    doc: RawDocument,
+                    template_spec: SelectorConfig,
+                ) -> tuple[SelectorConfig, str] | None:
+                    proposal = repairer.draft_static_html_selectors(doc, template_spec)
+                    if proposal is None:
+                        return None
+                    try:
+                        candidate_spec = parse_selector_yaml(proposal.proposed_yaml)
+                    except SelectorConfigError as exc:
+                        logger.warning("Rejected drafted selector YAML: %s", exc)
+                        return None
+                    boundary_err = validate_repair_boundaries(template_spec, candidate_spec)
+                    if boundary_err is not None:
+                        logger.warning("Rejected drafted selector boundary: %s", boundary_err)
+                        return None
+                    return candidate_spec, proposal.proposed_yaml
+
+                selector_drafter = _guarded_drafter
+                llm_enabled = True
+
+        service = SourceDiscoveryService(
+            fetcher=fetcher,
+            registry=registry,
+            validator=validator,
+            default_spec_loader=_default_spec_loader,
+            selector_drafter=selector_drafter,
+        )
+        return DiscoveryContainer(
+            service=service,
+            http_client=http_client,
+            llm_client=llm_client,
+            llm_enabled=llm_enabled,
+        )
+    except Exception:
+        _close_quietly(llm_client, "llm_client")
+        _close_quietly(http_client, "http_client")
+        raise
 
 
 @dataclass

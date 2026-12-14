@@ -13,6 +13,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
+from faramir.connectors.discovery import DiscoveryPreview
 from faramir.domain.models import Mention, ScrapeRun
 from faramir.harness.fixture_runner import FixtureCaseResult
 
@@ -281,3 +282,83 @@ def render_mentions_table(
             escape(mention.canonical_url),
         )
     _resolve_rich_console(console).print(table)
+
+
+def render_discovery_preview(
+    preview: DiscoveryPreview,
+    *,
+    rich_enabled: bool = False,
+    console: Console | None = None,
+    excerpt_length: int = 90,
+) -> None:
+    """Render `faramir add` discovery preview as plain lines or a Rich table."""
+    contract_label = "PASS" if preview.contract_passed else "FAIL"
+    if not rich_enabled:
+        typer.echo(
+            f"Discovered: source_id={preview.source_id} "
+            f"connector={preview.connector_type.value} "
+            f"base_url={preview.base_url} contract={contract_label}"
+        )
+        for note in preview.notes:
+            typer.echo(f"Note: {note}")
+        for violation in preview.contract_violations:
+            typer.echo(f"Violation: {violation}")
+        if not preview.sample_mentions:
+            typer.echo("Sample mentions: none")
+            return
+        for mention in preview.sample_mentions:
+            published = (
+                mention.published_at.strftime("%Y-%m-%d %H:%M UTC")
+                if mention.published_at is not None
+                else "-"
+            )
+            author = mention.author_handle or "-"
+            excerpt = _truncate_excerpt(mention.body or mention.title or "", excerpt_length)
+            url = mention.canonical_url or "-"
+            typer.echo(f"  - {published} | {author} | {excerpt} | {url}")
+        return
+
+    out = _resolve_rich_console(console)
+    badge = (
+        "[bold green]PASS[/bold green]"
+        if preview.contract_passed
+        else "[bold yellow]FAIL[/bold yellow]"
+    )
+    out.print(
+        f"[bold]Discovered:[/bold] {escape(preview.source_id)} "
+        f"({escape(preview.connector_type.value)}) -> {escape(preview.base_url)} "
+        f"[contract={badge}]"
+    )
+    for note in preview.notes:
+        out.print(f"[cyan]Note:[/cyan] {escape(note)}")
+    for violation in preview.contract_violations:
+        out.print(f"[yellow]Violation:[/yellow] {escape(violation)}")
+
+    if not preview.sample_mentions:
+        out.print("No sample mentions extracted.")
+        return
+
+    table = Table(
+        title=f"Discovery Preview: {escape(preview.source_id)}",
+        box=box.ROUNDED,
+    )
+    table.add_column("published_at", overflow="fold")
+    table.add_column("author", overflow="fold")
+    table.add_column("excerpt", overflow="fold")
+    table.add_column("url", overflow="fold")
+    for mention in preview.sample_mentions:
+        published = (
+            mention.published_at.strftime("%Y-%m-%d %H:%M UTC")
+            if mention.published_at is not None
+            else "-"
+        )
+        author = mention.author_handle or "-"
+        excerpt = _truncate_excerpt(mention.body or mention.title or "", excerpt_length)
+        url = mention.canonical_url or "-"
+        table.add_row(
+            escape(published),
+            escape(author),
+            escape(excerpt),
+            escape(url),
+        )
+    out.print(table)
