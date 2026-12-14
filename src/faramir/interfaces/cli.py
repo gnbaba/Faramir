@@ -30,6 +30,7 @@ from faramir.infrastructure.config import (
     parse_selector_yaml,
 )
 from faramir.infrastructure.db import create_pool, run_migrations
+from faramir.infrastructure.db.sqlite import SqliteDatabase, run_sqlite_migrations
 from faramir.infrastructure.exports import CsvExporter, JsonlExporter
 from faramir.interfaces.bootstrap import (
     append_source_to_config,
@@ -42,6 +43,7 @@ from faramir.interfaces.bootstrap import (
     discover_fixture_cases,
     ensure_migrations_applied,
     format_selector_version,
+    is_sqlite_url,
     resolve_default_fixtures_dir,
     resolve_default_migrations_dir,
     resolve_source_specs,
@@ -150,7 +152,8 @@ def _read_existing_source_ids(config_path: Path) -> tuple[str, ...]:
 
 _DOTENV_TEMPLATE = (
     "# Faramir local environment (auto-loaded from next to config.yaml)\n"
-    'DATABASE_URL="postgresql://faramir:faramir@localhost:5432/faramir"\n'
+    "# Local SQLite (faramir.db) is used by default; uncomment to use PostgreSQL 16:\n"
+    '# DATABASE_URL="postgresql://faramir:faramir@localhost:5432/faramir"\n'
     "# Optional BYOK LLM for self-healing and static_html selector drafting:\n"
     "# FARAMIR_LLM_BASE_URL=\n"
     "# FARAMIR_LLM_MODEL=\n"
@@ -227,7 +230,7 @@ def init(
         ),
     ] = None,
 ) -> None:
-    """Generate a validated starter config.yaml using ${DATABASE_URL}."""
+    """Generate a validated starter config.yaml (local SQLite default, optional PostgreSQL)."""
     if output.exists() and not force:
         typer.echo(
             f"Config file already exists: {output} (use --force to overwrite)",
@@ -297,12 +300,16 @@ def init(
     typer.echo(f"Wrote starter configuration to {written_path}")
     if created_dotenv:
         typer.echo(f"Wrote starter .env template to {dotenv_path}")
+    typer.echo("Storage: local SQLite (faramir.db) by default (zero Docker required).")
     typer.echo("Next steps:")
+    typer.echo(f"  1. Add a source:  faramir add <url> --config {written_path}")
+    typer.echo(f"  2. Run a scrape:  faramir run --config {written_path}")
+    typer.echo(f"  3. View status:   faramir status --config {written_path}")
+    typer.echo(f"  4. View mentions: faramir inspect --config {written_path}")
     typer.echo(
-        f"  1. Set DATABASE_URL in {dotenv_path} (auto-loaded) or your shell environment"
+        "  Optional PostgreSQL 16 upgrade: set DATABASE_URL=postgresql://... "
+        f"(or in {dotenv_path}) and run `faramir migrate --config {written_path}`."
     )
-    typer.echo(f"  2. Run: faramir migrate --config {written_path}")
-    typer.echo(f"  3. Run: faramir run --config {written_path}")
 
 
 @app.command()
@@ -425,7 +432,7 @@ def status(
         typer.Option("--source", help="Show status only for the specified source_id."),
     ] = None,
 ) -> None:
-    """Show per-source operational status directly from PostgreSQL."""
+    """Show per-source operational status directly from the configured database."""
     app_config = _load_config_or_exit(config)
     if source is not None:
         matched = next((s for s in app_config.sources if s.source_id == source), None)
@@ -503,7 +510,7 @@ def inspect(
         typer.Option("--limit", help="Maximum number of mentions to display (>= 1)."),
     ] = 20,
 ) -> None:
-    """Inspect persisted mentions directly from PostgreSQL."""
+    """Inspect persisted mentions directly from the configured database."""
     if limit < 1:
         raise typer.BadParameter("Expected --limit to be >= 1.")
     since_utc = _parse_since_utc(since)
@@ -538,26 +545,37 @@ def migrate(
     ] = None,
     database_url: Annotated[
         str | None,
-        typer.Option("--database-url", help="PostgreSQL connection URL override."),
+        typer.Option("--database-url", help="Database URL override (sqlite:/// or postgresql://)."),
     ] = None,
     migrations_dir: Annotated[
         Path | None,
         typer.Option("--migrations-dir", help="Directory containing SQL migrations."),
     ] = None,
 ) -> None:
-    """Apply pending PostgreSQL SQL migrations idempotently."""
+    """Apply pending SQL migrations idempotently for SQLite or PostgreSQL."""
     resolved_db_url = _resolve_migrate_database_url(config, database_url)
-    resolved_migrations_dir = resolve_default_migrations_dir(migrations_dir)
+    sqlite_backend = is_sqlite_url(resolved_db_url)
+    resolved_migrations_dir = resolve_default_migrations_dir(
+        migrations_dir,
+        dialect="sqlite" if sqlite_backend else "postgres",
+    )
     if not resolved_migrations_dir.is_dir():
         typer.echo(f"Migrations directory not found: {resolved_migrations_dir}", err=True)
         raise typer.Exit(code=2)
 
     try:
-        with (
-            status_spinner("Applying database migrations...", enabled=_use_rich(ctx)),
-            create_pool(resolved_db_url, min_size=1, max_size=2) as pool,
-        ):
-            applied = run_migrations(pool, resolved_migrations_dir)
+        if sqlite_backend:
+            with (
+                status_spinner("Applying database migrations...", enabled=_use_rich(ctx)),
+                SqliteDatabase(resolved_db_url) as db,
+            ):
+                applied = run_sqlite_migrations(db, resolved_migrations_dir)
+        else:
+            with (
+                status_spinner("Applying database migrations...", enabled=_use_rich(ctx)),
+                create_pool(resolved_db_url, min_size=1, max_size=2) as pool,
+            ):
+                applied = run_migrations(pool, resolved_migrations_dir)
     except ValueError as exc:
         typer.echo(f"Migration parameter error: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=2) from exc

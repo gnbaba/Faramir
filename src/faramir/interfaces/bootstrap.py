@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 import httpx
@@ -50,6 +50,16 @@ from faramir.infrastructure.db import (
     PostgresSelectorRepository,
     create_pool,
     run_migrations,
+)
+from faramir.infrastructure.db.sqlite import (
+    SqliteCheckpointRepository,
+    SqliteDatabase,
+    SqliteHttpCache,
+    SqliteMentionRepository,
+    SqliteQuarantineRepository,
+    SqliteRunRepository,
+    SqliteSelectorRepository,
+    run_sqlite_migrations,
 )
 from faramir.infrastructure.http import (
     CompliantHttpFetcher,
@@ -182,10 +192,16 @@ def resolve_default_fixtures_dir(environ: Mapping[str, str] | None = None) -> Pa
     return local_path
 
 
+def is_sqlite_url(database_url: str) -> bool:
+    """Return True when database_url selects the local SQLite backend."""
+    return database_url.startswith("sqlite:///")
+
+
 def resolve_default_migrations_dir(
     explicit: Path | None = None,
     *,
     environ: Mapping[str, str] | None = None,
+    dialect: Literal["postgres", "sqlite"] = "postgres",
 ) -> Path:
     """Resolve SQL migrations dir from explicit path, env, repo, container, or wheel."""
     if explicit is not None:
@@ -193,17 +209,25 @@ def resolve_default_migrations_dir(
     env = os.environ if environ is None else environ
     configured = env.get("FARAMIR_MIGRATIONS_DIR", "").strip()
     if configured:
-        return Path(configured)
-    local_path = Path("migrations")
+        env_path = Path(configured)
+        if dialect == "sqlite" and (env_path / "sqlite").is_dir():
+            return env_path / "sqlite"
+        return env_path
+
+    subparts = ("migrations", "sqlite") if dialect == "sqlite" else ("migrations",)
+    local_path = Path(*subparts)
     if local_path.is_dir():
         return local_path
-    container_path = Path("/app/migrations")
+    container_path = Path("/app", *subparts)
     if container_path.is_dir():
         return container_path
-    resource = importlib.resources.files("faramir").joinpath("migrations")
+    resource = importlib.resources.files("faramir").joinpath(*subparts)
     packaged_path = resource if isinstance(resource, Path) else Path(str(resource))
     if packaged_path.is_dir():
         return packaged_path
+    repo_root_path = Path(__file__).resolve().parents[3].joinpath(*subparts)
+    if repo_root_path.is_dir():
+        return repo_root_path
     return local_path
 
 
@@ -212,7 +236,15 @@ def ensure_migrations_applied(
     migrations_dir: Path | None = None,
 ) -> tuple[str, ...]:
     """Idempotently apply pending SQL migrations using the resolved migrations directory."""
-    return run_migrations(pool, resolve_default_migrations_dir(migrations_dir))
+    if isinstance(pool, SqliteDatabase):
+        return run_sqlite_migrations(
+            pool,
+            resolve_default_migrations_dir(migrations_dir, dialect="sqlite"),
+        )
+    return run_migrations(
+        pool,
+        resolve_default_migrations_dir(migrations_dir, dialect="postgres"),
+    )
 
 
 def _parse_positive_int_env(env: Mapping[str, str], name: str, default: int) -> int:
@@ -287,11 +319,23 @@ def build_db_container(config: AppConfig) -> DbReadContainer:
     """Wire a minimal DB-only container without HTTP, fetcher, scheduler, or LLM adapters."""
     pool: ClosablePool | None = None
     try:
-        pool = create_pool(config.database_url, min_size=1, max_size=3)
-        mention_repo = PostgresMentionRepository(pool)
-        run_repo = PostgresRunRepository(pool)
-        selector_repo = PostgresSelectorRepository(pool)
-        quarantine_repo = PostgresQuarantineRepository(pool)
+        mention_repo: MentionRepository
+        run_repo: RunRepository
+        selector_repo: SelectorRepository
+        quarantine_repo: QuarantineRepository
+        if is_sqlite_url(config.database_url):
+            sqlite_db = SqliteDatabase(config.database_url)
+            pool = sqlite_db
+            mention_repo = SqliteMentionRepository(sqlite_db)
+            run_repo = SqliteRunRepository(sqlite_db)
+            selector_repo = SqliteSelectorRepository(sqlite_db)
+            quarantine_repo = SqliteQuarantineRepository(sqlite_db)
+        else:
+            pool = create_pool(config.database_url, min_size=1, max_size=3)
+            mention_repo = PostgresMentionRepository(pool)
+            run_repo = PostgresRunRepository(pool)
+            selector_repo = PostgresSelectorRepository(pool)
+            quarantine_repo = PostgresQuarantineRepository(pool)
         return DbReadContainer(
             config=config,
             pool=pool,
@@ -336,7 +380,7 @@ def build_initial_config_yaml(
     schedule_interval_minutes: int = 360,
     include_webhook_comment: bool = True,
 ) -> str:
-    """Generate clean, annotated starter YAML using ${DATABASE_URL} (zero plaintext secrets)."""
+    """Generate clean, annotated starter YAML defaulting to local SQLite (zero secrets)."""
     if schedule_interval_minutes < 1:
         raise ValueError("schedule_interval_minutes must be >= 1")
 
@@ -348,9 +392,9 @@ def build_initial_config_yaml(
 
     lines: list[str] = [
         "# Faramir configuration (generated by `faramir init`)",
-        "# Set DATABASE_URL in your environment before running migrations or scrapes.",
+        "# Uses local SQLite (faramir.db) by default; set DATABASE_URL for PostgreSQL 16.",
         "",
-        'database_url: "${DATABASE_URL}"',
+        'database_url: "${DATABASE_URL:-sqlite:///faramir.db}"',
         f"schedule_interval_minutes: {schedule_interval_minutes}",
         "",
     ]
@@ -438,7 +482,7 @@ def write_config_safely(yaml_text: str, destination: Path, *, force: bool = Fals
     return destination
 
 
-_ENV_PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_ENV_PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 _TOP_LEVEL_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+:")
 _SOURCES_HEADER_RE = re.compile(r"^sources:[ \t]*(?:#.*)?$")
 _SOURCES_EMPTY_RE = re.compile(r"^sources:[ \t]*\[\][ \t]*(?:#.*)?$")
@@ -460,7 +504,11 @@ def _atomic_write_text(target: Path, content: str) -> None:
 
 def _dummy_env_for_yaml(yaml_text: str) -> dict[str, str]:
     dummy: dict[str, str] = {}
-    for var_name in _ENV_PLACEHOLDER_RE.findall(yaml_text):
+    for match in _ENV_PLACEHOLDER_RE.finditer(yaml_text):
+        var_name = match.group(1)
+        default_value = match.group(2)
+        if default_value is not None:
+            continue
         upper = var_name.upper()
         if var_name == "DATABASE_URL" or "DATABASE" in upper or "DSN" in upper:
             dummy[var_name] = "postgresql://faramir:faramir@localhost:5432/faramir"
@@ -805,19 +853,36 @@ def build_container(
     llm_client: httpx.Client | None = None
 
     try:
-        pool_max_size = max(5, len(config.sources) + 2)
-        pool = create_pool(config.database_url, min_size=1, max_size=pool_max_size)
+        mention_repo: MentionRepository
+        run_repo: RunRepository
+        checkpoint_repo: CheckpointRepository
+        selector_repo: SelectorRepository
+        quarantine_repo: QuarantineRepository
+        http_cache: HttpCache
+        if is_sqlite_url(config.database_url):
+            sqlite_db = SqliteDatabase(config.database_url)
+            pool = sqlite_db
+            mention_repo = SqliteMentionRepository(sqlite_db)
+            run_repo = SqliteRunRepository(sqlite_db)
+            checkpoint_repo = SqliteCheckpointRepository(sqlite_db)
+            selector_repo = SqliteSelectorRepository(sqlite_db)
+            quarantine_repo = SqliteQuarantineRepository(sqlite_db)
+            http_cache = SqliteHttpCache(sqlite_db)
+        else:
+            pool_max_size = max(5, len(config.sources) + 2)
+            pool = create_pool(config.database_url, min_size=1, max_size=pool_max_size)
+            mention_repo = PostgresMentionRepository(pool)
+            run_repo = PostgresRunRepository(pool)
+            checkpoint_repo = PostgresCheckpointRepository(pool)
+            selector_repo = PostgresSelectorRepository(pool)
+            quarantine_repo = PostgresQuarantineRepository(pool)
+            http_cache = PostgresHttpCache(pool)
+
         http_client = httpx.Client(timeout=30.0)
         if config.alert_webhook_url is not None:
             webhook_client = httpx.Client(timeout=10.0)
 
         registry = build_default_registry()
-        mention_repo = PostgresMentionRepository(pool)
-        run_repo = PostgresRunRepository(pool)
-        checkpoint_repo = PostgresCheckpointRepository(pool)
-        selector_repo = PostgresSelectorRepository(pool)
-        quarantine_repo = PostgresQuarantineRepository(pool)
-        http_cache = PostgresHttpCache(pool)
 
         robots = ProtegoRobotsPolicy(http_client, user_agent=config.user_agent)
         rate_limiter = DomainRateLimiter(
