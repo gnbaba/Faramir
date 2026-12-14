@@ -202,29 +202,66 @@ class PostgresMentionRepository:
         self,
         *,
         source_id: str | None = None,
+        source_ids: Sequence[str] | None = None,
+        presets: Sequence[str] | None = None,
         since: datetime | None = None,
+        until: datetime | None = None,
         tag: str | None = None,
+        tags: Sequence[str] | None = None,
         search: str | None = None,
         limit: int = 10_000,
         offset: int = 0,
     ) -> Sequence[Mention]:
-        """Return persisted mentions filtered by optional source, cutoff, tag, and search."""
+        """Return persisted mentions matching optional source, preset, cutoff, tag, and search."""
         if isinstance(limit, bool) or limit < 1:
             raise ValueError("limit must be >= 1")
         if isinstance(offset, bool) or offset < 0:
             raise ValueError("offset must be >= 0")
+
+        since_utc = ensure_utc(since) if since is not None else None
+        until_utc = ensure_utc(until) if until is not None else None
+
+        cleaned_source_ids: list[str] | None = None
+        if source_ids is not None:
+            cleaned_source_ids = list(dict.fromkeys(s.strip() for s in source_ids if s.strip()))
+            if not cleaned_source_ids:
+                return ()
+
+        cleaned_presets: list[str] | None = None
+        if presets is not None:
+            cleaned_presets = list(dict.fromkeys(p.strip() for p in presets if p.strip()))
+            if not cleaned_presets:
+                return ()
+
+        cleaned_tags: list[str] | None = None
+        if tags is not None:
+            cleaned_tags = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
+            if not cleaned_tags:
+                return ()
 
         conditions: list[str] = []
         params: list[Any] = []
         if source_id is not None:
             conditions.append("source_id = %s")
             params.append(source_id)
-        if since is not None:
+        if cleaned_source_ids is not None:
+            conditions.append("source_id = ANY(%s)")
+            params.append(cleaned_source_ids)
+        if cleaned_presets is not None:
+            conditions.append("schema_preset = ANY(%s)")
+            params.append(cleaned_presets)
+        if since_utc is not None:
             conditions.append("fetched_at >= %s")
-            params.append(ensure_utc(since))
+            params.append(since_utc)
+        if until_utc is not None:
+            conditions.append("fetched_at <= %s")
+            params.append(until_utc)
         if tag is not None and tag.strip():
             conditions.append("tags @> ARRAY[%s]::text[]")
             params.append(tag.strip())
+        if cleaned_tags is not None:
+            conditions.append("tags && %s::text[]")
+            params.append(cleaned_tags)
         if search is not None and search.strip():
             pattern = f"%{_escape_like(search.strip())}%"
             conditions.append(
@@ -243,6 +280,30 @@ class PostgresMentionRepository:
             cur.execute(sql, tuple(params))
             rows = cur.fetchall()
         return tuple(_row_to_mention(row) for row in rows)
+
+    def list_extra_field_keys(
+        self,
+        *,
+        source_ids: Sequence[str] | None = None,
+    ) -> tuple[str, ...]:
+        """Return sorted distinct extra_fields keys across all or selected sources."""
+        params: tuple[Any, ...] = ()
+        where_clause = ""
+        if source_ids is not None:
+            cleaned_source_ids = list(dict.fromkeys(s.strip() for s in source_ids if s.strip()))
+            if not cleaned_source_ids:
+                return ()
+            where_clause = " WHERE source_id = ANY(%s)"
+            params = (cleaned_source_ids,)
+
+        sql = (
+            "SELECT DISTINCT k FROM mentions, LATERAL jsonb_object_keys(extra_fields) AS k"
+            f"{where_clause} ORDER BY k ASC"
+        )
+        with self._pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return tuple(str(row[0]) for row in rows if row[0] is not None)
 
     def get_by_key(self, source_id: str, external_id: str) -> Mention | None:
         """Return a single persisted mention by natural key (source_id, external_id)."""
