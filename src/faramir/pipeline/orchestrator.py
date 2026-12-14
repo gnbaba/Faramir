@@ -10,6 +10,12 @@ from faramir.domain import enums as de
 from faramir.domain import exceptions as dx
 from faramir.domain import healing as dh
 from faramir.domain import models as dm
+from faramir.domain.cancellation import CancellationToken
+from faramir.domain.html_cleaner import (
+    clean_html_for_llm,
+    detect_js_rendered_shell,
+    extract_llm_dom_snippet,
+)
 from faramir.domain.selectors import SelectorConfig
 from faramir.pipeline.tagger import matches_source_keywords
 from faramir.ports import processing as proc
@@ -18,6 +24,9 @@ from faramir.ports.connectors import Connector
 from faramir.ports.quality import AlertSink, ContractValidator
 
 _LOGGER = logging.getLogger(__name__)
+_NON_HTML_CONTENT_TOKENS = ("json", "xml", "rss", "atom", "plain")
+_HTML_SNIFF_PREFIXES = ("<!doctype html", "<html", "<head", "<body")
+_JS_SHELL_HINT = "Page appears to be a client-side JS shell with minimal static HTML"
 _ERR_MAP: dict[type[Exception], tuple[de.RunStatus, de.AlertSeverity, str]] = {
     dx.PolicyBlockedError: (
         de.RunStatus.BLOCKED_BY_POLICY, de.AlertSeverity.WARNING, "Policy blocked"
@@ -26,6 +35,37 @@ _ERR_MAP: dict[type[Exception], tuple[de.RunStatus, de.AlertSeverity, str]] = {
         de.RunStatus.NEEDS_PAID_API, de.AlertSeverity.WARNING, "Paid API required"
     ),
 }
+
+
+def _is_html_document(doc: dm.RawDocument) -> bool:
+    ctype = (doc.content_type or "").lower()
+    if "html" in ctype:
+        return True
+    if any(token in ctype for token in _NON_HTML_CONTENT_TOKENS):
+        return False
+    return doc.body.lstrip()[:64].lower().startswith(_HTML_SNIFF_PREFIXES)
+
+
+def _prepare_quarantine_payloads(
+    doc: dm.RawDocument | None,
+    pol: dc.QuarantinePolicy,
+) -> tuple[str | None, bool, str | None, bool]:
+    if doc is None:
+        return None, False, None, False
+    if not _is_html_document(doc):
+        payload, trunc = dh.truncate_utf8(doc.body, pol.max_raw_payload_bytes)
+        snippet = dh.truncate_utf8(doc.body, pol.max_dom_snippet_bytes)[0]
+        return payload, trunc, snippet, False
+
+    is_js_shell = detect_js_rendered_shell(doc.body)
+    cleaned = clean_html_for_llm(doc.body)
+    snippet = extract_llm_dom_snippet(doc.body, max_bytes=pol.max_dom_snippet_bytes)
+    if len(doc.body.encode("utf-8")) <= pol.max_raw_payload_bytes:
+        return doc.body, False, snippet, is_js_shell
+    if len(cleaned.encode("utf-8")) <= pol.max_raw_payload_bytes:
+        return cleaned, False, snippet, is_js_shell
+    payload, trunc = dh.truncate_utf8(cleaned, pol.max_raw_payload_bytes)
+    return payload, trunc, snippet, is_js_shell
 
 
 def _filter_by_checkpoint(
@@ -66,6 +106,7 @@ class PipelineOrchestrator:
     def run_source(
         self, *, source: dm.SourceConfig, connector: Connector,
         selector_config: SelectorConfig, selector_version: str, contract: dc.DataContract,
+        cancel_token: CancellationToken | None = None,
     ) -> dm.ScrapeRun:
         """Execute a full end-to-end ingestion run for source."""
         run = self._run_repo.create_run(dm.ScrapeRun(
@@ -74,8 +115,18 @@ class PipelineOrchestrator:
             started_at=self._clock(),
         ))
         try:
-            return self._run(run, source, connector, selector_config, selector_version, contract)
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            return self._run(
+                run, source, connector, selector_config, selector_version, contract, cancel_token
+            )
+        except dx.JobCancelledError:
+            self._finish_cancelled(run)
+            raise
         except Exception as exc:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                self._finish_cancelled(run)
+                raise dx.JobCancelledError("Cancelled by operator") from exc
             status, sev, label = next(
                 (v for cls, v in _ERR_MAP.items() if isinstance(exc, cls)),
                 (de.RunStatus.FAILED, de.AlertSeverity.CRITICAL, "Pipeline failed"),
@@ -86,9 +137,14 @@ class PipelineOrchestrator:
     def _run(
         self, run: dm.ScrapeRun, source: dm.SourceConfig, connector: Connector,
         selector_config: SelectorConfig, selector_version: str, contract: dc.DataContract,
+        cancel_token: CancellationToken | None = None,
     ) -> dm.ScrapeRun:
         cp = self._checkpoint_repo.get(source.source_id)
-        raw, doc, not_mod, all_304, cursor = self._collect(source, connector, selector_config, cp)
+        raw, doc, not_mod, all_304, cursor = self._collect(
+            source, connector, selector_config, cp, cancel_token
+        )
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         win = contract.volume_rule.window_days
         base = self._run_repo.get_volume_baseline(source.source_id, win)
         report = self._contract_validator.validate(raw, contract, base, all_not_modified=all_304)
@@ -115,10 +171,13 @@ class PipelineOrchestrator:
     def _collect(
         self, source: dm.SourceConfig, connector: Connector,
         selector_config: SelectorConfig, checkpoint: dm.SourceCheckpoint | None,
+        cancel_token: CancellationToken | None = None,
     ) -> tuple[list[dm.RawMention], dm.RawDocument | None, int, bool, str | None]:
         docs, not_mod, first_doc, cursor = 0, 0, None, None
         all_raw: list[dm.RawMention] = []
         for doc in connector.collect(source, selector_config, checkpoint):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             docs += 1
             cursor = doc.next_cursor if doc.next_cursor is not None else cursor
             if doc.not_modified:
@@ -157,20 +216,28 @@ class PipelineOrchestrator:
         all_raw: Sequence[dm.RawMention], not_mod: int,
     ) -> dm.ScrapeRun:
         pol = contract.quarantine_policy
-        body = doc.body if doc else ""
-        payload, trunc = dh.truncate_utf8(body, pol.max_raw_payload_bytes) if doc else (None, False)
-        snippet = dh.truncate_utf8(body, pol.max_dom_snippet_bytes)[0] if doc else None
+        payload, trunc, snippet, is_js_shell = _prepare_quarantine_payloads(doc, pol)
+        violations = report.violations
+        if is_js_shell:
+            violations = (
+                *violations,
+                dc.ContractViolation(
+                    rule_name="js_rendered_shell",
+                    message=_JS_SHELL_HINT,
+                    severity=de.AlertSeverity.WARNING,
+                ),
+            )
         samples = tuple(rm.model_dump(mode="json") for rm in all_raw[: pol.sample_size])
         batch = dh.QuarantinedBatch(
             batch_id=uuid4(), run_id=run.run_id, source_id=source.source_id,
             selector_version=selector_version, item_count=len(all_raw),
-            violations=report.violations, sample_mentions=samples,
+            violations=violations, sample_mentions=samples,
             source_url=doc.url if doc else None, content_type=doc.content_type if doc else None,
             raw_payload=payload, raw_payload_truncated=trunc, dom_snippet=snippet,
             created_at=self._clock(),
         )
         self._quarantine_repo.save_batch(batch)
-        summary = "; ".join(v.message for v in report.violations).strip() or "Contract failed"
+        summary = "; ".join(v.message for v in violations).strip() or "Contract failed"
         finished = run.model_copy(update={
             "status": de.RunStatus.QUARANTINED, "finished_at": self._clock(),
             "items_fetched": len(all_raw), "http_not_modified": not_mod,
@@ -183,6 +250,16 @@ class PipelineOrchestrator:
             summary, run.run_id, {"batch_id": str(batch.batch_id)},
         )
         return finished
+
+    def _finish_cancelled(self, run: dm.ScrapeRun) -> None:
+        finished = run.model_copy(
+            update={
+                "status": de.RunStatus.FAILED,
+                "finished_at": self._clock(),
+                "error_message": "Cancelled by operator",
+            }
+        )
+        self._run_repo.finish_run(finished)
 
     def _finish_error(
         self, run: dm.ScrapeRun, status: de.RunStatus, severity: de.AlertSeverity,

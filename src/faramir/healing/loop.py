@@ -6,9 +6,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
+from faramir.domain.cancellation import CancellationToken
 from faramir.domain.contracts import MAX_DOM_SNIPPET_BYTES, ContractViolation, DataContract
 from faramir.domain.enums import AlertSeverity, ParserEngine, QuarantineStatus, SelectorOrigin
-from faramir.domain.healing import FailureReport, QuarantinedBatch, truncate_utf8
+from faramir.domain.exceptions import LlmPermanentError, LlmTransientError
+from faramir.domain.healing import FailureReport, LlmDiagnostic, QuarantinedBatch, truncate_utf8
+from faramir.domain.html_cleaner import clean_html_for_llm
 from faramir.domain.models import RawDocument, SourceConfig
 from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord, compute_spec_hash
 from faramir.harness.fixture_runner import GoldenFixtureRunner
@@ -44,6 +47,7 @@ class HealOutcome:
     draft_record: SelectorVersionRecord | None = None
     attempts_used: int = 0
     errors: tuple[str, ...] = ()
+    diagnostic: LlmDiagnostic | None = None
 
 
 def validate_repair_boundaries(
@@ -169,8 +173,11 @@ class SelfHealingEngine:
         current_spec_yaml: str,
         contract: DataContract,
         fixture_cases: Sequence[FixtureCaseSpec] = (),
+        cancel_token: CancellationToken | None = None,
     ) -> HealOutcome:
         """Attempt $0 memory replay, then bounded LLM repair gated by golden fixtures."""
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         if batch.source_id != source.source_id:
             raise ValueError(
                 f"Batch source_id {batch.source_id!r} != source.source_id {source.source_id!r}"
@@ -211,6 +218,7 @@ class SelfHealingEngine:
         return self._run_llm_repair_loop(
             batch=batch, doc=doc, parser=parser, source=source, current_spec=current_spec,
             current_spec_hash=current_spec_hash, contract=contract, fixture_cases=fixture_cases,
+            cancel_token=cancel_token,
         )
 
     def _run_llm_repair_loop(
@@ -224,20 +232,56 @@ class SelfHealingEngine:
         current_spec_hash: str,
         contract: DataContract,
         fixture_cases: Sequence[FixtureCaseSpec],
+        cancel_token: CancellationToken | None = None,
     ) -> HealOutcome:
         assert self._repairer is not None
         prior_feedback: list[ContractViolation] = []
         best_draft: tuple[int, SelectorConfig, str, tuple[str, ...]] | None = None
         last_errors: tuple[str, ...] = ()
+        last_diagnostic: LlmDiagnostic | None = None
         attempts_run = 0
-        dom_snippet = batch.dom_snippet or truncate_utf8(doc.body, MAX_DOM_SNIPPET_BYTES)[0]
+        if batch.dom_snippet:
+            dom_snippet = batch.dom_snippet
+        elif "html" in (doc.content_type or "").lower():
+            dom_snippet = clean_html_for_llm(doc.body, max_bytes=MAX_DOM_SNIPPET_BYTES)
+        else:
+            dom_snippet = truncate_utf8(doc.body, MAX_DOM_SNIPPET_BYTES)[0]
 
         for attempt in range(1, self._max_attempts + 1):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             attempts_run = attempt
             report = _build_report(batch, attempt, prior_feedback, dom_snippet)
-            candidate_spec, proposed_yaml, reject = self._request_and_check_proposal(
-                report, current_spec, current_spec_hash
-            )
+            try:
+                candidate_spec, proposed_yaml, reject = self._request_and_check_proposal(
+                    report, current_spec, current_spec_hash
+                )
+            except LlmPermanentError as exc:
+                diag = LlmDiagnostic(
+                    category=exc.category,
+                    action_hint=exc.action_hint,
+                    status_code=exc.status_code,
+                    permanent=True,
+                )
+                return HealOutcome(
+                    status="unhealed",
+                    attempts_used=attempt,
+                    errors=(exc.action_hint,),
+                    diagnostic=diag,
+                )
+            except LlmTransientError as exc:
+                last_diagnostic = LlmDiagnostic(
+                    category=exc.category,
+                    action_hint=exc.action_hint,
+                    status_code=exc.status_code,
+                    permanent=False,
+                )
+                last_errors = (exc.action_hint,)
+                prior_feedback.append(
+                    _feedback_violation(attempt, f"llm_{exc.category.value}", exc.action_hint)
+                )
+                continue
+
             if reject is not None:
                 rule_name, err = reject
                 last_errors = (err,)
@@ -290,7 +334,12 @@ class SelfHealingEngine:
                 status="needs_human_review", draft_record=saved_draft,
                 attempts_used=attempts_run, errors=draft_errors,
             )
-        return HealOutcome(status="unhealed", attempts_used=attempts_run, errors=last_errors)
+        return HealOutcome(
+            status="unhealed",
+            attempts_used=attempts_run,
+            errors=last_errors,
+            diagnostic=last_diagnostic,
+        )
 
     def _request_and_check_proposal(
         self,

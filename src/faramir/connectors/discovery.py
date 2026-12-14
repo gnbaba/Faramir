@@ -12,9 +12,17 @@ import feedparser
 from parsel import Selector
 
 from faramir.connectors.registry import ConnectorRegistry
-from faramir.domain.contracts import DataContract, VolumeBaseline
+from faramir.domain.contracts import MAX_DOM_SNIPPET_BYTES, DataContract, VolumeBaseline
 from faramir.domain.enums import ConnectorType
-from faramir.domain.exceptions import FetchError, NeedsPaidApiError, PolicyBlockedError
+from faramir.domain.exceptions import (
+    FetchError,
+    JobCancelledError,
+    LlmPermanentError,
+    LlmTransientError,
+    NeedsPaidApiError,
+    PolicyBlockedError,
+)
+from faramir.domain.html_cleaner import detect_js_rendered_shell, extract_llm_dom_snippet
 from faramir.domain.models import RawDocument, RawMention, SourceConfig, validate_http_url
 from faramir.domain.selectors import SelectorConfig
 from faramir.ports.fetching import Fetcher
@@ -327,6 +335,12 @@ class SourceDiscoveryService:
         source_id: str,
         keywords: tuple[str, ...],
     ) -> DiscoveryPreview:
+        is_js_shell = detect_js_rendered_shell(doc.body)
+        js_shell_notes: tuple[str, ...] = (
+            ("Page appears to be a client-side JS shell with minimal static HTML.",)
+            if is_js_shell
+            else ()
+        )
         default_spec, _ = self._default_spec_loader(ConnectorType.STATIC_HTML, source_id)
         default_preview, default_count = self._evaluate(
             connector_type=ConnectorType.STATIC_HTML,
@@ -339,7 +353,25 @@ class SourceDiscoveryService:
             return default_preview
 
         if self._selector_drafter is not None:
-            drafted = self._selector_drafter(doc, default_spec)
+            cleaned_body = extract_llm_dom_snippet(doc.body, max_bytes=MAX_DOM_SNIPPET_BYTES)
+            cleaned_doc = doc.model_copy(update={"body": cleaned_body})
+            try:
+                drafted = self._selector_drafter(cleaned_doc, default_spec)
+            except JobCancelledError:
+                raise
+            except (LlmPermanentError, LlmTransientError) as exc:
+                return DiscoveryPreview(
+                    source_id=source_id,
+                    connector_type=ConnectorType.STATIC_HTML,
+                    base_url=doc.url,
+                    sample_mentions=(),
+                    contract_passed=False,
+                    contract_violations=(),
+                    custom_selector_yaml=None,
+                    custom_selector_config=None,
+                    needs_manual_selectors=True,
+                    notes=(*js_shell_notes, exc.action_hint),
+                )
             if drafted is not None:
                 candidate_spec, candidate_yaml = drafted
                 draft_preview, _ = self._evaluate(
@@ -350,7 +382,7 @@ class SourceDiscoveryService:
                     target_doc=doc,
                     selector_override=candidate_spec,
                     custom_selector_yaml=candidate_yaml,
-                    notes=("Drafted static_html selectors using configured LLM.",),
+                    notes=(*js_shell_notes, "Drafted static_html selectors using configured LLM."),
                 )
                 return draft_preview
 
@@ -372,5 +404,5 @@ class SourceDiscoveryService:
             custom_selector_yaml=None,
             custom_selector_config=None,
             needs_manual_selectors=True,
-            notes=(note,),
+            notes=(*js_shell_notes, note),
         )
