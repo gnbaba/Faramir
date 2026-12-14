@@ -16,8 +16,20 @@ import yaml
 from pydantic import ValidationError
 
 from faramir.connectors.registry import build_default_registry
+from faramir.domain.compile import (
+    CompileDedupeMode,
+    CompileFilter,
+    CompileFormat,
+    CompileRecipe,
+    CompileSortOrder,
+)
 from faramir.domain.enums import ConnectorType, QuarantineStatus, RunStatus
-from faramir.domain.exceptions import FetchError, NeedsPaidApiError, PolicyBlockedError
+from faramir.domain.exceptions import (
+    FetchError,
+    NeedsPaidApiError,
+    PolicyBlockedError,
+    RecipeError,
+)
 from faramir.domain.models import RawDocument, SourceConfig
 from faramir.domain.schemas import ExtractionFieldSpec, ExtractionFieldType, ExtractionPreset
 from faramir.domain.selectors import SelectorVersionRecord
@@ -36,7 +48,15 @@ from faramir.infrastructure.config import (
 )
 from faramir.infrastructure.db import create_pool, run_migrations
 from faramir.infrastructure.db.sqlite import SqliteDatabase, run_sqlite_migrations
-from faramir.infrastructure.exports import CsvExporter, JsonlExporter
+from faramir.infrastructure.exports import CsvExporter, JsonlExporter, write_compiled_dataset
+from faramir.infrastructure.recipes import (
+    exports_dir_for_config,
+    list_recipes,
+    load_recipe,
+    recipes_dir_for_config,
+    resolve_recipe_output_path,
+    save_recipe,
+)
 from faramir.interfaces.bootstrap import (
     append_source_to_config,
     build_container,
@@ -67,6 +87,7 @@ from faramir.interfaces.console import (
     status_spinner,
 )
 from faramir.interfaces.scheduler import SourceScheduler
+from faramir.pipeline.compiler import MentionCompiler
 
 app = typer.Typer(name="faramir", no_args_is_help=False)
 
@@ -1135,6 +1156,239 @@ def export(
         raise typer.Exit(code=1) from exc
 
     typer.echo(f"Exported {written} mentions ({normalized_fmt}) to {output}")
+
+
+def _split_multi_flag(values: list[str] | None) -> tuple[str, ...] | None:
+    if values is None:
+        return None
+    parsed: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        for part in raw.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                parsed.append(cleaned)
+    return tuple(parsed)
+
+
+@app.command(name="compile")
+def compile_mentions(
+    config: Annotated[
+        Path,
+        typer.Option("--config", help="Path to Faramir YAML config file."),
+    ] = Path("config.yaml"),
+    recipe: Annotated[
+        str | None,
+        typer.Option("--recipe", help="Load a saved compile recipe slug from recipes/<slug>.yaml."),
+    ] = None,
+    list_recipes_flag: Annotated[
+        bool,
+        typer.Option(
+            "--list-recipes",
+            help="List saved compile recipes offline without opening any DB connection.",
+        ),
+    ] = False,
+    sources: Annotated[
+        list[str] | None,
+        typer.Option("--sources", help="Source IDs to include (comma-separated or repeatable)."),
+    ] = None,
+    preset: Annotated[
+        list[str] | None,
+        typer.Option("--preset", help="Schema presets to include (repeatable or comma-separated)."),
+    ] = None,
+    tag: Annotated[
+        list[str] | None,
+        typer.Option("--tag", help="Tags to match with OR semantics (repeatable)."),
+    ] = None,
+    since: Annotated[
+        str | None,
+        typer.Option("--since", help="Filter mentions with fetched_at >= ISO-8601 timestamp."),
+    ] = None,
+    until: Annotated[
+        str | None,
+        typer.Option("--until", help="Filter mentions with fetched_at <= ISO-8601 timestamp."),
+    ] = None,
+    search: Annotated[
+        str | None,
+        typer.Option("--search", help="Case-insensitive text search over title and body."),
+    ] = None,
+    columns: Annotated[
+        str | None,
+        typer.Option("--columns", help="Comma-separated core or extra.<key> columns."),
+    ] = None,
+    dedupe: Annotated[
+        str | None,
+        typer.Option(
+            "--dedupe",
+            help="Deduplication mode: none, canonical_url, or near_dup_cluster_id.",
+        ),
+    ] = None,
+    sort: Annotated[
+        str | None,
+        typer.Option(
+            "--sort",
+            help="Sort order: published_desc, fetched_desc, or source_asc.",
+        ),
+    ] = None,
+    limit: Annotated[
+        int | None,
+        typer.Option("--limit", help="Maximum compiled rows (1..10000)."),
+    ] = None,
+    fmt: Annotated[
+        str | None,
+        typer.Option("--format", help="Output format: csv, jsonl, markdown, or obsidian."),
+    ] = None,
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", help="Explicit output file path (defaults under exports/)."),
+    ] = None,
+    save_recipe_slug: Annotated[
+        str | None,
+        typer.Option("--save-recipe", help="Save effective settings as recipes/<slug>.yaml."),
+    ] = None,
+) -> None:
+    """Compile multi-source mentions into CSV, JSONL, Markdown, or Obsidian Digest."""
+    recipes_dir = recipes_dir_for_config(config)
+    if list_recipes_flag:
+        saved = list_recipes(recipes_dir)
+        if not saved:
+            typer.echo("No saved compile recipes found.")
+            return
+        for item in saved:
+            src_label = ",".join(item.filters.source_ids) if item.filters.source_ids else "all"
+            col_label = str(len(item.columns)) if item.columns else "default"
+            desc_suffix = f" - {item.description}" if item.description else ""
+            typer.echo(
+                f"{item.name}: format={item.format.value} sources={src_label} "
+                f"columns={col_label} dedupe={item.filters.deduplicate.value} "
+                f"limit={item.filters.limit}{desc_suffix}"
+            )
+        return
+
+    base_recipe: CompileRecipe | None = None
+    if recipe is not None:
+        try:
+            base_recipe = load_recipe(recipes_dir, recipe.strip())
+        except RecipeError as exc:
+            typer.echo(f"Compile failed: {_sanitize_error(exc)}", err=True)
+            raise typer.Exit(code=2) from exc
+
+    base_filter = base_recipe.filters if base_recipe is not None else CompileFilter()
+
+    try:
+        effective_format = (
+            CompileFormat(fmt.strip().lower())
+            if fmt is not None
+            else (base_recipe.format if base_recipe is not None else CompileFormat.CSV)
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(
+            "Expected --format to be 'csv', 'jsonl', 'markdown', or 'obsidian'."
+        ) from exc
+
+    try:
+        effective_dedupe = (
+            CompileDedupeMode(dedupe.strip().lower())
+            if dedupe is not None
+            else base_filter.deduplicate
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(
+            "Expected --dedupe to be 'none', 'canonical_url', or 'near_dup_cluster_id'."
+        ) from exc
+
+    try:
+        effective_sort = (
+            CompileSortOrder(sort.strip().lower())
+            if sort is not None
+            else base_filter.sort_order
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(
+            "Expected --sort to be 'published_desc', 'fetched_desc', or 'source_asc'."
+        ) from exc
+
+    if limit is not None and not (1 <= limit <= 10_000):
+        raise typer.BadParameter("Expected --limit to be between 1 and 10000.")
+
+    since_utc = _parse_since_utc(since) if since is not None else base_filter.since
+    until_utc = _parse_since_utc(until) if until is not None else base_filter.until
+    parsed_sources = _split_multi_flag(sources)
+    parsed_presets = _split_multi_flag(preset)
+    parsed_tags = _split_multi_flag(tag)
+    parsed_columns = (
+        tuple(col.strip() for col in columns.split(",") if col.strip())
+        if columns is not None
+        else (base_recipe.columns if base_recipe is not None else ())
+    )
+
+    recipe_name = (
+        save_recipe_slug.strip()
+        if save_recipe_slug is not None
+        else (base_recipe.name if base_recipe is not None else "adhoc-compile")
+    )
+    # Never persist an arbitrary CLI --output path into a saved recipe.
+    safe_output_filename = (
+        base_recipe.output_filename
+        if (base_recipe is not None and output is None)
+        else None
+    )
+
+    try:
+        effective_recipe = CompileRecipe(
+            name=recipe_name,
+            description=base_recipe.description if base_recipe is not None else "",
+            format=effective_format,
+            columns=parsed_columns,
+            filters=CompileFilter(
+                source_ids=(
+                    parsed_sources if parsed_sources is not None else base_filter.source_ids
+                ),
+                presets=(
+                    parsed_presets if parsed_presets is not None else base_filter.presets
+                ),
+                tags=(parsed_tags if parsed_tags is not None else base_filter.tags),
+                since=since_utc,
+                until=until_utc,
+                search=search if search is not None else base_filter.search,
+                deduplicate=effective_dedupe,
+                sort_order=effective_sort,
+                limit=limit if limit is not None else base_filter.limit,
+            ),
+            output_filename=safe_output_filename,
+        )
+    except ValidationError as exc:
+        typer.echo(f"Invalid compile options: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    app_config = _load_config_or_exit(config)
+    exports_dir = exports_dir_for_config(config)
+    try:
+        destination = (
+            output
+            if output is not None
+            else resolve_recipe_output_path(exports_dir, effective_recipe)
+        )
+        with build_db_container(app_config) as db:
+            compiler = MentionCompiler(db.mention_repo)
+            dataset = compiler.preview(effective_recipe)
+        result = write_compiled_dataset(dataset, effective_recipe, destination)
+        saved_recipe_path: Path | None = None
+        if save_recipe_slug is not None:
+            saved_recipe_path = save_recipe(recipes_dir, effective_recipe)
+    except Exception as exc:
+        typer.echo(f"Compile failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        f"Compiled {result.row_count} row(s) ({result.format.value}, "
+        f"dupes_removed={result.duplicates_removed}) to {result.output_path}"
+    )
+    if saved_recipe_path is not None:
+        typer.echo(f"Saved recipe '{effective_recipe.name}' to {saved_recipe_path}")
+    for warning in result.warnings:
+        typer.echo(f"Warning: {warning}", err=True)
 
 
 @app.command()

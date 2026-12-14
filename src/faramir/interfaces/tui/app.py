@@ -25,6 +25,7 @@ from textual.timer import Timer
 from textual.widgets import Button, DataTable, Footer, Input, Select, Static
 
 from faramir.domain.cancellation import CancellationToken
+from faramir.domain.compile import CompileResult
 from faramir.domain.enums import QuarantineStatus
 from faramir.domain.exceptions import JobCancelledError
 from faramir.domain.healing import QuarantinedBatch
@@ -54,6 +55,7 @@ from faramir.interfaces.bootstrap import (
     seed_source_selectors,
 )
 from faramir.interfaces.tui.commands import FaramirCommandProvider
+from faramir.interfaces.tui.compile_modal import CompileStudioModal
 from faramir.interfaces.tui.formatters import build_reading_content as _build_reading_content
 from faramir.interfaces.tui.modals import (
     AddSourceModal,
@@ -523,6 +525,7 @@ class FaramirTuiApp(App[None]):
         Binding("d", "remove_selected", "Remove"),
         Binding("slash", "focus_search", "Search"),
         Binding("c", "clear_filters", "Clear", show=False),
+        Binding("C", "compile_studio", "Compile"),
         Binding("x", "export_mentions", "Export"),
         Binding("h", "heal_selected", "Heal"),
         Binding("k", "configure_llm", "LLM Key"),
@@ -1555,6 +1558,25 @@ class FaramirTuiApp(App[None]):
             self._append_activity(
                 "ok",
                 f"exported {len(self._current_mentions)} filtered mention(s)",
+            )
+
+    def action_compile_studio(self) -> None:
+        if self._db is None:
+            self._notify_safe("Database connection is not open.", severity="error")
+            return
+        modal = CompileStudioModal(
+            mention_repo=self._db.mention_repo,
+            config_path=self._config_path,
+            configured_source_ids=tuple(src.source_id for src in self._config.sources),
+        )
+        self.push_screen(modal, callback=self._on_compile_dismissed)
+
+    def _on_compile_dismissed(self, result: CompileResult | None) -> None:
+        if result is not None:
+            self._append_activity(
+                "ok",
+                f"compiled {result.row_count} row(s) ({result.format.value}) "
+                f"-> {result.output_path}",
             )
 
     def action_run_selected(self) -> None:

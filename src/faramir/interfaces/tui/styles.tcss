@@ -341,9 +341,10 @@ CommandPalette .command-palette--highlight {
     text-style: bold;
 }
 
-/* Modals (Add Site, Export, Confirm Remove, BYOK LLM Settings) */
+/* Modals (Add Site, Export, Compile Studio, Confirm Remove, BYOK LLM Settings) */
 AddSourceModal,
 ExportMentionsModal,
+CompileStudioModal,
 ConfirmRemoveModal,
 LlmSettingsModal {
     align: center middle;
@@ -482,4 +483,66 @@ Button.btn-danger:hover {
 Button:disabled {
     background: #242536;
     color: #6c7086;
+}
+
+/* Compile Studio Modal (compact & pinned footer safe for 80x24 terminals) */
+.compile-modal-card {
+    width: 84;
+    max-width: 94%;
+    height: 92%;
+    max-height: 94%;
+    padding: 0 1;
+}
+
+#compile-form-scroll {
+    height: 1fr;
+    width: 1fr;
+    background: #181825;
+}
+
+.compile-label {
+    color: #a6adc8;
+    height: 1;
+    margin-top: 0;
+}
+
+.compile-selection-list {
+    height: 5;
+    max-height: 6;
+    background: #1e1e2e;
+    border: round #45475a;
+    margin-bottom: 1;
+}
+
+.compile-selection-list:focus {
+    border: round #a6e3a1;
+}
+
+.compile-select-row {
+    height: auto;
+    width: 1fr;
+    margin-bottom: 1;
+}
+
+.compile-select {
+    width: 1fr;
+}
+
+.compile-input-row {
+    height: auto;
+    width: 1fr;
+}
+
+.compile-input {
+    width: 1fr;
+}
+
+#compile-preview-status {
+    height: 1;
+    color: #a6e3a1;
+    margin-top: 0;
+}
+
+#compile-actions {
+    margin-top: 0;
 }
