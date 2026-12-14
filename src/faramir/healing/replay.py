@@ -8,6 +8,7 @@ from faramir.domain.contracts import DataContract, VolumeBaseline
 from faramir.domain.enums import QuarantineStatus
 from faramir.domain.healing import QuarantinedBatch
 from faramir.domain.models import DedupeResult, Mention, SourceConfig
+from faramir.domain.schemas import resolve_extraction_schema
 from faramir.domain.selectors import SelectorConfig
 from faramir.healing.memory import build_quarantine_document
 from faramir.ports.connectors import Parser
@@ -123,7 +124,12 @@ class QuarantineReplayer:
             run_count=0,
             median_items=0.0,
         )
-        report = self._validator.validate(raw_mentions, contract, baseline)
+        report = self._validator.validate(
+            raw_mentions,
+            contract,
+            baseline,
+            extraction_schema=resolve_extraction_schema(source),
+        )
         if not report.passed:
             return _rejected_outcome("contract_failed", items_parsed=len(raw_mentions))
 

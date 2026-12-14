@@ -10,6 +10,7 @@ from typing import Any
 
 from faramir.domain.contracts import DataContract, VolumeBaseline
 from faramir.domain.models import RawDocument, RawMention, SourceConfig
+from faramir.domain.schemas import resolve_extraction_schema
 from faramir.domain.selectors import SelectorConfig
 from faramir.harness.validator import DataContractValidator
 from faramir.ports.connectors import Parser
@@ -214,7 +215,12 @@ class GoldenFixtureRunner:
             run_count=0,
             median_items=0.0,
         )
-        contract_report = self._validator.validate(parsed, contract, baseline)
+        contract_report = self._validator.validate(
+            parsed,
+            contract,
+            baseline,
+            extraction_schema=resolve_extraction_schema(source),
+        )
         contract_errors = [f"contract: {v.message}" for v in contract_report.violations]
         contract_passed = contract_report.passed
 

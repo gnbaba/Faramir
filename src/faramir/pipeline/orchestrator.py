@@ -16,6 +16,7 @@ from faramir.domain.html_cleaner import (
     detect_js_rendered_shell,
     extract_llm_dom_snippet,
 )
+from faramir.domain.schemas import resolve_extraction_schema
 from faramir.domain.selectors import SelectorConfig
 from faramir.pipeline.tagger import matches_source_keywords
 from faramir.ports import processing as proc
@@ -147,7 +148,13 @@ class PipelineOrchestrator:
             cancel_token.raise_if_cancelled()
         win = contract.volume_rule.window_days
         base = self._run_repo.get_volume_baseline(source.source_id, win)
-        report = self._contract_validator.validate(raw, contract, base, all_not_modified=all_304)
+        report = self._contract_validator.validate(
+            raw,
+            contract,
+            base,
+            all_not_modified=all_304,
+            extraction_schema=resolve_extraction_schema(source),
+        )
         if not report.passed:
             return self._quarantine(
                 run, source, selector_version, contract, report, doc, raw, not_mod

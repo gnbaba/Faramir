@@ -11,9 +11,17 @@ from faramir.connectors.transforms import (
     as_optional_str,
     coerce_float,
     parse_datetime_utc,
+    strip_html,
 )
 from faramir.domain.enums import PaginationMode
+from faramir.domain.field_coercion import coerce_extracted_field
 from faramir.domain.models import RawDocument, RawMention, SourceConfig, validate_http_url
+from faramir.domain.schemas import (
+    ExtractionFieldType,
+    ExtractionPreset,
+    resolve_core_field,
+    resolve_extraction_schema,
+)
 from faramir.domain.selectors import FieldSelector, SelectorConfig
 
 _HTML_PREFIXES = frozenset({"css", "xpath"})
@@ -140,14 +148,95 @@ def extract_next_page_url(doc: RawDocument, selector_config: SelectorConfig) -> 
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
 
 
+def _needs_html_strip(expr: str, raw: str) -> bool:
+    parsed = _split_html_selector(expr)
+    if parsed is None or parsed[0] != "css":
+        return False
+    query = parsed[1]
+    if "::text" in query or "::attr(" in query:
+        return False
+    return "<" in raw and ">" in raw
+
+
+def _clean_html_candidate(expr: str, raw: str, transform: str | None) -> str | None:
+    if transform != "strip_html" and _needs_html_strip(expr, raw):
+        return strip_html(raw)
+    return raw
+
+
+def extract_extra_field_from_node(
+    node: Selector,
+    field_selector: FieldSelector,
+    field_type: ExtractionFieldType,
+    *,
+    base_url: str | None = None,
+) -> str | float | bool | list[str] | None:
+    """Extract, clean, transform, and coerce one extra_fields value across fallback selectors."""
+    for expr in field_selector.expr:
+        raw_values = extract_values(node, expr)
+        if not raw_values:
+            continue
+        if field_type == ExtractionFieldType.LIST and field_selector.transform is None:
+            cleaned_values = [
+                cleaned
+                for raw in raw_values
+                if raw.strip()
+                and (cleaned := _clean_html_candidate(expr, raw, None)) is not None
+                and cleaned.strip()
+            ]
+            if not cleaned_values:
+                continue
+            raw_input: Any = cleaned_values if len(cleaned_values) > 1 else cleaned_values[0]
+            coerced = coerce_extracted_field(raw_input, field_type, base_url=base_url)
+            if coerced is not None:
+                return coerced
+            continue
+
+        if field_selector.transform == "join_whitespace":
+            transform = field_selector.transform
+            cleaned_parts = [
+                cleaned
+                for v in raw_values
+                if v.strip()
+                and (cleaned := _clean_html_candidate(expr, v, transform)) is not None
+                and cleaned.strip()
+            ]
+            candidate: str | None = " ".join(cleaned_parts) or None
+        else:
+            raw_first = next((v for v in raw_values if v.strip()), None)
+            candidate = (
+                _clean_html_candidate(expr, raw_first, field_selector.transform)
+                if raw_first is not None
+                else None
+            )
+        if candidate is None:
+            continue
+        out = apply_transform(
+            candidate,
+            field_selector.transform,
+            pattern=field_selector.pattern,
+            base_url=base_url,
+        )
+        coerced = coerce_extracted_field(out, field_type, base_url=base_url)
+        if coerced is not None:
+            return coerced
+    return None
+
+
 def _extract_field(
     node: Selector,
     selector_config: SelectorConfig,
     field_name: str,
     *,
     base_url: str,
+    aliases: tuple[str, ...] = (),
 ) -> Any:
     field_selector = selector_config.fields.get(field_name)
+    if field_selector is None:
+        for alias in aliases:
+            field_selector = selector_config.fields.get(alias)
+            if field_selector is not None:
+                break
     if field_selector is None:
         return None
     return extract_field_from_node(node, field_selector, base_url=base_url)
@@ -172,8 +261,36 @@ class StaticHtmlParser:
         if not nodes:
             return ()
 
+        schema = resolve_extraction_schema(source)
+        field_types = {spec.name: spec.field_type for spec in schema.fields}
+        is_typed_schema = schema.preset != ExtractionPreset.MENTION
+
         mentions: list[RawMention] = []
         for node in nodes:
+            raw_url = _extract_field(
+                node, selector_config, "canonical_url", base_url=doc.url, aliases=("url",)
+            )
+            canonical_url: str | None
+            if is_typed_schema:
+                coerced_url = coerce_extracted_field(
+                    raw_url, ExtractionFieldType.URL, base_url=doc.url
+                )
+                canonical_url = coerced_url if isinstance(coerced_url, str) else None
+            else:
+                canonical_url = as_optional_str(raw_url)
+
+            extra_fields: dict[str, Any] = {}
+            for extra_name, extra_selector in selector_config.extra_fields.items():
+                if resolve_core_field(extra_name) is not None:
+                    continue
+                extra_type = field_types.get(extra_name, ExtractionFieldType.STRING)
+                extra_fields[extra_name] = extract_extra_field_from_node(
+                    node,
+                    extra_selector,
+                    extra_type,
+                    base_url=doc.url,
+                )
+
             mentions.append(
                 RawMention(
                     source_id=source.source_id,
@@ -182,17 +299,27 @@ class StaticHtmlParser:
                     external_id=as_optional_str(
                         _extract_field(node, selector_config, "external_id", base_url=doc.url)
                     ),
-                    canonical_url=as_optional_str(
-                        _extract_field(node, selector_config, "canonical_url", base_url=doc.url)
-                    ),
+                    canonical_url=canonical_url,
                     thread_id=as_optional_str(
                         _extract_field(node, selector_config, "thread_id", base_url=doc.url)
                     ),
                     author_handle=as_optional_str(
-                        _extract_field(node, selector_config, "author_handle", base_url=doc.url)
+                        _extract_field(
+                            node,
+                            selector_config,
+                            "author_handle",
+                            base_url=doc.url,
+                            aliases=("author",),
+                        )
                     ),
                     published_at=parse_datetime_utc(
-                        _extract_field(node, selector_config, "published_at", base_url=doc.url)
+                        _extract_field(
+                            node,
+                            selector_config,
+                            "published_at",
+                            base_url=doc.url,
+                            aliases=("posted_at",),
+                        )
                     ),
                     title=as_optional_str(
                         _extract_field(node, selector_config, "title", base_url=doc.url)
@@ -203,6 +330,8 @@ class StaticHtmlParser:
                     rating=coerce_float(
                         _extract_field(node, selector_config, "rating", base_url=doc.url)
                     ),
+                    schema_preset=schema.preset.value,
+                    extra_fields=extra_fields,
                 )
             )
         return tuple(mentions)

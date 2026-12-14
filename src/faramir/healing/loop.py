@@ -13,6 +13,7 @@ from faramir.domain.exceptions import LlmPermanentError, LlmTransientError
 from faramir.domain.healing import FailureReport, LlmDiagnostic, QuarantinedBatch, truncate_utf8
 from faramir.domain.html_cleaner import clean_html_for_llm
 from faramir.domain.models import RawDocument, SourceConfig
+from faramir.domain.schemas import ExtractionSchema, resolve_extraction_schema
 from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord, compute_spec_hash
 from faramir.harness.fixture_runner import GoldenFixtureRunner
 from faramir.healing.memory import (
@@ -84,7 +85,11 @@ def validate_repair_boundaries(
         if violated:
             return message
 
-    for field_name, field_sel in candidate_spec.fields.items():
+    all_field_selectors = (
+        *((name, sel) for name, sel in candidate_spec.fields.items()),
+        *((f"extra_fields.{name}", sel) for name, sel in candidate_spec.extra_fields.items()),
+    )
+    for field_name, field_sel in all_field_selectors:
         pattern = field_sel.pattern
         if pattern is None:
             continue
@@ -235,6 +240,7 @@ class SelfHealingEngine:
         cancel_token: CancellationToken | None = None,
     ) -> HealOutcome:
         assert self._repairer is not None
+        extraction_schema = resolve_extraction_schema(source)
         prior_feedback: list[ContractViolation] = []
         best_draft: tuple[int, SelectorConfig, str, tuple[str, ...]] | None = None
         last_errors: tuple[str, ...] = ()
@@ -254,7 +260,10 @@ class SelfHealingEngine:
             report = _build_report(batch, attempt, prior_feedback, dom_snippet)
             try:
                 candidate_spec, proposed_yaml, reject = self._request_and_check_proposal(
-                    report, current_spec, current_spec_hash
+                    report,
+                    current_spec,
+                    current_spec_hash,
+                    extraction_schema=extraction_schema,
                 )
             except LlmPermanentError as exc:
                 diag = LlmDiagnostic(
@@ -346,9 +355,15 @@ class SelfHealingEngine:
         report: FailureReport,
         current_spec: SelectorConfig,
         current_spec_hash: str,
+        *,
+        extraction_schema: ExtractionSchema | None = None,
     ) -> tuple[SelectorConfig | None, str | None, tuple[str, str] | None]:
         assert self._repairer is not None
-        proposal = self._repairer.propose_repair(report, current_spec)
+        proposal = self._repairer.propose_repair(
+            report,
+            current_spec,
+            extraction_schema=extraction_schema,
+        )
         if proposal is None:
             return None, None, ("repairer_no_proposal", "Repairer returned no proposal")
         try:

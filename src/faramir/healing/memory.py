@@ -8,6 +8,7 @@ from faramir.domain.contracts import DataContract, VolumeBaseline
 from faramir.domain.enums import SelectorOrigin
 from faramir.domain.healing import QuarantinedBatch
 from faramir.domain.models import RawDocument, SourceConfig, validate_http_url
+from faramir.domain.schemas import resolve_extraction_schema
 from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord
 from faramir.harness.fixture_runner import GoldenFixtureRunner
 from faramir.ports.connectors import Parser
@@ -62,7 +63,12 @@ def verify_candidate_spec(
         run_count=0,
         median_items=0.0,
     )
-    report = validator.validate(parsed, contract, baseline)
+    report = validator.validate(
+        parsed,
+        contract,
+        baseline,
+        extraction_schema=resolve_extraction_schema(source),
+    )
     quarantine_passed = report.passed
     errors = [f"quarantine: {violation.message}" for violation in report.violations]
 

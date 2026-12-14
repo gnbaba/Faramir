@@ -5,7 +5,7 @@ import json
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urljoin, urlsplit
 
 import feedparser
@@ -24,6 +24,12 @@ from faramir.domain.exceptions import (
 )
 from faramir.domain.html_cleaner import detect_js_rendered_shell, extract_llm_dom_snippet
 from faramir.domain.models import RawDocument, RawMention, SourceConfig, validate_http_url
+from faramir.domain.schemas import (
+    ExtractionFieldSpec,
+    ExtractionPreset,
+    ExtractionSchema,
+    resolve_extraction_schema,
+)
 from faramir.domain.selectors import SelectorConfig
 from faramir.ports.fetching import Fetcher
 from faramir.ports.quality import ContractValidator
@@ -34,7 +40,17 @@ _MAX_PREVIEW_ITEMS = 3
 _MAX_SLUG_LEN = 64
 
 DefaultSpecLoader = Callable[[ConnectorType, str], tuple[SelectorConfig, DataContract]]
-SelectorDrafter = Callable[[RawDocument, SelectorConfig], tuple[SelectorConfig, str] | None]
+
+
+class SelectorDrafter(Protocol):
+    """Callable drafting static_html selectors for a cleaned document and optional schema."""
+
+    def __call__(
+        self,
+        doc: RawDocument,
+        template_spec: SelectorConfig,
+        extraction_schema: ExtractionSchema | None = None,
+    ) -> tuple[SelectorConfig, str] | None: ...
 
 
 @dataclass(frozen=True)
@@ -51,6 +67,8 @@ class DiscoveryPreview:
     custom_selector_config: SelectorConfig | None = None
     needs_manual_selectors: bool = False
     notes: tuple[str, ...] = ()
+    preset: ExtractionPreset = ExtractionPreset.MENTION
+    fields: tuple[ExtractionFieldSpec, ...] = ()
 
 
 def slugify_source_id(url: str, existing_ids: Collection[str] = ()) -> str:
@@ -175,11 +193,14 @@ class SourceDiscoveryService:
         source_id: str | None = None,
         existing_source_ids: Collection[str] = (),
         keywords: Sequence[str] = (),
+        preset: ExtractionPreset = ExtractionPreset.MENTION,
+        fields: Sequence[ExtractionFieldSpec] = (),
     ) -> DiscoveryPreview:
         """Fetch url with compliance checks, detect connector type, and preview up to 3 rows."""
         _validate_discovery_url(url)
         resolved_id = source_id or slugify_source_id(url, existing_source_ids)
         cleaned_keywords = tuple(kw.strip() for kw in keywords if kw.strip())
+        cleaned_fields = tuple(fields)
 
         doc = self._fetcher.fetch(url)
 
@@ -194,6 +215,8 @@ class SourceDiscoveryService:
                 base_url=doc.url,
                 keywords=cleaned_keywords,
                 target_doc=doc,
+                preset=preset,
+                fields=cleaned_fields,
             )
             return preview
 
@@ -205,6 +228,8 @@ class SourceDiscoveryService:
                 base_url=doc.url,
                 keywords=cleaned_keywords,
                 target_doc=doc,
+                preset=preset,
+                fields=cleaned_fields,
             )
             return preview
 
@@ -213,6 +238,8 @@ class SourceDiscoveryService:
             doc=doc,
             source_id=resolved_id,
             keywords=cleaned_keywords,
+            preset=preset,
+            fields=cleaned_fields,
         )
         if discourse_preview is not None:
             return discourse_preview
@@ -222,6 +249,8 @@ class SourceDiscoveryService:
             doc=doc,
             source_id=resolved_id,
             keywords=cleaned_keywords,
+            preset=preset,
+            fields=cleaned_fields,
         )
         if alt_preview is not None:
             return alt_preview
@@ -231,6 +260,8 @@ class SourceDiscoveryService:
             doc=doc,
             source_id=resolved_id,
             keywords=cleaned_keywords,
+            preset=preset,
+            fields=cleaned_fields,
         )
 
     def _evaluate(
@@ -244,6 +275,8 @@ class SourceDiscoveryService:
         selector_override: SelectorConfig | None = None,
         custom_selector_yaml: str | None = None,
         notes: tuple[str, ...] = (),
+        preset: ExtractionPreset = ExtractionPreset.MENTION,
+        fields: tuple[ExtractionFieldSpec, ...] = (),
     ) -> tuple[DiscoveryPreview, int]:
         default_spec, contract = self._default_spec_loader(connector_type, source_id)
         spec = selector_override if selector_override is not None else default_spec
@@ -252,14 +285,22 @@ class SourceDiscoveryService:
             connector_type=connector_type,
             base_url=base_url,
             keywords=keywords,
+            preset=preset,
+            fields=fields,
         )
+        extraction_schema = resolve_extraction_schema(source_cfg)
         parser = self._registry.create(connector_type, self._fetcher).parser
         parsed = tuple(parser.parse(target_doc, source_cfg, spec))
         baseline = VolumeBaseline(
             source_id=source_id,
             window_days=contract.volume_rule.window_days,
         )
-        report = self._validator.validate(parsed, contract, baseline)
+        report = self._validator.validate(
+            parsed,
+            contract,
+            baseline,
+            extraction_schema=extraction_schema,
+        )
         preview = DiscoveryPreview(
             source_id=source_id,
             connector_type=connector_type,
@@ -271,6 +312,8 @@ class SourceDiscoveryService:
             custom_selector_config=selector_override if custom_selector_yaml is not None else None,
             needs_manual_selectors=False,
             notes=notes,
+            preset=preset,
+            fields=fields,
         )
         return preview, len(parsed)
 
@@ -280,6 +323,8 @@ class SourceDiscoveryService:
         doc: RawDocument,
         source_id: str,
         keywords: tuple[str, ...],
+        preset: ExtractionPreset = ExtractionPreset.MENTION,
+        fields: tuple[ExtractionFieldSpec, ...] = (),
     ) -> DiscoveryPreview | None:
         origin = _normalized_origin(doc.url)
         posts_url = f"{origin}/posts.json"
@@ -300,6 +345,8 @@ class SourceDiscoveryService:
             base_url=origin,
             keywords=keywords,
             target_doc=probe_doc,
+            preset=preset,
+            fields=fields,
         )
         return preview
 
@@ -309,6 +356,8 @@ class SourceDiscoveryService:
         doc: RawDocument,
         source_id: str,
         keywords: tuple[str, ...],
+        preset: ExtractionPreset = ExtractionPreset.MENTION,
+        fields: tuple[ExtractionFieldSpec, ...] = (),
     ) -> DiscoveryPreview | None:
         for feed_url in _discover_alternate_feed_urls(doc):
             try:
@@ -324,6 +373,8 @@ class SourceDiscoveryService:
                 keywords=keywords,
                 target_doc=feed_doc,
                 notes=(f"Discovered RSS/Atom feed link: {feed_url}",),
+                preset=preset,
+                fields=fields,
             )
             return preview
         return None
@@ -334,6 +385,8 @@ class SourceDiscoveryService:
         doc: RawDocument,
         source_id: str,
         keywords: tuple[str, ...],
+        preset: ExtractionPreset = ExtractionPreset.MENTION,
+        fields: tuple[ExtractionFieldSpec, ...] = (),
     ) -> DiscoveryPreview:
         is_js_shell = detect_js_rendered_shell(doc.body)
         js_shell_notes: tuple[str, ...] = (
@@ -348,6 +401,8 @@ class SourceDiscoveryService:
             base_url=doc.url,
             keywords=keywords,
             target_doc=doc,
+            preset=preset,
+            fields=fields,
         )
         if default_count >= 1 and default_preview.contract_passed:
             return default_preview
@@ -355,8 +410,17 @@ class SourceDiscoveryService:
         if self._selector_drafter is not None:
             cleaned_body = extract_llm_dom_snippet(doc.body, max_bytes=MAX_DOM_SNIPPET_BYTES)
             cleaned_doc = doc.model_copy(update={"body": cleaned_body})
+            preview_source = SourceConfig(
+                source_id=source_id,
+                connector_type=ConnectorType.STATIC_HTML,
+                base_url=doc.url,
+                keywords=keywords,
+                preset=preset,
+                fields=fields,
+            )
+            extraction_schema = resolve_extraction_schema(preview_source)
             try:
-                drafted = self._selector_drafter(cleaned_doc, default_spec)
+                drafted = self._selector_drafter(cleaned_doc, default_spec, extraction_schema)
             except JobCancelledError:
                 raise
             except (LlmPermanentError, LlmTransientError) as exc:
@@ -371,6 +435,8 @@ class SourceDiscoveryService:
                     custom_selector_config=None,
                     needs_manual_selectors=True,
                     notes=(*js_shell_notes, exc.action_hint),
+                    preset=preset,
+                    fields=fields,
                 )
             if drafted is not None:
                 candidate_spec, candidate_yaml = drafted
@@ -383,6 +449,8 @@ class SourceDiscoveryService:
                     selector_override=candidate_spec,
                     custom_selector_yaml=candidate_yaml,
                     notes=(*js_shell_notes, "Drafted static_html selectors using configured LLM."),
+                    preset=preset,
+                    fields=fields,
                 )
                 return draft_preview
 
@@ -405,4 +473,6 @@ class SourceDiscoveryService:
             custom_selector_config=None,
             needs_manual_selectors=True,
             notes=(*js_shell_notes, note),
+            preset=preset,
+            fields=fields,
         )

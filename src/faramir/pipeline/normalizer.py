@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -14,6 +15,7 @@ from faramir.domain.models import (
     SourceConfig,
     validate_http_url,
 )
+from faramir.domain.schemas import ExtractionPreset
 
 _TRACKING_PARAMS = frozenset(
     {
@@ -67,6 +69,35 @@ def _strip_nul_json_value(value: Any) -> Any:
 def _sanitize_raw_meta(raw_meta: Mapping[str, Any]) -> dict[str, Any]:
     cleaned: dict[str, Any] = _strip_nul_json_value(raw_meta)
     return cleaned
+
+
+def _sanitize_extra_fields(extra_fields: Mapping[str, Any]) -> dict[str, Any]:
+    cleaned: dict[str, Any] = _strip_nul_json_value(extra_fields)
+    return {key: val for key, val in cleaned.items() if val is not None}
+
+
+def _synthesize_non_mention_body(
+    *,
+    title: str | None,
+    extra_fields: Mapping[str, Any],
+    canonical_url: str,
+) -> str:
+    raw_summary = extra_fields.get("summary")
+    if isinstance(raw_summary, str):
+        summary = normalize_text(raw_summary)
+        if summary:
+            return summary
+    if title:
+        return title
+    if extra_fields:
+        formatted = " | ".join(
+            f"{key}: {', '.join(val) if isinstance(val, list) else val}"
+            for key, val in sorted(extra_fields.items())
+        )
+        cleaned = normalize_text(formatted)
+        if cleaned:
+            return cleaned
+    return canonical_url
 
 
 def _is_valid_rating(rating: float | None) -> bool:
@@ -123,9 +154,16 @@ def normalize_text(text: str) -> str:
     return " ".join(text.replace("\x00", "").split())
 
 
-def compute_content_hash(title: str | None, body: str) -> str:
-    """Compute lowercase SHA-256 hex digest for canonical title/body content."""
+def compute_content_hash(
+    title: str | None,
+    body: str,
+    extra_fields: Mapping[str, Any] | None = None,
+) -> str:
+    """Compute SHA-256 hex digest for canonical title, body, and non-empty extra_fields."""
     payload = f"{(title or '').strip()}\n{body.strip()}"
+    if extra_fields:
+        canonical_extra = json.dumps(extra_fields, sort_keys=True, separators=(",", ":"))
+        payload = f"{payload}\n{canonical_extra}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -155,8 +193,15 @@ def hamming_distance(a: int, b: int) -> int:
 
 
 def _normalize_single(raw: RawMention, source: SourceConfig) -> tuple[Mention | None, str | None]:
+    effective_preset = (
+        source.preset.value
+        if source.preset != ExtractionPreset.MENTION
+        else raw.schema_preset
+    )
+    is_mention_preset = effective_preset == ExtractionPreset.MENTION.value
+
     external_id = raw.external_id.replace("\x00", "").strip() if raw.external_id is not None else ""
-    if not external_id:
+    if is_mention_preset and not external_id:
         return None, "missing_external_id"
     if raw.canonical_url is None or not raw.canonical_url.strip():
         return None, "missing_canonical_url"
@@ -165,15 +210,26 @@ def _normalize_single(raw: RawMention, source: SourceConfig) -> tuple[Mention | 
     if canonical_url is None:
         return None, "invalid_canonical_url"
 
+    if not external_id:
+        external_id = hashlib.sha256(canonical_url.encode("utf-8")).hexdigest()[:16]
+
+    extra_fields = _sanitize_extra_fields(raw.extra_fields)
+    cleaned_title = normalize_text(raw.title) if raw.title is not None else ""
+    title = cleaned_title or None
+
     body = normalize_text(raw.body) if raw.body is not None else ""
     if not body:
-        return None, "missing_body"
+        if is_mention_preset:
+            return None, "missing_body"
+        body = _synthesize_non_mention_body(
+            title=title,
+            extra_fields=extra_fields,
+            canonical_url=canonical_url,
+        )
 
     if not _is_valid_rating(raw.rating):
         return None, "invalid_rating"
 
-    cleaned_title = normalize_text(raw.title) if raw.title is not None else ""
-    title = cleaned_title or None
     mention = Mention(
         source_id=source.source_id,
         external_id=external_id,
@@ -185,9 +241,11 @@ def _normalize_single(raw: RawMention, source: SourceConfig) -> tuple[Mention | 
         title=title,
         body=body,
         rating=raw.rating,
-        content_hash=compute_content_hash(title, body),
+        content_hash=compute_content_hash(title, body, extra_fields),
         simhash=compute_simhash(f"{title or ''} {body}"),
         selector_version=raw.selector_version,
+        schema_preset=effective_preset,
+        extra_fields=extra_fields,
         raw_meta=_sanitize_raw_meta(raw.raw_meta),
     )
     return mention, None
