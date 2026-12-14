@@ -55,6 +55,10 @@ class RecipeError(FaramirError):
     """Raised when a compile recipe is missing, invalid, or unsafe."""
 
 
+class ExportError(FaramirError):
+    """Raised when an export destination or bundle operation fails."""
+
+
 class ContractViolationError(FaramirError):
     """Raised when extracted data fails its data contract."""
 

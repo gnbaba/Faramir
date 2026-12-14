@@ -17,6 +17,7 @@ class SelectorRepairer(Protocol):
         current_spec: SelectorConfig,
         *,
         extraction_schema: ExtractionSchema | None = None,
+        site_playbook: str | None = None,
     ) -> RepairProposal | None:
         """Propose a repair, return None on parse miss, or raise Llm*/JobCancelledError."""
         ...

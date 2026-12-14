@@ -3,6 +3,7 @@ from __future__ import annotations
 from faramir.ports.connectors import Connector, Parser
 from faramir.ports.fetching import Fetcher, HttpCache, RateLimiter, RobotsPolicy
 from faramir.ports.healing import SelectorRepairer
+from faramir.ports.memory import SiteMemoryStore
 from faramir.ports.processing import Deduplicator, Exporter, Normalizer, Tagger
 from faramir.ports.quality import AlertSink, ContractValidator
 from faramir.ports.repositories import (
@@ -31,5 +32,6 @@ __all__ = [
     "RunRepository",
     "SelectorRepairer",
     "SelectorRepository",
+    "SiteMemoryStore",
     "Tagger",
 ]

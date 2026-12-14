@@ -43,6 +43,7 @@ from faramir.domain.enums import (
 )
 from faramir.domain.exceptions import (
     ContractViolationError,
+    ExportError,
     FaramirError,
     FetchError,
     NeedsPaidApiError,
@@ -59,6 +60,11 @@ from faramir.domain.healing import (
     QuarantinedBatch,
     RepairProposal,
     truncate_utf8,
+)
+from faramir.domain.memory import (
+    SitePlaybook,
+    format_playbook_for_llm,
+    normalize_domain_key,
 )
 from faramir.domain.models import (
     DedupeResult,
@@ -118,6 +124,7 @@ __all__ = [
     "DataContract",
     "DedupeResult",
     "ExpectedFieldType",
+    "ExportError",
     "ExtractionFieldSpec",
     "ExtractionFieldType",
     "ExtractionPreset",
@@ -156,6 +163,7 @@ __all__ = [
     "SelectorOrigin",
     "SelectorVersionRecord",
     "SimHashCandidate",
+    "SitePlaybook",
     "SourceCheckpoint",
     "SourceConfig",
     "VolumeBaseline",
@@ -165,7 +173,9 @@ __all__ = [
     "compute_spec_hash",
     "ensure_utc",
     "format_extension",
+    "format_playbook_for_llm",
     "from_pg_bigint",
+    "normalize_domain_key",
     "parse_datetime_utc",
     "resolve_compile_columns",
     "resolve_core_field",

@@ -8,6 +8,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from faramir.domain.models import Mention
+
 _RECIPE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 
 _WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
@@ -23,12 +25,13 @@ _WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
 
 
 class CompileFormat(StrEnum):
-    """Supported single-file output formats for Compile Studio."""
+    """Supported output formats for Compile Studio."""
 
     CSV = "csv"
     JSONL = "jsonl"
     MARKDOWN = "markdown"
     OBSIDIAN = "obsidian"
+    OBSIDIAN_VAULT = "obsidian_vault"
 
 
 class CompileDedupeMode(StrEnum):
@@ -82,6 +85,7 @@ _FORMAT_EXTENSIONS: dict[CompileFormat, str] = {
     CompileFormat.JSONL: ".jsonl",
     CompileFormat.MARKDOWN: ".md",
     CompileFormat.OBSIDIAN: ".md",
+    CompileFormat.OBSIDIAN_VAULT: "",
 }
 
 
@@ -209,6 +213,7 @@ class CompiledDataset(BaseModel):
     duplicates_removed: int
     total_matched: int
     warnings: tuple[str, ...] = ()
+    mentions: tuple[Mention, ...] = ()
 
 
 class CompileResult(BaseModel):
@@ -223,6 +228,9 @@ class CompileResult(BaseModel):
     columns_written: tuple[str, ...]
     duplicates_removed: int
     warnings: tuple[str, ...] = ()
+    notes_written: int = 0
+    notes_unchanged: int = 0
+    notes_skipped_unmanaged: int = 0
 
 
 def resolve_compile_columns(
