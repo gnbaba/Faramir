@@ -16,12 +16,14 @@ from faramir.domain.html_cleaner import (
     detect_js_rendered_shell,
     extract_llm_dom_snippet,
 )
+from faramir.domain.memory import normalize_domain_key
 from faramir.domain.schemas import resolve_extraction_schema
 from faramir.domain.selectors import SelectorConfig
 from faramir.pipeline.tagger import matches_source_keywords
 from faramir.ports import processing as proc
 from faramir.ports import repositories as repos
 from faramir.ports.connectors import Connector
+from faramir.ports.memory import SiteMemoryStore
 from faramir.ports.quality import AlertSink, ContractValidator
 
 _LOGGER = logging.getLogger(__name__)
@@ -96,6 +98,7 @@ class PipelineOrchestrator:
         contract_validator: ContractValidator, normalizer: proc.Normalizer,
         deduplicator: proc.Deduplicator, tagger: proc.Tagger, alert_sink: AlertSink,
         simhash_window_days: int = 14, clock: Callable[[], datetime] | None = None,
+        memory_store: SiteMemoryStore | None = None,
     ) -> None:
         self._run_repo, self._mention_repo = run_repo, mention_repo
         self._checkpoint_repo, self._quarantine_repo = checkpoint_repo, quarantine_repo
@@ -103,6 +106,7 @@ class PipelineOrchestrator:
         self._deduplicator, self._tagger, self._alert_sink = deduplicator, tagger, alert_sink
         self._simhash_window_days = simhash_window_days
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
+        self._memory_store = memory_store
 
     def run_source(
         self, *, source: dm.SourceConfig, connector: Connector,
@@ -173,6 +177,16 @@ class PipelineOrchestrator:
             "null_rates": dict(report.null_rates), "contract_passed": True,
         })
         self._run_repo.finish_run(finished)
+        if len(raw) > 0:
+            self._record_memory_facts(
+                doc.url if doc is not None else source.base_url,
+                requires_js=False,
+                verified_preset=source.preset.value,
+                verified_item_selector=selector_config.item_selector,
+                verified_extra_fields=tuple(sorted(selector_config.extra_fields.keys())),
+                last_verified_at=finished.finished_at,
+                last_status="succeeded",
+            )
         return finished
 
     def _collect(
@@ -234,6 +248,11 @@ class PipelineOrchestrator:
                     severity=de.AlertSeverity.WARNING,
                 ),
             )
+            self._record_memory_facts(
+                doc.url if doc is not None else source.base_url,
+                requires_js=True,
+                last_status="js_shell",
+            )
         samples = tuple(rm.model_dump(mode="json") for rm in all_raw[: pol.sample_size])
         batch = dh.QuarantinedBatch(
             batch_id=uuid4(), run_id=run.run_id, source_id=source.source_id,
@@ -280,6 +299,35 @@ class PipelineOrchestrator:
         self._run_repo.finish_run(finished)
         self._emit_alert(run.source_id, severity, title, safe_msg, run.run_id)
         return finished
+
+    def _record_memory_facts(
+        self,
+        url: str | None,
+        *,
+        requires_js: bool | None = None,
+        verified_preset: str | None = None,
+        verified_item_selector: str | None = None,
+        verified_extra_fields: Sequence[str] | None = None,
+        last_verified_at: datetime | None = None,
+        last_status: str | None = None,
+    ) -> None:
+        if self._memory_store is None or not url:
+            return
+        domain = normalize_domain_key(url)
+        if domain is None:
+            return
+        try:
+            self._memory_store.record_facts(
+                domain,
+                requires_js=requires_js,
+                verified_preset=verified_preset,
+                verified_item_selector=verified_item_selector,
+                verified_extra_fields=verified_extra_fields,
+                last_verified_at=last_verified_at,
+                last_status=last_status,
+            )
+        except Exception as exc:
+            _LOGGER.warning("Failed to record site memory for %s: %s", domain, exc)
 
     def _emit_alert(
         self, source_id: str, severity: de.AlertSeverity, title: str, message: str,

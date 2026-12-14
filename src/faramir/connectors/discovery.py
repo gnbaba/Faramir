@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from faramir.domain.exceptions import (
     PolicyBlockedError,
 )
 from faramir.domain.html_cleaner import detect_js_rendered_shell, extract_llm_dom_snippet
+from faramir.domain.memory import format_playbook_for_llm, normalize_domain_key
 from faramir.domain.models import RawDocument, RawMention, SourceConfig, validate_http_url
 from faramir.domain.schemas import (
     ExtractionFieldSpec,
@@ -32,7 +34,10 @@ from faramir.domain.schemas import (
 )
 from faramir.domain.selectors import SelectorConfig
 from faramir.ports.fetching import Fetcher
+from faramir.ports.memory import SiteMemoryStore
 from faramir.ports.quality import ContractValidator
+
+_LOGGER = logging.getLogger(__name__)
 
 _NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
 _FEED_MIME_TYPES = frozenset({"application/rss+xml", "application/atom+xml"})
@@ -50,6 +55,7 @@ class SelectorDrafter(Protocol):
         doc: RawDocument,
         template_spec: SelectorConfig,
         extraction_schema: ExtractionSchema | None = None,
+        site_playbook: str | None = None,
     ) -> tuple[SelectorConfig, str] | None: ...
 
 
@@ -179,12 +185,14 @@ class SourceDiscoveryService:
         validator: ContractValidator,
         default_spec_loader: DefaultSpecLoader,
         selector_drafter: SelectorDrafter | None = None,
+        memory_store: SiteMemoryStore | None = None,
     ) -> None:
         self._fetcher = fetcher
         self._registry = registry
         self._validator = validator
         self._default_spec_loader = default_spec_loader
         self._selector_drafter = selector_drafter
+        self._memory_store = memory_store
 
     def discover(
         self,
@@ -389,6 +397,8 @@ class SourceDiscoveryService:
         fields: tuple[ExtractionFieldSpec, ...] = (),
     ) -> DiscoveryPreview:
         is_js_shell = detect_js_rendered_shell(doc.body)
+        if is_js_shell:
+            self._record_js_shell_fact(doc.url)
         js_shell_notes: tuple[str, ...] = (
             ("Page appears to be a client-side JS shell with minimal static HTML.",)
             if is_js_shell
@@ -419,8 +429,15 @@ class SourceDiscoveryService:
                 fields=fields,
             )
             extraction_schema = resolve_extraction_schema(preview_source)
+            site_playbook = self._load_playbook_text(doc.url)
             try:
-                drafted = self._selector_drafter(cleaned_doc, default_spec, extraction_schema)
+                drafted = (
+                    self._selector_drafter(
+                        cleaned_doc, default_spec, extraction_schema, site_playbook
+                    )
+                    if site_playbook is not None
+                    else self._selector_drafter(cleaned_doc, default_spec, extraction_schema)
+                )
             except JobCancelledError:
                 raise
             except (LlmPermanentError, LlmTransientError) as exc:
@@ -476,3 +493,27 @@ class SourceDiscoveryService:
             preset=preset,
             fields=fields,
         )
+
+    def _load_playbook_text(self, url: str) -> str | None:
+        if self._memory_store is None:
+            return None
+        domain = normalize_domain_key(url)
+        if domain is None:
+            return None
+        try:
+            playbook = self._memory_store.load(domain)
+        except Exception as exc:
+            _LOGGER.warning("Failed to load site memory for %s: %s", domain, exc)
+            return None
+        return format_playbook_for_llm(playbook) if playbook is not None else None
+
+    def _record_js_shell_fact(self, url: str) -> None:
+        if self._memory_store is None:
+            return
+        domain = normalize_domain_key(url)
+        if domain is None:
+            return
+        try:
+            self._memory_store.record_facts(domain, requires_js=True, last_status="js_shell")
+        except Exception as exc:
+            _LOGGER.warning("Failed to record js_shell site memory for %s: %s", domain, exc)

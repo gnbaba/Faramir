@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from faramir.domain.enums import AlertSeverity, ParserEngine, QuarantineStatus, 
 from faramir.domain.exceptions import LlmPermanentError, LlmTransientError
 from faramir.domain.healing import FailureReport, LlmDiagnostic, QuarantinedBatch, truncate_utf8
 from faramir.domain.html_cleaner import clean_html_for_llm
+from faramir.domain.memory import format_playbook_for_llm, normalize_domain_key
 from faramir.domain.models import RawDocument, SourceConfig
 from faramir.domain.schemas import ExtractionSchema, resolve_extraction_schema
 from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord, compute_spec_hash
@@ -24,8 +26,11 @@ from faramir.healing.memory import (
 )
 from faramir.ports.connectors import Parser
 from faramir.ports.healing import SelectorRepairer
+from faramir.ports.memory import SiteMemoryStore
 from faramir.ports.quality import ContractValidator
 from faramir.ports.repositories import QuarantineRepository, SelectorRepository
+
+_LOGGER = logging.getLogger(__name__)
 
 _MAX_PATTERN_LENGTH = 256
 _MAX_FEEDBACK_CHARS = 300
@@ -155,6 +160,7 @@ class SelfHealingEngine:
         repairer: SelectorRepairer | None = None,
         max_attempts: int = 3,
         clock: Callable[[], datetime] | None = None,
+        memory_store: SiteMemoryStore | None = None,
     ) -> None:
         if not (1 <= max_attempts <= 3):
             raise ValueError("max_attempts must be between 1 and 3")
@@ -167,6 +173,7 @@ class SelfHealingEngine:
         self._repairer = repairer
         self._max_attempts = max_attempts
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
+        self._memory_store = memory_store
 
     def heal_batch(
         self,
@@ -205,16 +212,26 @@ class SelfHealingEngine:
             source=source, contract=contract, fixture_cases=fixture_cases,
         )
         if memory_hit is not None:
-            record, _ = memory_hit
+            record, activated_spec = memory_hit
+            verified_at = self._clock()
             reactivated = record.model_copy(
                 update={
                     "created_by": SelectorOrigin.SELF_HEAL_MEMORY,
                     "is_active": True,
-                    "verified_at": self._clock(),
+                    "verified_at": verified_at,
                 }
             )
             saved = self._selector_repo.save_version(reactivated, activate=True)
             self._quarantine_repo.mark_resolved(batch.batch_id, QuarantineStatus.HEALED)
+            self._record_memory_facts(
+                batch.source_url or source.base_url,
+                requires_js=False,
+                verified_preset=source.preset.value,
+                verified_item_selector=activated_spec.item_selector,
+                verified_extra_fields=tuple(sorted(activated_spec.extra_fields.keys())),
+                last_verified_at=verified_at,
+                last_status="healed_from_memory",
+            )
             return HealOutcome(status="healed_from_memory", activated_record=saved)
 
         if self._repairer is None:
@@ -241,6 +258,7 @@ class SelfHealingEngine:
     ) -> HealOutcome:
         assert self._repairer is not None
         extraction_schema = resolve_extraction_schema(source)
+        site_playbook = self._load_playbook_text(batch.source_url or source.base_url)
         prior_feedback: list[ContractViolation] = []
         best_draft: tuple[int, SelectorConfig, str, tuple[str, ...]] | None = None
         last_errors: tuple[str, ...] = ()
@@ -264,6 +282,7 @@ class SelfHealingEngine:
                     current_spec,
                     current_spec_hash,
                     extraction_schema=extraction_schema,
+                    site_playbook=site_playbook,
                 )
             except LlmPermanentError as exc:
                 diag = LlmDiagnostic(
@@ -305,13 +324,23 @@ class SelfHealingEngine:
             )
             last_errors = verify_errors
             if bool(fixture_cases) and q_ok and f_ok:
+                verified_at = self._clock()
                 rec = SelectorVersionRecord.from_spec(
                     source_id=source.source_id, spec=candidate_spec, spec_yaml=proposed_yaml,
                     created_by=SelectorOrigin.SELF_HEAL_LLM, is_active=True,
-                    verified_at=self._clock(),
+                    verified_at=verified_at,
                 )
                 saved = self._selector_repo.save_version(rec, activate=True)
                 self._quarantine_repo.mark_resolved(batch.batch_id, QuarantineStatus.HEALED)
+                self._record_memory_facts(
+                    batch.source_url or source.base_url,
+                    requires_js=False,
+                    verified_preset=source.preset.value,
+                    verified_item_selector=candidate_spec.item_selector,
+                    verified_extra_fields=tuple(sorted(candidate_spec.extra_fields.keys())),
+                    last_verified_at=verified_at,
+                    last_status="healed_by_llm",
+                )
                 return HealOutcome(
                     status="healed_by_llm", activated_record=saved, attempts_used=attempt
                 )
@@ -357,12 +386,14 @@ class SelfHealingEngine:
         current_spec_hash: str,
         *,
         extraction_schema: ExtractionSchema | None = None,
+        site_playbook: str | None = None,
     ) -> tuple[SelectorConfig | None, str | None, tuple[str, str] | None]:
         assert self._repairer is not None
         proposal = self._repairer.propose_repair(
             report,
             current_spec,
             extraction_schema=extraction_schema,
+            site_playbook=site_playbook,
         )
         if proposal is None:
             return None, None, ("repairer_no_proposal", "Repairer returned no proposal")
@@ -379,3 +410,45 @@ class SelfHealingEngine:
         if boundary_err is not None:
             return None, None, ("boundary_violation", boundary_err)
         return candidate_spec, proposal.proposed_yaml, None
+
+    def _load_playbook_text(self, url: str | None) -> str | None:
+        if self._memory_store is None or not url:
+            return None
+        domain = normalize_domain_key(url)
+        if domain is None:
+            return None
+        try:
+            playbook = self._memory_store.load(domain)
+        except Exception as exc:
+            _LOGGER.warning("Failed to load site memory for %s: %s", domain, exc)
+            return None
+        return format_playbook_for_llm(playbook) if playbook is not None else None
+
+    def _record_memory_facts(
+        self,
+        url: str | None,
+        *,
+        requires_js: bool | None = None,
+        verified_preset: str | None = None,
+        verified_item_selector: str | None = None,
+        verified_extra_fields: Sequence[str] | None = None,
+        last_verified_at: datetime | None = None,
+        last_status: str | None = None,
+    ) -> None:
+        if self._memory_store is None or not url:
+            return
+        domain = normalize_domain_key(url)
+        if domain is None:
+            return
+        try:
+            self._memory_store.record_facts(
+                domain,
+                requires_js=requires_js,
+                verified_preset=verified_preset,
+                verified_item_selector=verified_item_selector,
+                verified_extra_fields=verified_extra_fields,
+                last_verified_at=last_verified_at,
+                last_status=last_status,
+            )
+        except Exception as exc:
+            _LOGGER.warning("Failed to record site memory for %s: %s", domain, exc)
