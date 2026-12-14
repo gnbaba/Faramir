@@ -26,6 +26,7 @@ from faramir.infrastructure.config import (
     load_dotenv_if_present,
     load_selector_config,
 )
+from faramir.infrastructure.db.sqlite import parse_sqlite_url
 from faramir.pipeline.tagger import TagRule
 
 
@@ -360,3 +361,95 @@ def test_gitignore_ignores_dotenv() -> None:
         check=False,
     )
     assert ignored.returncode == 0
+
+
+def test_expand_env_vars_supports_posix_defaults_while_bare_missing_still_raises() -> None:
+    assert (
+        expand_env_vars("${DATABASE_URL:-sqlite:///faramir.db}", {}) == "sqlite:///faramir.db"
+    )
+    assert (
+        expand_env_vars("${DATABASE_URL:-sqlite:///faramir.db}", {"DATABASE_URL": ""})
+        == "sqlite:///faramir.db"
+    )
+    assert (
+        expand_env_vars(
+            "${DATABASE_URL:-sqlite:///faramir.db}",
+            {"DATABASE_URL": "postgresql://u:p@localhost/db"},
+        )
+        == "postgresql://u:p@localhost/db"
+    )
+    assert expand_env_vars("prefix-${OPTIONAL_FLAG:-}-suffix", {}) == "prefix--suffix"
+    assert (
+        expand_env_vars("${HOST:-localhost}:${PORT:-5432}", {"HOST": "db.internal"})
+        == "db.internal:5432"
+    )
+    with pytest.raises(ValueError, match="STILL_REQUIRED"):
+        expand_env_vars("${STILL_REQUIRED}", {})
+
+
+def test_parse_sqlite_url_and_app_config_relative_path_resolution(tmp_path: Path) -> None:
+    assert parse_sqlite_url("sqlite:///:memory:") == ":memory:"
+    assert parse_sqlite_url("sqlite:///faramir.db") == Path("faramir.db")
+    assert parse_sqlite_url("sqlite:////tmp/a.db") == Path("/tmp/a.db")
+    assert parse_sqlite_url("sqlite:///C:/data/faramir.db") == Path("C:/data/faramir.db")
+    assert parse_sqlite_url("sqlite:////C:/data/faramir.db") == Path("C:/data/faramir.db")
+
+    for bad_url in (
+        "postgresql://localhost/db",
+        "sqlite:///",
+        "sqlite:///   ",
+        "sqlite://localhost/faramir.db",
+        "sqlite:///faramir.db?mode=ro",
+        "sqlite:///:memory:#frag",
+    ):
+        with pytest.raises(ValueError):
+            parse_sqlite_url(bad_url)
+
+    # AppConfig validates allowed schemes
+    assert AppConfig(database_url="sqlite:///:memory:").database_url == "sqlite:///:memory:"
+    assert AppConfig(database_url="postgres://localhost/db").database_url == (
+        "postgres://localhost/db"
+    )
+    with pytest.raises(ValidationError, match="database_url"):
+        AppConfig(database_url="mysql://localhost/db")
+    with pytest.raises(ValidationError):
+        AppConfig(database_url="sqlite:///")
+
+    nested_dir = tmp_path / "workspace" / "cfg"
+    nested_dir.mkdir(parents=True)
+
+    # Relative sqlite URL resolves against config_path.resolve().parent
+    rel_cfg = nested_dir / "config.yaml"
+    rel_cfg.write_text('database_url: "${DATABASE_URL:-sqlite:///faramir.db}"\n', encoding="utf-8")
+    loaded_rel = load_app_config(rel_cfg, environ={})
+    expected_db = (nested_dir / "faramir.db").resolve()
+    assert loaded_rel.database_url == f"sqlite:///{expected_db.as_posix()}"
+    assert parse_sqlite_url(loaded_rel.database_url) == expected_db
+
+    # Subdirectory relative path resolves against config directory too
+    sub_cfg = nested_dir / "sub.yaml"
+    sub_cfg.write_text('database_url: "sqlite:///./data/local.db"\n', encoding="utf-8")
+    loaded_sub = load_app_config(sub_cfg, environ={})
+    expected_sub = (nested_dir / "data" / "local.db").resolve()
+    assert loaded_sub.database_url == f"sqlite:///{expected_sub.as_posix()}"
+
+    # :memory:, Windows absolute, and POSIX absolute remain unchanged
+    for unchanged_url in (
+        "sqlite:///:memory:",
+        "sqlite:///C:/data/faramir.db",
+        "sqlite:////tmp/faramir.db",
+    ):
+        abs_cfg = nested_dir / "abs.yaml"
+        abs_cfg.write_text(f'database_url: "{unchanged_url}"\n', encoding="utf-8")
+        assert load_app_config(abs_cfg, environ={}).database_url == unchanged_url
+
+
+def test_gitignore_ignores_sqlite_database_files() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    for sample in ("faramir.db", "faramir.db-wal", "faramir.db-shm"):
+        ignored = subprocess.run(
+            ["git", "check-ignore", "-q", sample],
+            cwd=repo_root,
+            check=False,
+        )
+        assert ignored.returncode == 0, f"{sample} should be ignored by .gitignore"

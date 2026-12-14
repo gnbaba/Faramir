@@ -8,15 +8,16 @@ from typing import Any, Literal
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from faramir.domain.contracts import DataContract
 from faramir.domain.exceptions import SelectorConfigError
 from faramir.domain.models import HttpUrlStr, SourceConfig
 from faramir.domain.selectors import SelectorConfig
+from faramir.infrastructure.db.sqlite.database import parse_sqlite_url
 from faramir.pipeline.tagger import TagRule
 
-_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 _TRUTHY_FLAG_VALUES = frozenset({"1", "true", "yes"})
 
 
@@ -45,11 +46,38 @@ def load_dotenv_if_present(
 def _expand_str(text: str, environ: Mapping[str, str]) -> str:
     def _replace(match: re.Match[str]) -> str:
         var_name = match.group(1)
+        default_value = match.group(2)
+        env_value = environ.get(var_name)
+        if default_value is not None:
+            return env_value if env_value else default_value
         if var_name not in environ:
             raise ValueError(f"Missing required environment variable: {var_name}")
         return environ[var_name]
 
     return _ENV_VAR_RE.sub(_replace, text)
+
+
+def _is_absolute_sqlite_target(raw_target: str) -> bool:
+    if raw_target.startswith("/") or raw_target.startswith("\\\\"):
+        return True
+    return (
+        len(raw_target) >= 3
+        and raw_target[0].isalpha()
+        and raw_target[1] == ":"
+        and raw_target[2] in ("/", "\\")
+    )
+
+
+def _resolve_relative_sqlite_url(database_url: str, base_dir: Path) -> str:
+    if not database_url.startswith("sqlite:///"):
+        return database_url
+    raw_target = database_url[len("sqlite:///") :]
+    if not raw_target or raw_target == ":memory:" or "?" in raw_target or "#" in raw_target:
+        return database_url
+    if _is_absolute_sqlite_target(raw_target):
+        return database_url
+    resolved_path = (base_dir / raw_target).resolve()
+    return f"sqlite:///{resolved_path.as_posix()}"
 
 
 def expand_env_vars(value: Any, environ: Mapping[str, str]) -> Any:
@@ -93,6 +121,17 @@ class AppConfig(BaseModel):
     tag_rules: tuple[TagRuleConfig, ...] = ()
     sources: tuple[SourceConfig, ...] = ()
 
+    @field_validator("database_url")
+    @classmethod
+    def _validate_database_url(cls, value: str) -> str:
+        if not value.startswith(("postgresql://", "postgres://", "sqlite:///")):
+            raise ValueError(
+                "database_url must start with postgresql://, postgres://, or sqlite:///"
+            )
+        if value.startswith("sqlite:///"):
+            parse_sqlite_url(value)
+        return value
+
     @model_validator(mode="after")
     def _validate_unique_source_ids(self) -> AppConfig:
         seen: set[str] = set()
@@ -111,6 +150,14 @@ def load_app_config(path: Path, *, environ: Mapping[str, str] | None = None) -> 
         raise ValueError(f"App config YAML must be a mapping: {path}")
     active_environ = os.environ if environ is None else environ
     expanded = expand_env_vars(raw, active_environ)
+    if isinstance(expanded, dict) and isinstance(expanded.get("database_url"), str):
+        expanded = {
+            **expanded,
+            "database_url": _resolve_relative_sqlite_url(
+                expanded["database_url"],
+                path.resolve().parent,
+            ),
+        }
     return AppConfig.model_validate(expanded)
 
 
