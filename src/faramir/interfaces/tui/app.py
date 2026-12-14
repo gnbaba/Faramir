@@ -54,6 +54,7 @@ from faramir.interfaces.bootstrap import (
     seed_source_selectors,
 )
 from faramir.interfaces.tui.commands import FaramirCommandProvider
+from faramir.interfaces.tui.formatters import build_reading_content as _build_reading_content
 from faramir.interfaces.tui.modals import (
     AddSourceModal,
     ConfirmRemoveModal,
@@ -429,48 +430,6 @@ def _build_source_inspector(
             (" Add Site   ", "#a6adc8"),
             ("[d]", "bold #f38ba8"),
             (" Remove", "#a6adc8"),
-        ]
-    )
-    return Content.assemble(*parts)
-
-
-def _build_reading_content(mention: Mention) -> Content:
-    """Build a styled, 100% markup-safe Content document for the Mention Reader."""
-    published = (
-        mention.published_at.strftime("%Y-%m-%d %H:%M UTC")
-        if mention.published_at is not None
-        else "unknown date"
-    )
-    parts: list[str | tuple[str, str]] = [
-        (mention.title or "(untitled)", "bold #f5e0dc"),
-        "\n\n",
-        (f" {mention.source_id} ", "bold #11111b on #89b4fa"),
-        "  ",
-        (mention.author_handle or "anonymous", "#cdd6f4"),
-        ("  ·  ", "#585b70"),
-        (published, "#a6adc8"),
-    ]
-    if mention.rating is not None:
-        parts.extend(
-            [
-                ("  ·  ", "#585b70"),
-                (f"★ {mention.rating:.1f}", "bold #f9e2af"),
-            ]
-        )
-    if mention.tags:
-        parts.append("  ")
-        for idx, tag in enumerate(mention.tags):
-            if idx > 0:
-                parts.append(" ")
-            parts.append((f" #{tag} ", "bold #11111b on #a6e3a1"))
-    parts.extend(
-        [
-            "\n",
-            (mention.canonical_url, "#89b4fa"),
-            "\n",
-            ("─" * 52, "#45475a"),
-            "\n\n",
-            (mention.body or "(empty body)", "#cdd6f4"),
         ]
     )
     return Content.assemble(*parts)

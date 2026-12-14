@@ -386,6 +386,10 @@ LlmSettingsModal {
     margin-bottom: 1;
 }
 
+#add-preset-select {
+    width: 1fr;
+}
+
 .modal-card Input {
     background: #1e1e2e;
     color: #cdd6f4;

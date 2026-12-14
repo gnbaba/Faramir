@@ -21,6 +21,7 @@ from faramir.connectors.registry import build_default_registry
 from faramir.domain.enums import ConnectorType
 from faramir.domain.healing import LlmProbeResult
 from faramir.domain.models import Mention, SourceConfig
+from faramir.domain.schemas import ExtractionPreset
 from faramir.infrastructure.exports import CsvExporter, JsonlExporter
 from faramir.infrastructure.llm import probe_llm_endpoint
 from faramir.interfaces.bootstrap import (
@@ -42,6 +43,7 @@ class DiscoveryServiceLike(Protocol):
         source_id: str | None = None,
         existing_source_ids: Collection[str] = (),
         keywords: Sequence[str] = (),
+        preset: ExtractionPreset = ExtractionPreset.MENTION,
     ) -> DiscoveryPreview: ...
 
 
@@ -110,6 +112,7 @@ class AddSourceModal(ModalScreen[bool]):
         self._environ = environ
         self._preview: DiscoveryPreview | None = None
         self._probed_keywords: tuple[str, ...] = ()
+        self._probed_preset: ExtractionPreset = ExtractionPreset.MENTION
 
     def compose(self) -> ComposeResult:
         card = Vertical(classes="modal-card")
@@ -120,6 +123,19 @@ class AddSourceModal(ModalScreen[bool]):
                 id="add-url-input",
                 classes="modal-field",
             )
+            preset_select: Select[str] = Select(
+                (
+                    ("Preset: Mention (default)", ExtractionPreset.MENTION.value),
+                    ("Preset: Article / Changelog", ExtractionPreset.ARTICLE.value),
+                    ("Preset: Product Catalog", ExtractionPreset.PRODUCT.value),
+                    ("Preset: Job Board", ExtractionPreset.JOB.value),
+                ),
+                value=ExtractionPreset.MENTION.value,
+                allow_blank=False,
+                id="add-preset-select",
+                classes="modal-field",
+            )
+            yield preset_select
             yield Input(
                 placeholder="Optional keywords (comma-separated)",
                 id="add-keywords-input",
@@ -165,14 +181,22 @@ class AddSourceModal(ModalScreen[bool]):
     def _on_keywords_submitted(self) -> None:
         self._trigger_probe()
 
+    def _selected_preset(self) -> ExtractionPreset:
+        raw_val = self.query_one("#add-preset-select", Select).value
+        try:
+            return ExtractionPreset(str(raw_val))
+        except ValueError:
+            return ExtractionPreset.MENTION
+
     @on(Button.Pressed, "#btn-save")
     def _on_save_pressed(self) -> None:
         if self._preview is None:
             self.app.notify(escape("Probe a URL before saving."), severity="warning")
             return
         keywords = _parse_keywords(self.query_one("#add-keywords-input", Input).value)
+        preset = self._selected_preset()
         self._set_busy(True, "Saving source to config.yaml...")
-        self._save_worker(self._preview, keywords)
+        self._save_worker(self._preview, keywords, preset)
 
     def _trigger_probe(self) -> None:
         url = self.query_one("#add-url-input", Input).value.strip()
@@ -180,10 +204,12 @@ class AddSourceModal(ModalScreen[bool]):
             self.query_one("#add-status", Static).update("Please enter a public http(s) URL.")
             return
         keywords = _parse_keywords(self.query_one("#add-keywords-input", Input).value)
+        preset = self._selected_preset()
         self._preview = None
         self._probed_keywords = keywords
+        self._probed_preset = preset
         self._set_busy(True, f"Probing {url}...")
-        self._probe_worker(url, keywords)
+        self._probe_worker(url, keywords, preset)
 
     def _set_busy(self, busy: bool, message: str) -> None:
         self.query_one("#btn-probe", Button).disabled = busy
@@ -191,7 +217,12 @@ class AddSourceModal(ModalScreen[bool]):
         self.query_one("#add-status", Static).update(message)
 
     @work(thread=True, exclusive=True, group="modal-probe")
-    def _probe_worker(self, url: str, keywords: tuple[str, ...]) -> None:
+    def _probe_worker(
+        self,
+        url: str,
+        keywords: tuple[str, ...],
+        preset: ExtractionPreset,
+    ) -> None:
         try:
             with self._discovery_factory(
                 user_agent=self._user_agent,
@@ -203,6 +234,7 @@ class AddSourceModal(ModalScreen[bool]):
                     url,
                     existing_source_ids=self._existing_source_ids,
                     keywords=keywords,
+                    preset=preset,
                 )
         except Exception as exc:
             self.app.call_from_thread(self._apply_probe_error, f"{type(exc).__name__}: {exc}")
@@ -258,6 +290,7 @@ class AddSourceModal(ModalScreen[bool]):
         self,
         preview: DiscoveryPreview,
         keywords: tuple[str, ...],
+        preset: ExtractionPreset,
     ) -> DiscoveryPreview | None:
         try:
             selector_yaml = preview.custom_selector_yaml
@@ -275,6 +308,7 @@ class AddSourceModal(ModalScreen[bool]):
                 connector_type=preview.connector_type,
                 base_url=preview.base_url,
                 keywords=keywords,
+                preset=preset,
                 selector_path=(
                     f"selectors/{preview.source_id}.yaml"
                     if selector_yaml is not None

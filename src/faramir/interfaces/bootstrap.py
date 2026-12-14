@@ -27,6 +27,7 @@ from faramir.domain.contracts import DataContract
 from faramir.domain.enums import ConnectorType, SelectorOrigin
 from faramir.domain.exceptions import SelectorConfigError
 from faramir.domain.models import RawDocument, ScrapeRun, SourceConfig
+from faramir.domain.schemas import ExtractionPreset, ExtractionSchema
 from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord, build_versioned_id
 from faramir.harness.fixture_runner import GoldenFixtureRunner
 from faramir.harness.validator import DataContractValidator
@@ -616,6 +617,10 @@ def append_source_to_config(
         source_dict["selector_path"] = effective_selector_path
     if source.contract_path is not None:
         source_dict["contract_path"] = source.contract_path
+    if source.preset != ExtractionPreset.MENTION:
+        source_dict["preset"] = source.preset.value
+    if source.fields:
+        source_dict["fields"] = [spec.model_dump(mode="json") for spec in source.fields]
     if source.extra_params:
         source_dict["extra_params"] = dict(source.extra_params)
 
@@ -1033,8 +1038,13 @@ def build_discovery_service(
                 def _guarded_drafter(
                     doc: RawDocument,
                     template_spec: SelectorConfig,
+                    extraction_schema: ExtractionSchema | None = None,
                 ) -> tuple[SelectorConfig, str] | None:
-                    proposal = repairer.draft_static_html_selectors(doc, template_spec)
+                    proposal = repairer.draft_static_html_selectors(
+                        doc,
+                        template_spec,
+                        extraction_schema=extraction_schema,
+                    )
                     if proposal is None:
                         return None
                     try:
