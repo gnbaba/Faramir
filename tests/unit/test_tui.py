@@ -1,0 +1,1072 @@
+from __future__ import annotations
+
+import ast
+import asyncio
+import builtins
+import logging
+import subprocess
+import sys
+from collections.abc import Collection, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import TracebackType
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from dotenv import dotenv_values
+from textual.command import CommandPalette
+from textual.containers import Vertical
+from textual.content import Content
+from textual.widgets import Button, DataTable, Footer, Input, Select, Static
+from typer.testing import CliRunner
+
+from faramir.connectors.discovery import DiscoveryPreview
+from faramir.domain import (
+    AlertSeverity,
+    ConnectorType,
+    ContractViolation,
+    Mention,
+    QuarantinedBatch,
+    QuarantineStatus,
+    RawMention,
+    RunStatus,
+    ScrapeRun,
+)
+from faramir.infrastructure.config import AppConfig, load_app_config
+from faramir.infrastructure.db.sqlite import (
+    SqliteDatabase,
+    SqliteMentionRepository,
+    SqliteQuarantineRepository,
+    SqliteRunRepository,
+)
+from faramir.interfaces import cli as cli_mod
+from faramir.interfaces.bootstrap import (
+    ensure_migrations_applied,
+    remove_source_from_config,
+    save_llm_env_settings,
+)
+from faramir.interfaces.tui.app import FaramirTuiApp
+from faramir.interfaces.tui.modals import (
+    AddSourceModal,
+    ConfirmRemoveModal,
+    ExportMentionsModal,
+    LlmSettingsModal,
+)
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_RUNNER = CliRunner()
+_NOW = datetime(2026, 12, 14, 10, 0, tzinfo=UTC)
+
+
+def _write_sqlite_config(tmp_path: Path) -> tuple[Path, AppConfig, Path]:
+    db_path = tmp_path / "faramir.db"
+    db_url = f"sqlite:///{db_path.as_posix()}"
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "# Faramir test config header comment\n"
+        f'database_url: "${{DATABASE_URL:-{db_url}}}"\n'
+        "schedule_interval_minutes: 360\n"
+        'user_agent: "FaramirTest/0.1"\n'
+        "default_rate_limit_seconds: 0.1\n"
+        "# Configured public sources\n"
+        "sources:\n"
+        "  - source_id: eng-feed\n"
+        "    connector_type: rss_atom\n"
+        '    base_url: "https://blog.example.com/feed.xml"\n'
+        "    keywords: []\n"
+        "    require_keyword_match: false\n",
+        encoding="utf-8",
+    )
+    app_config = load_app_config(config_path, environ={})
+    return config_path, app_config, db_path
+
+
+def _seed_sample_data(db_path: Path) -> None:
+    db_url = f"sqlite:///{db_path.as_posix()}"
+    with SqliteDatabase(db_url) as db:
+        ensure_migrations_applied(db)
+        run_repo = SqliteRunRepository(db)
+        mention_repo = SqliteMentionRepository(db)
+        quarantine_repo = SqliteQuarantineRepository(db)
+
+        run_id = uuid4()
+        run_repo.create_run(
+            ScrapeRun(
+                run_id=run_id,
+                source_id="eng-feed",
+                connector_type=ConnectorType.RSS_ATOM,
+                selector_version="1.0.0+deadbeef",
+                started_at=_NOW,
+                finished_at=_NOW,
+                status=RunStatus.SUCCEEDED,
+                items_fetched=2,
+                items_upserted=2,
+            )
+        )
+
+        mentions = (
+            Mention(
+                source_id="eng-feed",
+                external_id="m-1",
+                canonical_url="https://blog.example.com/posts/postgres-17",
+                author_handle="alice",
+                published_at=_NOW + timedelta(minutes=5),
+                fetched_at=_NOW + timedelta(minutes=5),
+                title="[RFC] Postgres 17 indexing notes [/url] [bold]",
+                body="Deep dive on Postgres 17 vacuuming and [bracketed] benchmarks.",
+                tags=("bug_report", "postgres"),
+                rating=4.5,
+                content_hash="a" * 64,
+                simhash=123456,
+                selector_version="1.0.0+deadbeef",
+            ),
+            Mention(
+                source_id="eng-feed",
+                external_id="m-2",
+                canonical_url="https://blog.example.com/posts/sqlite-wal",
+                author_handle="bob",
+                published_at=_NOW,
+                fetched_at=_NOW,
+                title="SQLite WAL mode tips",
+                body="Local-first storage with WAL keeps reads fast.",
+                tags=(),
+                content_hash="b" * 64,
+                simhash=654321,
+                selector_version="1.0.0+deadbeef",
+            ),
+        )
+        mention_repo.upsert_batch(mentions, run_id)
+
+        quarantine_repo.save_batch(
+            QuarantinedBatch(
+                batch_id=uuid4(),
+                run_id=run_id,
+                source_id="eng-feed",
+                selector_version="1.0.0+deadbeef",
+                status=QuarantineStatus.PENDING_REVIEW,
+                item_count=0,
+                violations=(
+                    ContractViolation(
+                        rule_name="min_items",
+                        message="Expected >= 1 item [strict] but parsed 0 [/tag]",
+                        severity=AlertSeverity.CRITICAL,
+                    ),
+                ),
+                source_url="https://blog.example.com/feed.xml",
+                content_type="application/rss+xml",
+                raw_payload="<rss><secret-raw-payload-sentinel>NEVER_RENDER</secret-raw-payload-sentinel></rss>",
+                raw_payload_truncated=False,
+                dom_snippet="<div>DOM_SNIPPET_NEVER_RENDER</div>",
+                created_at=_NOW,
+            )
+        )
+
+
+class _FakeDiscoveryService:
+    def __init__(self, preview: DiscoveryPreview) -> None:
+        self._preview = preview
+        self.calls: list[dict[str, Any]] = []
+
+    def discover(
+        self,
+        url: str,
+        *,
+        source_id: str | None = None,
+        existing_source_ids: Collection[str] = (),
+        keywords: Sequence[str] = (),
+    ) -> DiscoveryPreview:
+        self.calls.append(
+            {
+                "url": url,
+                "source_id": source_id,
+                "existing_source_ids": tuple(existing_source_ids),
+                "keywords": tuple(keywords),
+            }
+        )
+        return self._preview
+
+
+class _FakeDiscoveryContext:
+    def __init__(self, service: _FakeDiscoveryService) -> None:
+        self.service = service
+        self.closed = False
+
+    def __enter__(self) -> _FakeDiscoveryContext:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.closed = True
+
+
+def test_tui_mount_multipane_inspector_search_export_and_quarantine(tmp_path: Path) -> None:
+    config_path, app_config, db_path = _write_sqlite_config(tmp_path)
+
+    async def _run() -> None:
+        # 1) Fresh DB startup auto-migration works with zero missing-table crashes.
+        fresh_app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        async with fresh_app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            sources_table = fresh_app.query_one("#sources-table", DataTable)
+            assert sources_table.row_count == 1
+            assert fresh_app.query_one("#quarantine-empty", Static).display is True
+        assert db_path.is_file()
+
+        # 2) Seed runs, mentions (with markup-like brackets), and quarantined batch.
+        _seed_sample_data(db_path)
+
+        app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+
+            # Status strip, border counters, Activity Log, and visible docked Footer
+            status_text = str(app.query_one("#status-line", Static).content)
+            assert "faramir" in status_text
+            assert "sqlite" in status_text
+            assert "1 src" in status_text
+            assert "2 items" in status_text
+            assert "1 quar" in status_text
+
+            assert app.query_one("#pane-sources", Vertical).border_subtitle == "1 of 1"
+            assert app.query_one("#pane-mentions", Vertical).border_subtitle == "1 of 2"
+            assert app.query_one("#pane-quarantine", Vertical).border_subtitle == "1 of 1"
+
+            log_text = str(app.query_one("#activity-log", Static).content)
+            assert "loaded config.yaml" in log_text
+
+            footer = app.query_one(Footer)
+            assert footer.display is True
+            assert footer.region.height >= 1
+
+            # Initially focused on [2] Sources -> Inspector shows Source Detail
+            inspector = app.query_one("#inspector-content", Static)
+            assert isinstance(inspector.content, Content)
+            assert "https://blog.example.com/feed.xml" in str(inspector.content)
+            assert "eng-feed" in str(app.query_one("#pane-inspector", Vertical).border_title)
+
+            # Press `1` -> [1] Status Overview
+            await pilot.press("1")
+            await pilot.pause()
+            assert "Faramir Workspace Overview" in str(inspector.content)
+
+            # Press `3` -> [3] Mentions Reader renders Content safely with bracket literals
+            await pilot.press("3")
+            await pilot.pause()
+            mentions_table = app.query_one("#mentions-table", DataTable)
+            assert mentions_table.row_count == 2
+            assert isinstance(inspector.content, Content)
+            reading_text = str(inspector.content)
+            assert "[RFC] Postgres 17 indexing notes [/url] [bold]" in reading_text
+            assert "https://blog.example.com/posts/postgres-17" in reading_text
+            assert "Deep dive on Postgres 17 vacuuming" in reading_text
+
+            # Press `/` to focus search input, type query without triggering `q` or `1`
+            await pilot.press("slash")
+            await pilot.pause()
+            assert isinstance(app.focused, Input)
+            await pilot.press("s", "q", "l", "i", "t", "e")
+            await pilot.pause()
+            assert app.is_running
+            assert mentions_table.row_count == 1
+            assert app.query_one("#pane-mentions", Vertical).border_subtitle == "1 of 1"
+            assert "SQLite WAL mode tips" in str(inspector.content)
+
+            # Escape returns focus to mentions table; `x` opens Export modal
+            await pilot.press("escape")
+            await pilot.pause()
+            assert mentions_table.has_focus
+            await pilot.press("x")
+            await pilot.pause()
+            assert isinstance(app.screen, ExportMentionsModal)
+            export_path = tmp_path / "filtered_out.jsonl"
+            app.screen.query_one("#export-path-input", Input).value = str(export_path)
+            await pilot.click("#btn-export")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert export_path.is_file()
+            assert "SQLite WAL mode tips" in export_path.read_text(encoding="utf-8")
+
+            # Press `4` -> [4] Quarantine Inspector displays violations, NEVER raw_payload/dom
+            await pilot.press("4")
+            await pilot.pause()
+            quarantine_table = app.query_one("#quarantine-table", DataTable)
+            assert quarantine_table.row_count == 1
+            assert isinstance(inspector.content, Content)
+            violations_text = str(inspector.content)
+            assert "min_items" in violations_text
+            assert "Expected >= 1 item [strict]" in violations_text
+            assert "NEVER_RENDER" not in violations_text
+            assert "DOM_SNIPPET_NEVER_RENDER" not in violations_text
+
+    asyncio.run(_run())
+
+
+def test_tui_mouse_navigation_focus_escape_and_command_palette(tmp_path: Path) -> None:
+    config_path, app_config, db_path = _write_sqlite_config(tmp_path)
+    _seed_sample_data(db_path)
+
+    async def _run() -> None:
+        app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+
+            # 1) Click panels directly to switch active focus & green highlight
+            await pilot.click("#pane-mentions")
+            await pilot.pause()
+            assert app.query_one("#pane-mentions", Vertical).has_class("active-pane")
+
+            await pilot.click("#pane-quarantine")
+            await pilot.pause()
+            assert app.query_one("#pane-quarantine", Vertical).has_class("active-pane")
+
+            await pilot.click("#pane-sources")
+            await pilot.pause()
+            assert app.query_one("#pane-sources", Vertical).has_class("active-pane")
+
+            # 2) Press `?` to open floating Command Palette, then Esc closes it cleanly
+            await pilot.press("question_mark")
+            await pilot.pause()
+            assert len(app.screen_stack) > 1
+            assert isinstance(app.screen, CommandPalette)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert len(app.screen_stack) == 1
+
+            # 3) Zero focus trap: focus `#mentions-search`, press Esc -> focus returns to table
+            await pilot.press("3")
+            await pilot.pause()
+            search_input = app.query_one("#mentions-search", Input)
+            search_input.focus()
+            await pilot.pause()
+            assert isinstance(app.focused, Input)
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.query_one("#mentions-table", DataTable).has_focus
+
+            # Single-digit shortcut `4` works immediately after Esc
+            await pilot.press("4")
+            await pilot.pause()
+            assert app.query_one("#pane-quarantine", Vertical).has_class("active-pane")
+
+            # 4) Re-focus search input and click `#pane-quarantine` directly
+            search_input.focus()
+            await pilot.pause()
+            assert isinstance(app.focused, Input)
+            await pilot.click("#pane-quarantine")
+            await pilot.pause()
+            assert app.query_one("#pane-quarantine", Vertical).has_class("active-pane")
+
+            # 5) Command Palette works from inside `#mentions-search` via Ctrl+P and Ctrl+K
+            search_input.focus()
+            await pilot.pause()
+            await pilot.press("ctrl+p")
+            await pilot.pause()
+            assert len(app.screen_stack) > 1
+            assert isinstance(app.screen, CommandPalette)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert len(app.screen_stack) == 1
+
+            search_input.focus()
+            await pilot.pause()
+            await pilot.press("ctrl+k")
+            await pilot.pause()
+            assert len(app.screen_stack) > 1
+            assert isinstance(app.screen, CommandPalette)
+
+    asyncio.run(_run())
+
+
+def test_tui_dropdown_filters_source_enter_and_clear_button(tmp_path: Path) -> None:
+    config_path, app_config, db_path = _write_sqlite_config(tmp_path)
+    _seed_sample_data(db_path)
+
+    async def _run() -> None:
+        app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+
+            # Press Enter on [2] Sources -> filters [3] Mentions to that source and focuses it
+            await pilot.press("enter")
+            await pilot.pause()
+            source_select = app.query_one("#mentions-source-select", Select)
+            assert source_select.value == "eng-feed"
+            assert app.query_one("#pane-mentions", Vertical).has_class("active-pane")
+
+            mentions_table = app.query_one("#mentions-table", DataTable)
+            tag_select = app.query_one("#mentions-tag-select", Select)
+
+            assert mentions_table.row_count == 2
+            tag_values = [val for _, val in tag_select._options]
+            source_values = [val for _, val in source_select._options]
+            assert "bug_report" in tag_values
+            assert "eng-feed" in source_values
+
+            # Select `bug_report` from dropdown without typing
+            tag_select.value = "bug_report"
+            await pilot.pause()
+            assert mentions_table.row_count == 1
+            reading_text = str(app.query_one("#inspector-content", Static).content)
+            assert "Postgres 17" in reading_text
+
+            # Click `#btn-clear-filters` resets dropdowns and restores all mentions
+            await pilot.click("#btn-clear-filters")
+            await pilot.pause()
+            assert tag_select.value == ""
+            assert source_select.value == ""
+            assert mentions_table.row_count == 2
+
+    asyncio.run(_run())
+
+
+def test_tui_remove_source_modal_and_config_helper(tmp_path: Path) -> None:
+    db_path = tmp_path / "faramir.db"
+    db_url = f"sqlite:///{db_path.as_posix()}"
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "# Keep this top comment verbatim\n"
+        f'database_url: "${{DATABASE_URL:-{db_url}}}"\n'
+        "schedule_interval_minutes: 360\n"
+        'user_agent: "FaramirTest/0.1"\n'
+        "default_rate_limit_seconds: 0.1\n"
+        "# Sources section comment\n"
+        "sources:\n"
+        "  - source_id: first-feed\n"
+        "    connector_type: rss_atom\n"
+        '    base_url: "https://first.example.com/feed.xml"\n'
+        "    keywords: []\n"
+        "    require_keyword_match: false\n"
+        "\n"
+        "  - source_id: second-feed\n"
+        "    connector_type: rss_atom\n"
+        '    base_url: "https://second.example.com/feed.xml"\n'
+        "    keywords: []\n"
+        "    require_keyword_match: false\n",
+        encoding="utf-8",
+    )
+    app_config = load_app_config(config_path, environ={})
+
+    async def _run() -> None:
+        app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            sources_table = app.query_one("#sources-table", DataTable)
+            assert sources_table.row_count == 2
+            assert app.query_one("#pane-sources", Vertical).border_subtitle == "1 of 2"
+
+            # Press `d` on Sources -> opens ConfirmRemoveModal
+            await pilot.press("d")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmRemoveModal)
+
+            # Confirm removal -> worker edits config.yaml atomically and refreshes table
+            await pilot.click("#btn-confirm-remove")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert not isinstance(app.screen, ConfirmRemoveModal)
+            assert sources_table.row_count == 1
+            assert "second-feed" in str(sources_table.get_row_at(0)[0])
+            assert app.query_one("#pane-sources", Vertical).border_subtitle == "1 of 1"
+
+            # Verify comments & env placeholder preserved verbatim on disk
+            disk_text = config_path.read_text(encoding="utf-8")
+            assert "# Keep this top comment verbatim" in disk_text
+            assert f'database_url: "${{DATABASE_URL:-{db_url}}}"' in disk_text
+            assert "first-feed" not in disk_text
+            assert "second-feed" in disk_text
+
+            # Remove the final remaining source -> normalizes cleanly to `sources: []`
+            await pilot.press("d")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmRemoveModal)
+            await pilot.click("#btn-confirm-remove")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert sources_table.row_count == 0
+            assert app.query_one("#pane-sources", Vertical).border_subtitle == "0 of 0"
+            final_text = config_path.read_text(encoding="utf-8")
+            assert "# Keep this top comment verbatim" in final_text
+            assert "sources: []" in final_text
+            assert load_app_config(config_path, environ={}).sources == ()
+
+    asyncio.run(_run())
+
+    with pytest.raises(ValueError, match="Unknown source_id"):
+        remove_source_from_config(config_path=config_path, source_id="nonexistent")
+
+
+def test_tui_add_source_modal_probes_and_saves_to_config(tmp_path: Path) -> None:
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+
+    sample_mentions = tuple(
+        RawMention(
+            source_id="news-example-org",
+            external_id=f"rss-{idx}",
+            canonical_url=f"https://news.example.org/item-{idx}",
+            author_handle=f"author{idx}",
+            published_at=_NOW,
+            fetched_at=_NOW,
+            title=f"[News] Story {idx} [/raw]",
+            body=f"Summary body {idx}",
+            selector_version="1.0.0",
+        )
+        for idx in range(1, 4)
+    )
+    preview = DiscoveryPreview(
+        source_id="news-example-org",
+        connector_type=ConnectorType.RSS_ATOM,
+        base_url="https://news.example.org/rss.xml",
+        sample_mentions=sample_mentions,
+        contract_passed=True,
+        contract_violations=(),
+    )
+    fake_service = _FakeDiscoveryService(preview)
+    contexts: list[_FakeDiscoveryContext] = []
+
+    def _fake_discovery_factory(
+        *,
+        user_agent: str = "FaramirBot/0.1",
+        default_rate_limit_seconds: float = 1.0,
+        enable_llm: bool = True,
+        environ: Mapping[str, str] | None = None,
+    ) -> _FakeDiscoveryContext:
+        ctx = _FakeDiscoveryContext(fake_service)
+        contexts.append(ctx)
+        return ctx
+
+    async def _run() -> None:
+        app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            discovery_factory=_fake_discovery_factory,
+            environ={},
+        )
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("a")
+            await pilot.pause()
+            assert isinstance(app.screen, AddSourceModal)
+
+            url_input = app.screen.query_one("#add-url-input", Input)
+            url_input.value = "https://news.example.org/rss.xml"
+            app.screen.query_one("#add-keywords-input", Input).value = "postgres, rust"
+
+            await pilot.click("#btn-probe")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert len(fake_service.calls) == 1
+            assert fake_service.calls[0]["existing_source_ids"] == ("eng-feed",)
+            assert fake_service.calls[0]["keywords"] == ("postgres", "rust")
+            assert contexts and contexts[0].closed is True
+
+            preview_table = app.screen.query_one("#add-preview-table", DataTable)
+            assert preview_table.row_count == 3
+            assert app.screen.query_one("#btn-save", Button).disabled is False
+
+            await pilot.click("#btn-save")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            # Modal dismissed, config reloaded, and Sources table updated
+            assert not isinstance(app.screen, AddSourceModal)
+            sources_table = app.query_one("#sources-table", DataTable)
+            assert sources_table.row_count == 2
+            assert app.query_one("#pane-sources", Vertical).border_subtitle == "1 of 2"
+
+        reloaded = load_app_config(config_path, environ={})
+        source_ids = [s.source_id for s in reloaded.sources]
+        assert source_ids == ["eng-feed", "news-example-org"]
+
+    asyncio.run(_run())
+
+
+def test_tui_quarantine_heal_without_llm_notifies_byok_env_vars(tmp_path: Path) -> None:
+    config_path, app_config, db_path = _write_sqlite_config(tmp_path)
+    _seed_sample_data(db_path)
+
+    async def _run() -> None:
+        app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            environ={},
+        )
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("4")
+            await pilot.pause()
+            await pilot.press("h")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            joined = " ".join(app.recent_notifications)
+            assert "FARAMIR_LLM_BASE_URL" in joined
+            assert "FARAMIR_LLM_MODEL" in joined
+            activity = str(app.query_one("#activity-log", Static).content)
+            assert "FARAMIR_LLM_BASE_URL" in activity
+
+    asyncio.run(_run())
+
+
+def test_save_llm_env_settings_preserves_unrelated_entries_and_validates(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "# Keep this comment\n"
+        'DATABASE_URL="postgresql://faramir:secret@db.internal:5432/faramir"\n'
+        "# FARAMIR_LLM_BASE_URL=\n"
+        "# FARAMIR_LLM_MODEL=\n"
+        "# FARAMIR_LLM_API_KEY=\n",
+        encoding="utf-8",
+    )
+
+    secret_key = "sk-live#test$VAR'quoted\\tail"
+    save_llm_env_settings(
+        env_path=env_path,
+        base_url="https://openrouter.ai/api/v1",
+        model="deepseek/deepseek-chat",
+        api_key=secret_key,
+    )
+
+    raw_text = env_path.read_text(encoding="utf-8")
+    assert "# Keep this comment" in raw_text
+    assert 'DATABASE_URL="postgresql://faramir:secret@db.internal:5432/faramir"' in raw_text
+    parsed = dotenv_values(env_path)
+    assert parsed["FARAMIR_LLM_BASE_URL"] == "https://openrouter.ai/api/v1"
+    assert parsed["FARAMIR_LLM_MODEL"] == "deepseek/deepseek-chat"
+    assert parsed["FARAMIR_LLM_API_KEY"] == secret_key
+
+    # Keep existing key when keep_existing_key=True
+    save_llm_env_settings(
+        env_path=env_path,
+        base_url="https://api.openai.com/v1",
+        model="gpt-4o-mini",
+        api_key=None,
+        keep_existing_key=True,
+    )
+    parsed_kept = dotenv_values(env_path)
+    assert parsed_kept["FARAMIR_LLM_BASE_URL"] == "https://api.openai.com/v1"
+    assert parsed_kept["FARAMIR_LLM_MODEL"] == "gpt-4o-mini"
+    assert parsed_kept["FARAMIR_LLM_API_KEY"] == secret_key
+
+    # Validation rejects non-http URLs, embedded credentials, and newline injection
+    with pytest.raises(ValueError, match="http://"):
+        save_llm_env_settings(env_path=env_path, base_url="ftp://bad.example", model="m")
+    with pytest.raises(ValueError, match="username or password"):
+        save_llm_env_settings(
+            env_path=env_path, base_url="https://user:pass@api.example/v1", model="m"
+        )
+    with pytest.raises(ValueError, match="control characters"):
+        save_llm_env_settings(
+            env_path=env_path,
+            base_url="https://api.openai.com/v1",
+            model="gpt-4o-mini",
+            api_key="sk-bad\nINJECTED=1",
+        )
+
+    # Clear unsets only FARAMIR_LLM_* keys while keeping DATABASE_URL intact
+    save_llm_env_settings(env_path=env_path, clear=True)
+    parsed_cleared = dotenv_values(env_path)
+    assert parsed_cleared["DATABASE_URL"] == "postgresql://faramir:secret@db.internal:5432/faramir"
+    assert "FARAMIR_LLM_BASE_URL" not in parsed_cleared
+    assert "FARAMIR_LLM_MODEL" not in parsed_cleared
+    assert "FARAMIR_LLM_API_KEY" not in parsed_cleared
+
+
+def test_tui_llm_settings_modal_saves_masks_secret_and_clears(tmp_path: Path) -> None:
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+    secret_key = "sk-super-secret-do-not-leak-999"
+
+    async def _run() -> None:
+        app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("k")
+            await pilot.pause()
+            assert isinstance(app.screen, LlmSettingsModal)
+
+            key_input = app.screen.query_one("#llm-api-key-input", Input)
+            assert key_input.password is True
+
+            app.screen.query_one("#llm-base-url-input", Input).value = "https://api.openai.com/v1"
+            app.screen.query_one("#llm-model-input", Input).value = "gpt-4o-mini"
+            key_input.value = secret_key
+
+            await pilot.click("#btn-llm-save")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert not isinstance(app.screen, LlmSettingsModal)
+            assert app._environ["FARAMIR_LLM_BASE_URL"] == "https://api.openai.com/v1"
+            assert app._environ["FARAMIR_LLM_MODEL"] == "gpt-4o-mini"
+            assert app._environ["FARAMIR_LLM_API_KEY"] == secret_key
+
+            # Secret key must NEVER leak into Activity Log, notifications, or Overview
+            activity_text = str(app.query_one("#activity-log", Static).content)
+            notifications_text = " ".join(app.recent_notifications)
+            assert secret_key not in activity_text
+            assert secret_key not in notifications_text
+            assert "gpt-4o-mini" in activity_text
+
+            await pilot.press("1")
+            await pilot.pause()
+            overview_text = str(app.query_one("#inspector-content", Static).content)
+            assert "gpt-4o-mini" in overview_text
+            assert secret_key not in overview_text
+
+            # Verify persisted to sibling .env
+            env_path = tmp_path / ".env"
+            assert env_path.is_file()
+            assert dotenv_values(env_path)["FARAMIR_LLM_API_KEY"] == secret_key
+
+            # Re-open modal and clear settings
+            await pilot.press("k")
+            await pilot.pause()
+            assert isinstance(app.screen, LlmSettingsModal)
+            await pilot.click("#btn-llm-clear")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert "FARAMIR_LLM_BASE_URL" not in app._environ
+            assert "FARAMIR_LLM_MODEL" not in app._environ
+            assert "FARAMIR_LLM_API_KEY" not in app._environ
+            assert "FARAMIR_LLM_API_KEY" not in dotenv_values(env_path)
+
+    asyncio.run(_run())
+
+
+def test_tui_ctrl_v_pastes_system_clipboard_into_modal_and_search_inputs(tmp_path: Path) -> None:
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+    clipboard_value = "https://blog.rust-lang.org/feed.xml\nextra-line-ignored"
+
+    async def _run() -> None:
+        app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            environ={},
+            clipboard_reader=lambda: clipboard_value,
+        )
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+
+            # 1) Paste into AddSourceModal URL input via Ctrl+V
+            await pilot.press("a")
+            await pilot.pause()
+            assert isinstance(app.screen, AddSourceModal)
+            await pilot.press("ctrl+v")
+            await pilot.pause()
+            url_input = app.screen.query_one("#add-url-input", Input)
+            assert url_input.value == "https://blog.rust-lang.org/feed.xml"
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # 2) Paste into LlmSettingsModal masked API key input via Ctrl+V
+            await pilot.press("k")
+            await pilot.pause()
+            assert isinstance(app.screen, LlmSettingsModal)
+            key_input = app.screen.query_one("#llm-api-key-input", Input)
+            key_input.focus()
+            await pilot.pause()
+            await pilot.press("ctrl+v")
+            await pilot.pause()
+            assert key_input.value == "https://blog.rust-lang.org/feed.xml"
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # 3) Paste into Mentions inline search input via Ctrl+V
+            await pilot.press("3")
+            await pilot.pause()
+            await pilot.press("slash")
+            await pilot.pause()
+            await pilot.press("ctrl+v")
+            await pilot.pause()
+            assert (
+                app.query_one("#mentions-search", Input).value
+                == "https://blog.rust-lang.org/feed.xml"
+            )
+
+    asyncio.run(_run())
+
+
+def test_tui_resize_from_narrow_to_wide_restores_two_column_layout(tmp_path: Path) -> None:
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+
+    async def _run() -> None:
+        app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        async with app.run_test(size=(80, 30), notifications=True) as pilot:
+            await pilot.pause()
+            grid = app.query_one("#main-grid")
+            left_col = app.query_one("#left-col")
+            right_col = app.query_one("#right-col")
+
+            assert grid.has_class("narrow")
+            assert left_col.region.y < right_col.region.y
+
+            # Enlarge terminal past breakpoint -> restores side-by-side 2-column layout
+            await pilot.resize_terminal(140, 40)
+            await pilot.pause()
+            assert not grid.has_class("narrow")
+            assert left_col.region.x < right_col.region.x
+            assert left_col.region.y == right_col.region.y
+
+            # Shrink back below breakpoint -> returns cleanly to stacked narrow layout
+            await pilot.resize_terminal(80, 30)
+            await pilot.pause()
+            assert grid.has_class("narrow")
+            assert left_col.region.y < right_col.region.y
+
+    asyncio.run(_run())
+
+
+def test_tui_edit_config_without_editor_shows_path_notification(tmp_path: Path) -> None:
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+
+    async def _run() -> None:
+        app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("e")
+            await pilot.pause()
+
+            joined = " ".join(app.recent_notifications)
+            assert str(config_path.resolve()) in joined
+            assert "$EDITOR" in joined
+
+    asyncio.run(_run())
+
+
+def test_tui_logging_silencer_detaches_and_restores_stream_handlers(tmp_path: Path) -> None:
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+    faramir_logger = logging.getLogger("faramir")
+    sentinel_handler = logging.StreamHandler(sys.stderr)
+    faramir_logger.addHandler(sentinel_handler)
+
+    async def _run() -> None:
+        app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            assert sentinel_handler not in faramir_logger.handlers
+            logging.getLogger("faramir.test").warning("Background warning [test]")
+            await pilot.pause()
+            assert any("Background warning [test]" in msg for _, msg in app.log_buffer)
+            assert any("Background warning [test]" in msg for msg in app.recent_notifications)
+            assert "Background warning [test]" in str(
+                app.query_one("#activity-log", Static).content
+            )
+
+        assert sentinel_handler in faramir_logger.handlers
+
+    try:
+        asyncio.run(_run())
+    finally:
+        if sentinel_handler in faramir_logger.handlers:
+            faramir_logger.removeHandler(sentinel_handler)
+
+
+def test_cli_ui_missing_textual_extra_prints_install_hint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config_path, _, _ = _write_sqlite_config(tmp_path)
+    real_import = builtins.__import__
+
+    def _blocking_import(
+        name: str,
+        globals: Mapping[str, object] | None = None,
+        locals: Mapping[str, object] | None = None,
+        fromlist: Sequence[str] = (),
+        level: int = 0,
+    ) -> Any:
+        if name == "faramir.interfaces.tui.app" or name.startswith("textual"):
+            raise ImportError("No module named 'textual'")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _blocking_import)
+    result = _RUNNER.invoke(cli_mod.app, ["ui", "--config", str(config_path)])
+    assert result.exit_code == 1
+    assert 'pip install "faramir[tui]"' in result.stderr
+
+
+def test_cli_ui_missing_config_prints_init_hint(tmp_path: Path) -> None:
+    missing_cfg = tmp_path / "does-not-exist.yaml"
+    result = _RUNNER.invoke(cli_mod.app, ["ui", "--config", str(missing_cfg)])
+    assert result.exit_code == 1
+    assert "faramir init" in result.stderr
+
+
+def test_cli_bare_non_tty_prints_help_without_launching_tui(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launched: list[Path] = []
+    monkeypatch.setattr(cli_mod, "_is_interactive_terminal", lambda: False)
+    monkeypatch.setattr(
+        cli_mod,
+        "_load_tui_runner",
+        lambda: lambda *, config_path, config: launched.append(config_path),
+    )
+
+    result = _RUNNER.invoke(cli_mod.app, [])
+    assert result.exit_code == 0
+    assert "Usage:" in result.stdout
+    assert "Public Signal Ingestion Engine" in result.stdout
+    assert launched == []
+
+
+def test_cli_bare_plain_flag_prints_help_even_in_tty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launched: list[Path] = []
+    monkeypatch.setattr(cli_mod, "_is_interactive_terminal", lambda: True)
+    monkeypatch.setattr(
+        cli_mod,
+        "_load_tui_runner",
+        lambda: lambda *, config_path, config: launched.append(config_path),
+    )
+
+    result = _RUNNER.invoke(cli_mod.app, ["--plain"])
+    assert result.exit_code == 0
+    assert "Usage:" in result.stdout
+    assert launched == []
+
+
+def test_cli_bare_tty_missing_textual_prints_help_and_install_tip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli_mod, "_is_interactive_terminal", lambda: True)
+    real_import = builtins.__import__
+
+    def _blocking_import(
+        name: str,
+        globals: Mapping[str, object] | None = None,
+        locals: Mapping[str, object] | None = None,
+        fromlist: Sequence[str] = (),
+        level: int = 0,
+    ) -> Any:
+        if name == "faramir.interfaces.tui.app" or name.startswith("textual"):
+            raise ImportError("No module named 'textual'")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _blocking_import)
+
+    result = _RUNNER.invoke(cli_mod.app, [])
+    assert result.exit_code == 0
+    assert "Usage:" in result.stdout
+    assert 'pip install "faramir[tui]"' in result.stderr
+
+
+def test_cli_bare_tty_existing_config_loads_dotenv_and_launches_tui(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config_path, _, _ = _write_sqlite_config(tmp_path)
+    dotenv_calls: list[Path | None] = []
+    launched: list[tuple[Path, AppConfig]] = []
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli_mod, "_is_interactive_terminal", lambda: True)
+    monkeypatch.setattr(
+        cli_mod,
+        "load_dotenv_if_present",
+        lambda path=None: dotenv_calls.append(path),
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "_load_tui_runner",
+        lambda: lambda *, config_path, config: launched.append((config_path, config)),
+    )
+
+    result = _RUNNER.invoke(cli_mod.app, [])
+    assert result.exit_code == 0, result.output
+    assert dotenv_calls == [Path("config.yaml")]
+    assert len(launched) == 1
+    assert launched[0][0].resolve() == config_path.resolve()
+    assert launched[0][1].sources[0].source_id == "eng-feed"
+
+
+def test_cli_bare_tty_missing_config_confirm_creates_sqlite_config_and_launches(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    launched: list[tuple[Path, AppConfig]] = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(cli_mod, "_is_interactive_terminal", lambda: True)
+    monkeypatch.setattr(
+        cli_mod,
+        "_load_tui_runner",
+        lambda: lambda *, config_path, config: launched.append((config_path, config)),
+    )
+
+    result = _RUNNER.invoke(cli_mod.app, [], input="y\n")
+    assert result.exit_code == 0, result.output
+    created_cfg = tmp_path / "config.yaml"
+    assert created_cfg.is_file()
+    assert len(launched) == 1
+    assert launched[0][0].resolve() == created_cfg.resolve()
+    assert launched[0][1].database_url.startswith("sqlite:///")
+
+
+def test_cli_bare_tty_missing_config_decline_leaves_disk_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    launched: list[Path] = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli_mod, "_is_interactive_terminal", lambda: True)
+    monkeypatch.setattr(
+        cli_mod,
+        "_load_tui_runner",
+        lambda: lambda *, config_path, config: launched.append(config_path),
+    )
+
+    result = _RUNNER.invoke(cli_mod.app, [], input="n\n")
+    assert result.exit_code == 0, result.output
+    assert not (tmp_path / "config.yaml").exists()
+    assert list(tmp_path.iterdir()) == []
+    assert "faramir init" in result.stdout
+    assert launched == []
+
+
+def test_dip_textual_isolated_to_tui_package_and_lazy_in_cli() -> None:
+    src_root = _REPO_ROOT / "src" / "faramir"
+    tui_dir = src_root / "interfaces" / "tui"
+
+    offenders: list[str] = []
+    for py_file in src_root.rglob("*.py"):
+        if tui_dir in py_file.parents:
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "textual" or alias.name.startswith("textual."):
+                        offenders.append(f"{py_file}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                if module == "textual" or module.startswith("textual."):
+                    offenders.append(f"{py_file}: from {module} import ...")
+
+    assert offenders == [], f"Unexpected textual imports outside interfaces/tui: {offenders}"
+
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "import faramir.interfaces.cli; "
+                "assert not any(m == 'textual' or m.startswith('textual.') for m in sys.modules)"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, f"cli eagerly imported textual: {probe.stderr}"
