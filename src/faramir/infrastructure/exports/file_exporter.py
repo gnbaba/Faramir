@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import csv
+import json
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from faramir.domain import Mention
 
@@ -24,6 +26,7 @@ CSV_HEADERS: tuple[str, ...] = (
     "selector_version",
 )
 
+_FIXED_HEADERS_LOWER: frozenset[str] = frozenset(h.lower() for h in CSV_HEADERS)
 _FORMULA_PREFIXES: frozenset[str] = frozenset({"=", "+", "-", "@", "\t", "\r"})
 
 
@@ -38,9 +41,39 @@ def _sanitize_csv_cell(value: str | None) -> str:
     return value
 
 
-def _mention_to_csv_row(mention: Mention) -> list[str]:
+def _format_extra_csv_value(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, list):
+        return _sanitize_csv_cell("|".join(str(item) for item in value))
+    if isinstance(value, str):
+        return _sanitize_csv_cell(value)
+    return _sanitize_csv_cell(json.dumps(value, sort_keys=True, separators=(",", ":")))
+
+
+def _resolve_extra_csv_columns(mentions: Sequence[Mention]) -> tuple[tuple[str, str], ...]:
+    extra_keys = sorted({key for mention in mentions for key in mention.extra_fields})
+    used_lower = set(_FIXED_HEADERS_LOWER)
+    columns: list[tuple[str, str]] = []
+    for key in extra_keys:
+        header = f"extra_{key}" if key.lower() in _FIXED_HEADERS_LOWER else key
+        while header.lower() in used_lower:
+            header = f"extra_{header}"
+        used_lower.add(header.lower())
+        columns.append((key, header))
+    return tuple(columns)
+
+
+def _mention_to_csv_row(
+    mention: Mention,
+    extra_columns: Sequence[tuple[str, str]] = (),
+) -> list[str]:
     joined_tags = "|".join(mention.tags)
-    return [
+    row = [
         _sanitize_csv_cell(mention.source_id),
         _sanitize_csv_cell(mention.external_id),
         _sanitize_csv_cell(mention.canonical_url),
@@ -57,6 +90,9 @@ def _mention_to_csv_row(mention: Mention) -> list[str]:
         _sanitize_csv_cell(mention.near_dup_cluster_id),
         _sanitize_csv_cell(mention.selector_version),
     ]
+    for key, _header in extra_columns:
+        row.append(_format_extra_csv_value(mention.extra_fields.get(key)))
+    return row
 
 
 class JsonlExporter:
@@ -82,10 +118,12 @@ class CsvExporter:
         path = Path(destination)
         path.parent.mkdir(parents=True, exist_ok=True)
         count = 0
+        extra_columns = _resolve_extra_csv_columns(mentions)
+        headers = (*CSV_HEADERS, *(header for _key, header in extra_columns))
         with path.open("w", encoding="utf-8", newline="") as fh:
             writer = csv.writer(fh)
-            writer.writerow(CSV_HEADERS)
+            writer.writerow(headers)
             for mention in mentions:
-                writer.writerow(_mention_to_csv_row(mention))
+                writer.writerow(_mention_to_csv_row(mention, extra_columns))
                 count += 1
         return count

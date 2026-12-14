@@ -22,6 +22,8 @@ from faramir.interfaces.bootstrap import (
 
 _MAX_PAGE_LIMIT = 50
 _MAX_BODY_CHARS = 2000
+_MAX_EXTRA_STR_CHARS = 200
+_MAX_EXTRA_LIST_ITEMS = 5
 _BASELINE_WINDOW_DAYS = 7
 
 _READ_ONLY_ANNOTATIONS = ToolAnnotations(
@@ -60,6 +62,22 @@ def _truncate_body(body: str, max_chars: int) -> tuple[str, bool]:
     return f"{body[: max_chars - 3].rstrip()}...", True
 
 
+def _preview_extra_value(value: Any) -> Any:
+    if isinstance(value, str):
+        if len(value) > _MAX_EXTRA_STR_CHARS:
+            return f"{value[: _MAX_EXTRA_STR_CHARS - 3].rstrip()}..."
+        return value
+    if isinstance(value, list):
+        return [_preview_extra_value(item) for item in value[:_MAX_EXTRA_LIST_ITEMS]]
+    if isinstance(value, dict):
+        return {str(k): _preview_extra_value(v) for k, v in value.items()}
+    return value
+
+
+def _preview_extra_fields(extra_fields: dict[str, Any]) -> dict[str, Any]:
+    return {key: _preview_extra_value(val) for key, val in extra_fields.items()}
+
+
 def _serialize_mention_summary(mention: Mention, body_max_chars: int) -> dict[str, Any]:
     excerpt, truncated = _truncate_body(mention.body, body_max_chars)
     return {
@@ -78,6 +96,8 @@ def _serialize_mention_summary(mention: Mention, body_max_chars: int) -> dict[st
         "rating": mention.rating,
         "tags": list(mention.tags),
         "near_dup_cluster_id": mention.near_dup_cluster_id,
+        "schema_preset": mention.schema_preset,
+        "extra_fields": _preview_extra_fields(mention.extra_fields),
     }
 
 

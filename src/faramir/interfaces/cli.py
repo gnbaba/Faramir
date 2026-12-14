@@ -19,6 +19,7 @@ from faramir.connectors.registry import build_default_registry
 from faramir.domain.enums import ConnectorType, QuarantineStatus, RunStatus
 from faramir.domain.exceptions import FetchError, NeedsPaidApiError, PolicyBlockedError
 from faramir.domain.models import RawDocument, SourceConfig
+from faramir.domain.schemas import ExtractionFieldSpec, ExtractionFieldType, ExtractionPreset
 from faramir.domain.selectors import SelectorVersionRecord
 from faramir.harness.fixture_runner import (
     FixtureCaseResult,
@@ -401,6 +402,49 @@ def init(
     )
 
 
+def _parse_preset_option(raw_preset: str) -> ExtractionPreset:
+    cleaned = raw_preset.strip().lower()
+    try:
+        return ExtractionPreset(cleaned)
+    except ValueError as exc:
+        valid = ", ".join(p.value for p in ExtractionPreset)
+        raise typer.BadParameter(
+            f"Unknown preset {raw_preset!r}. Expected one of: {valid}."
+        ) from exc
+
+
+def _parse_field_option(raw_field: str) -> ExtractionFieldSpec:
+    parts = [part.strip() for part in raw_field.split(":")]
+    if len(parts) not in (2, 3) or not parts[0] or not parts[1]:
+        raise typer.BadParameter(
+            f"Invalid --field {raw_field!r}. Expected 'name:type' or 'name:type:required'."
+        )
+    name, raw_type = parts[0], parts[1].lower()
+    try:
+        field_type = ExtractionFieldType(raw_type)
+    except ValueError as exc:
+        valid = ", ".join(ft.value for ft in ExtractionFieldType)
+        raise typer.BadParameter(
+            f"Unknown field type {raw_type!r} in --field {raw_field!r}. Expected one of: {valid}."
+        ) from exc
+    required = False
+    if len(parts) == 3:
+        flag = parts[2].lower()
+        if flag in ("required", "true", "1"):
+            required = True
+        elif flag in ("optional", "false", "0"):
+            required = False
+        else:
+            raise typer.BadParameter(
+                f"Invalid required flag {parts[2]!r} in --field {raw_field!r}. "
+                "Expected 'required' or 'optional'."
+            )
+    try:
+        return ExtractionFieldSpec(name=name, field_type=field_type, required=required)
+    except ValidationError as exc:
+        raise typer.BadParameter(f"Invalid --field {raw_field!r}: {exc}") from exc
+
+
 @app.command()
 def add(
     ctx: typer.Context,
@@ -416,6 +460,20 @@ def add(
     keywords: Annotated[
         str | None,
         typer.Option("--keywords", help="Comma-separated watchlist keywords (optional)."),
+    ] = None,
+    preset: Annotated[
+        str,
+        typer.Option(
+            "--preset",
+            help="Extraction schema preset (mention, article, product, job, custom).",
+        ),
+    ] = ExtractionPreset.MENTION.value,
+    field: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--field",
+            help="Repeatable custom field spec: name:type[:required].",
+        ),
     ] = None,
     yes: Annotated[
         bool,
@@ -434,6 +492,11 @@ def add(
         )
         raise typer.Exit(code=1)
 
+    parsed_preset = _parse_preset_option(preset)
+    parsed_fields = tuple(_parse_field_option(spec) for spec in (field or ()))
+    if parsed_fields and parsed_preset == ExtractionPreset.MENTION:
+        parsed_preset = ExtractionPreset.CUSTOM
+
     load_dotenv_if_present(config)
     existing_ids = _read_existing_source_ids(config)
     parsed_keywords = tuple(
@@ -451,6 +514,8 @@ def add(
                 source_id=source_id,
                 existing_source_ids=existing_ids,
                 keywords=parsed_keywords,
+                preset=parsed_preset,
+                fields=parsed_fields,
             )
     except (PolicyBlockedError, NeedsPaidApiError, FetchError, ValueError) as exc:
         typer.echo(f"Discovery failed: {_sanitize_error(exc)}", err=True)
@@ -490,6 +555,8 @@ def add(
             connector_type=preview.connector_type,
             base_url=preview.base_url,
             keywords=parsed_keywords,
+            preset=parsed_preset,
+            fields=parsed_fields,
             selector_path=(
                 f"selectors/{preview.source_id}.yaml"
                 if selector_yaml_to_save is not None
