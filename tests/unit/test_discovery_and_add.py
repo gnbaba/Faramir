@@ -1159,7 +1159,11 @@ def test_discovery_stamps_preset_and_cli_add_writes_plain_yaml_primitives(
     cfg_path.write_text('database_url: "sqlite:///faramir.db"\nsources: []\n', encoding="utf-8")
 
     @contextmanager
-    def _fake_discovery_ctx(*, enable_llm: bool = True) -> Iterator[Any]:
+    def _fake_discovery_ctx(
+        *,
+        enable_llm: bool = True,
+        memory_dir: Path | None = None,
+    ) -> Iterator[Any]:
         class _Holder:
             def __init__(self, svc: SourceDiscoveryService) -> None:
                 self.service = svc

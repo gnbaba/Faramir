@@ -546,6 +546,7 @@ def test_tui_add_source_modal_probes_and_saves_to_config(tmp_path: Path) -> None
         default_rate_limit_seconds: float = 1.0,
         enable_llm: bool = True,
         environ: Mapping[str, str] | None = None,
+        memory_dir: Path | None = None,
     ) -> _FakeDiscoveryContext:
         ctx = _FakeDiscoveryContext(fake_service)
         contexts.append(ctx)
@@ -1340,6 +1341,7 @@ def test_tui_add_source_modal_preset_selector_and_extra_fields_safe_reader(
         default_rate_limit_seconds: float = 1.0,
         enable_llm: bool = True,
         environ: Mapping[str, str] | None = None,
+        memory_dir: Path | None = None,
     ) -> _FakeDiscoveryContext:
         return _FakeDiscoveryContext(fake_service)
 
@@ -1486,6 +1488,33 @@ def test_tui_compile_studio_modal_compile_save_and_80x24_visibility(tmp_path: Pa
             activity_text = str(app.query_one("#activity-log", Static).content)
             assert "compiled" in activity_text
             assert "tui-digest.csv" in activity_text
+
+            # Compile Obsidian Vault bundle from CompileStudioModal
+            app.clear_notifications()
+            await pilot.pause()
+            await pilot.press("C")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(app.screen, CompileStudioModal)
+            fmt_select: Select[str] = app.screen.query_one("#compile-format-select", Select)
+            fmt_select.value = "obsidian_vault"
+            app.screen.query_one("#compile-recipe-name", Input).value = "tui-vault"
+            app.screen.query_one("#compile-output-filename", Input).value = ""
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.click("#btn-compile-run")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert not isinstance(app.screen, CompileStudioModal)
+            vault_dir = tmp_path / "exports" / "tui-vault-vault"
+            assert (vault_dir / "_index.md").is_file()
+            assert len(list((vault_dir / "notes").glob("*.md"))) >= 1
+            vault_log = str(app.query_one("#activity-log", Static).content)
+            assert "obsidian_vault" in vault_log
+            assert "written=" in vault_log
+            assert "unchanged=" in vault_log
+            assert "skipped=" in vault_log
 
         # Verify pinned footer buttons remain completely visible at 80x24 size
         compact_app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})

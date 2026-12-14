@@ -176,15 +176,38 @@ class FakeSelectorRepairer:
         current_spec: d.SelectorConfig,
         *,
         extraction_schema: d.ExtractionSchema | None = None,
+        site_playbook: str | None = None,
     ) -> d.RepairProposal | None:
         return None
+
+
+class FakeSiteMemoryStore:
+    def load(self, domain: str) -> d.SitePlaybook | None:
+        return None
+
+    def record_facts(
+        self,
+        domain: str,
+        *,
+        requires_js: bool | None = None,
+        verified_preset: str | None = None,
+        verified_item_selector: str | None = None,
+        verified_extra_fields: Sequence[str] | None = None,
+        last_verified_at: datetime | None = None,
+        last_status: str | None = None,
+    ) -> d.SitePlaybook | None:
+        return None
+
+    def list_domains(self) -> tuple[str, ...]:
+        return ()
+
 
 def _assert_typed_fakes(
     r: p.RobotsPolicy, rl: p.RateLimiter, hc: p.HttpCache, f: p.Fetcher, pa: p.Parser,
     co: p.Connector, n: p.Normalizer, de: p.Deduplicator, t: p.Tagger, ex: p.Exporter,
     mr: p.MentionRepository, rr: p.RunRepository, cr: p.CheckpointRepository,
     sr: p.SelectorRepository, qr: p.QuarantineRepository, cv: p.ContractValidator,
-    al: p.AlertSink, rep: p.SelectorRepairer,
+    al: p.AlertSink, rep: p.SelectorRepairer, mem: p.SiteMemoryStore,
 ) -> tuple[tuple[type[object], object], ...]:
     return (
         (p.RobotsPolicy, r), (p.RateLimiter, rl), (p.HttpCache, hc), (p.Fetcher, f),
@@ -192,18 +215,18 @@ def _assert_typed_fakes(
         (p.Tagger, t), (p.Exporter, ex), (p.MentionRepository, mr), (p.RunRepository, rr),
         (p.CheckpointRepository, cr), (p.SelectorRepository, sr),
         (p.QuarantineRepository, qr), (p.ContractValidator, cv),
-        (p.AlertSink, al), (p.SelectorRepairer, rep),
+        (p.AlertSink, al), (p.SelectorRepairer, rep), (p.SiteMemoryStore, mem),
     )
 
-def test_all_18_protocols_are_synchronous_and_runtime_checkable() -> None:
+def test_all_19_protocols_are_synchronous_and_runtime_checkable() -> None:
     pairs = _assert_typed_fakes(
         FakeRobotsPolicy(), FakeRateLimiter(), FakeHttpCache(), FakeFetcher(), FakeParser(),
         FakeConnector(), FakeNormalizer(), FakeDeduplicator(), FakeTagger(), FakeExporter(),
         FakeMentionRepository(), FakeRunRepository(), FakeCheckpointRepository(),
         FakeSelectorRepository(), FakeQuarantineRepository(), FakeContractValidator(),
-        FakeAlertSink(), FakeSelectorRepairer(),
+        FakeAlertSink(), FakeSelectorRepairer(), FakeSiteMemoryStore(),
     )
-    assert len(pairs) == 18
+    assert len(pairs) == 19
     for protocol_cls, fake_instance in pairs:
         assert isinstance(fake_instance, protocol_cls)
         for name, member in inspect.getmembers(protocol_cls):

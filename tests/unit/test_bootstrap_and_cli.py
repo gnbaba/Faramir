@@ -620,7 +620,11 @@ def test_cli_run_exit_codes_and_zero_llm_flags(
         )
         res = _RUNNER.invoke(cli_mod.app, ["run", "--config", str(cfg_path)])
         assert res.exit_code == 0, res.output
-        assert build_kwargs[-1] == {"include_healing": False, "enable_llm": False}
+        assert build_kwargs[-1] == {
+            "include_healing": False,
+            "enable_llm": False,
+            "memory_dir": cfg_path.resolve().parent / "memory",
+        }
 
     for bad_status in (RunStatus.QUARANTINED, RunStatus.FAILED):
         monkeypatch.setattr(

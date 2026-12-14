@@ -338,6 +338,7 @@ class ScriptedRepairer:
         current_spec: SelectorConfig,
         *,
         extraction_schema: ExtractionSchema | None = None,
+        site_playbook: str | None = None,
     ) -> RepairProposal | None:
         self.reports.append(report)
         self.schemas.append(extraction_schema)
@@ -1115,6 +1116,7 @@ def test_permanent_llm_errors_fail_fast_on_attempt_1(
             current_spec: SelectorConfig,
             *,
             extraction_schema: ExtractionSchema | None = None,
+            site_playbook: str | None = None,
         ) -> RepairProposal | None:
             nonlocal calls
             calls += 1
@@ -1158,6 +1160,7 @@ def test_transient_llm_error_retries_bounded_and_cancellation_aborts_heal_loop()
             current_spec: SelectorConfig,
             *,
             extraction_schema: ExtractionSchema | None = None,
+            site_playbook: str | None = None,
         ) -> RepairProposal | None:
             nonlocal attempts_seen
             attempts_seen += 1
