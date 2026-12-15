@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import logging
 import os
@@ -62,6 +63,7 @@ from faramir.interfaces.tui.modals import (
     ConfirmRemoveModal,
     DiscoveryFactory,
     ExportMentionsModal,
+    LlmListModelsFn,
     LlmProbeFn,
     LlmSettingsModal,
     LlmSettingsResult,
@@ -133,6 +135,13 @@ def _truncate_text(text: str, max_len: int = 44) -> str:
     collapsed = " ".join(text.split())
     if not collapsed:
         return "-"
+    if len(collapsed) <= max_len:
+        return collapsed
+    return f"{collapsed[: max_len - 3].rstrip()}..."
+
+
+def _truncate_toast(message: str, max_len: int = 220) -> str:
+    collapsed = " ".join(message.split())
     if len(collapsed) <= max_len:
         return collapsed
     return f"{collapsed[: max_len - 3].rstrip()}..."
@@ -552,6 +561,7 @@ class FaramirTuiApp(App[None]):
         environ: Mapping[str, str] | None = None,
         clipboard_reader: ClipboardReader | None = None,
         probe_fn: LlmProbeFn | None = None,
+        list_models_fn: LlmListModelsFn | None = None,
     ) -> None:
         super().__init__()
         self._config_path = config_path
@@ -563,6 +573,7 @@ class FaramirTuiApp(App[None]):
         self._environ: dict[str, str] = dict(os.environ if environ is None else environ)
         self._clipboard_reader: ClipboardReader = clipboard_reader or _read_system_clipboard
         self._probe_fn: LlmProbeFn | None = probe_fn
+        self._list_models_fn: LlmListModelsFn | None = list_models_fn
 
         self._db: DbReadContainer | None = None
         self._active_pane: PaneName = "sources"
@@ -803,7 +814,7 @@ class FaramirTuiApp(App[None]):
             else ("warn" if severity == "warning" else "info")
         )
         self._append_activity(level, message)
-        self.notify(escape(message), title=escape(title), severity=severity)
+        self.notify(_truncate_toast(message), title=title, severity=severity, markup=False)
 
     def _forward_log_notification(self, message: str, severity: SeverityLevel) -> None:
         if not self.is_running:
@@ -1406,11 +1417,21 @@ class FaramirTuiApp(App[None]):
             f"({len(self._config.sources)} sources, backend={self._backend_label()})",
         )
         self.recent_notifications.append(f"Reloaded {self._config_path.name}")
-        self.notify(escape(f"Reloaded {self._config_path.name}"))
+        self.notify(f"Reloaded {self._config_path.name}", markup=False)
 
     def action_configure_llm(self) -> None:
         env_path = self._config_path.resolve().parent / ".env"
         existing_key = self._environ.get("FARAMIR_LLM_API_KEY", "").strip() or None
+        raw_max_tokens = self._environ.get("FARAMIR_LLM_MAX_TOKENS", "").strip()
+        current_max_tokens: int | None = None
+        if raw_max_tokens:
+            with contextlib.suppress(ValueError):
+                parsed = int(raw_max_tokens)
+                if 512 <= parsed <= 32768:
+                    current_max_tokens = parsed
+        current_disable_thinking = self._environ.get(
+            "FARAMIR_LLM_DISABLE_THINKING", ""
+        ).strip().lower() in {"1", "true", "yes"}
         modal = LlmSettingsModal(
             env_path=env_path,
             current_base_url=self._environ.get("FARAMIR_LLM_BASE_URL", ""),
@@ -1418,6 +1439,9 @@ class FaramirTuiApp(App[None]):
             has_api_key=bool(existing_key),
             existing_api_key=existing_key,
             probe_fn=self._probe_fn,
+            current_max_tokens=current_max_tokens,
+            current_disable_thinking=current_disable_thinking,
+            list_models_fn=self._list_models_fn,
         )
         self.push_screen(modal, callback=self._on_llm_settings_dismissed)
 
@@ -1425,14 +1449,20 @@ class FaramirTuiApp(App[None]):
         if result is None:
             return
         if result.cleared:
-            for key in ("FARAMIR_LLM_BASE_URL", "FARAMIR_LLM_MODEL", "FARAMIR_LLM_API_KEY"):
+            for key in (
+                "FARAMIR_LLM_BASE_URL",
+                "FARAMIR_LLM_MODEL",
+                "FARAMIR_LLM_API_KEY",
+                "FARAMIR_LLM_MAX_TOKENS",
+                "FARAMIR_LLM_DISABLE_THINKING",
+            ):
                 self._environ.pop(key, None)
                 if self._owns_process_env:
                     os.environ.pop(key, None)
             msg = "Cleared BYOK LLM settings (memory-only healing active)."
             self._append_activity("info", msg)
             self.recent_notifications.append(msg)
-            self.notify(escape(msg))
+            self.notify(msg, markup=False)
             self._refresh_inspector_for_active_pane()
             return
 
@@ -1450,6 +1480,22 @@ class FaramirTuiApp(App[None]):
                 self._environ.pop("FARAMIR_LLM_API_KEY", None)
                 if self._owns_process_env:
                     os.environ.pop("FARAMIR_LLM_API_KEY", None)
+        if result.max_tokens is not None:
+            self._environ["FARAMIR_LLM_MAX_TOKENS"] = str(result.max_tokens)
+            if self._owns_process_env:
+                os.environ["FARAMIR_LLM_MAX_TOKENS"] = str(result.max_tokens)
+        else:
+            self._environ.pop("FARAMIR_LLM_MAX_TOKENS", None)
+            if self._owns_process_env:
+                os.environ.pop("FARAMIR_LLM_MAX_TOKENS", None)
+        if result.disable_thinking:
+            self._environ["FARAMIR_LLM_DISABLE_THINKING"] = "1"
+            if self._owns_process_env:
+                os.environ["FARAMIR_LLM_DISABLE_THINKING"] = "1"
+        else:
+            self._environ.pop("FARAMIR_LLM_DISABLE_THINKING", None)
+            if self._owns_process_env:
+                os.environ.pop("FARAMIR_LLM_DISABLE_THINKING", None)
 
         has_key = bool(self._environ.get("FARAMIR_LLM_API_KEY", "").strip())
         msg = (
@@ -1458,7 +1504,7 @@ class FaramirTuiApp(App[None]):
         )
         self._append_activity("ok", msg)
         self.recent_notifications.append(msg)
-        self.notify(escape(msg))
+        self.notify(msg, markup=False)
         self._refresh_inspector_for_active_pane()
 
     def action_edit_config(self) -> None:
@@ -1543,7 +1589,7 @@ class FaramirTuiApp(App[None]):
         msg = f"Removed source '{source_id}' from {self._config_path.name}"
         self._append_activity("ok", msg)
         self.recent_notifications.append(msg)
-        self.notify(escape(msg))
+        self.notify(msg, markup=False)
 
     def action_export_mentions(self) -> None:
         default_path = self._config_path.parent / "mentions_export.jsonl"
@@ -1657,7 +1703,7 @@ class FaramirTuiApp(App[None]):
         total_upserted = sum(run.items_upserted for run in runs)
         summary = f"Completed {len(runs)} run(s), upserted {total_upserted}"
         self.recent_notifications.append(summary)
-        self.notify(escape(summary))
+        self.notify(summary, markup=False)
 
     def action_heal_selected(self) -> None:
         row_key = self._selected_row_key("#quarantine-table")

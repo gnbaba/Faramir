@@ -8,7 +8,6 @@ from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.markup import escape
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Select, SelectionList, Static
 from textual.widgets.selection_list import Selection
@@ -367,7 +366,7 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
             recipe = self._build_recipe_from_form(require_slug=False)
         except (ValueError, ValidationError) as exc:
             self._set_status(f"Invalid settings: {exc}")
-            self.app.notify(escape(str(exc)), severity="warning")
+            self.app.notify(str(exc), severity="warning", markup=False)
             return
         self._set_busy(True)
         self._set_status("Compiling dataset...")
@@ -393,11 +392,10 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
             else ""
         )
         self.app.notify(
-            escape(
-                f"Compiled {result.row_count} row(s) ({result.format.value}){vault_counts} "
-                f"to {result.output_path}"
-            ),
+            f"Compiled {result.row_count} row(s) ({result.format.value}){vault_counts} "
+            f"to {result.output_path}",
             severity="information",
+            markup=False,
         )
         self.dismiss(result)
 
@@ -407,7 +405,7 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
             recipe = self._build_recipe_from_form(require_slug=True)
         except (ValueError, ValidationError) as exc:
             self._set_status(f"Save recipe error: {exc}")
-            self.app.notify(escape(str(exc)), severity="warning")
+            self.app.notify(str(exc), severity="warning", markup=False)
             return
         self._set_busy(True)
         self._set_status(f"Saving recipe '{recipe.name}'...")
@@ -437,9 +435,9 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
         finally:
             self._syncing_form = False
         self._set_status(f"Saved recipe '{recipe.name}' to {saved_path.name}")
-        self.app.notify(escape(f"Saved recipe '{recipe.name}'"), severity="information")
+        self.app.notify(f"Saved recipe '{recipe.name}'", severity="information", markup=False)
 
     def _apply_action_error(self, message: str) -> None:
         self._set_busy(False)
         self._set_status(message)
-        self.app.notify(escape(message), severity="error")
+        self.app.notify(message, severity="error", markup=False)

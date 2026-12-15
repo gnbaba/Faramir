@@ -341,12 +341,13 @@ CommandPalette .command-palette--highlight {
     text-style: bold;
 }
 
-/* Modals (Add Site, Export, Compile Studio, Confirm Remove, BYOK LLM Settings) */
+/* Modals (Add Site, Export, Compile Studio, Confirm Remove, BYOK LLM Settings, Model Picker) */
 AddSourceModal,
 ExportMentionsModal,
 CompileStudioModal,
 ConfirmRemoveModal,
-LlmSettingsModal {
+LlmSettingsModal,
+ModelPickerModal {
     align: center middle;
     background: #11111b 78%;
 }
@@ -561,5 +562,100 @@ Button:disabled {
 }
 
 #add-actions {
+    margin-top: 0;
+}
+
+/* BYOK LLM Settings Modal (pinned footer safe for 80x24 terminals) */
+.llm-modal-card {
+    width: 84;
+    max-width: 94%;
+    height: 92%;
+    max-height: 94%;
+    padding: 0 1;
+}
+
+#llm-settings-scroll {
+    height: 1fr;
+    width: 1fr;
+    background: #181825;
+}
+
+#llm-provider-select {
+    width: 1fr;
+}
+
+.llm-row {
+    height: auto;
+    width: 1fr;
+    margin-bottom: 1;
+    align-vertical: middle;
+}
+
+.llm-row-input {
+    width: 1fr;
+}
+
+.llm-browse-btn {
+    margin-left: 1;
+    min-width: 10;
+    height: 3;
+}
+
+.llm-tuning-row {
+    height: auto;
+    width: 1fr;
+    margin-bottom: 1;
+    align-vertical: middle;
+}
+
+.llm-max-tokens-input {
+    width: 24;
+    margin-right: 2;
+}
+
+#llm-model-hint {
+    color: #f9e2af;
+    height: auto;
+    margin-bottom: 1;
+}
+
+#llm-actions {
+    margin-top: 0;
+}
+
+/* Stacked Model Picker Modal (pinned footer safe for 80x24 terminals) */
+.model-picker-card {
+    width: 84;
+    max-width: 94%;
+    height: 92%;
+    max-height: 94%;
+    padding: 0 1;
+}
+
+.picker-filter-row {
+    height: auto;
+    width: 1fr;
+    margin-bottom: 1;
+    align-vertical: middle;
+}
+
+#model-picker-count {
+    width: 1fr;
+    content-align: right middle;
+    color: #a6adc8;
+}
+
+#model-picker-list {
+    height: 1fr;
+    width: 1fr;
+    background: #1e1e2e;
+    border: round #45475a;
+}
+
+#model-picker-list:focus {
+    border: round #a6e3a1;
+}
+
+#picker-actions {
     margin-top: 0;
 }

@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import Protocol
 
-from dotenv import dotenv_values
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -19,18 +17,34 @@ from textual.worker import Worker, WorkerState
 from faramir.connectors.discovery import DiscoveryPreview
 from faramir.connectors.registry import build_default_registry
 from faramir.domain.enums import ConnectorType
-from faramir.domain.healing import LlmProbeResult
 from faramir.domain.models import Mention, SourceConfig
 from faramir.domain.schemas import ExtractionPreset
 from faramir.infrastructure.exports import CsvExporter, JsonlExporter
-from faramir.infrastructure.llm import probe_llm_endpoint
 from faramir.interfaces.bootstrap import (
     append_source_to_config,
     build_discovery_service,
-    save_llm_env_settings,
+)
+from faramir.interfaces.tui.llm_modal import (
+    LlmListModelsFn,
+    LlmProbeFn,
+    LlmSettingsModal,
+    LlmSettingsResult,
+    ModelPickerModal,
 )
 
-LlmProbeFn = Callable[[str, str, str | None], LlmProbeResult]
+__all__ = [
+    "AddSourceModal",
+    "ConfirmRemoveModal",
+    "DiscoveryContextLike",
+    "DiscoveryFactory",
+    "DiscoveryServiceLike",
+    "ExportMentionsModal",
+    "LlmListModelsFn",
+    "LlmProbeFn",
+    "LlmSettingsModal",
+    "LlmSettingsResult",
+    "ModelPickerModal",
+]
 
 
 class DiscoveryServiceLike(Protocol):
@@ -201,7 +215,7 @@ class AddSourceModal(ModalScreen[bool]):
     @on(Button.Pressed, "#btn-save")
     def _on_save_pressed(self) -> None:
         if self._preview is None:
-            self.app.notify(escape("Probe a URL before saving."), severity="warning")
+            self.app.notify("Probe a URL before saving.", severity="warning", markup=False)
             return
         keywords = _parse_keywords(self.query_one("#add-keywords-input", Input).value)
         preset = self._selected_preset()
@@ -262,7 +276,7 @@ class AddSourceModal(ModalScreen[bool]):
         table = self.query_one("#add-preview-table", DataTable)
         table.clear()
         self._set_busy(False, f"Probe failed: {error_text}")
-        self.app.notify(escape(f"Probe failed: {error_text}"), severity="error")
+        self.app.notify(f"Probe failed: {error_text}", severity="error", markup=False)
 
     def _apply_probe_result(self, preview: DiscoveryPreview) -> None:
         self._preview = preview
@@ -353,12 +367,13 @@ class AddSourceModal(ModalScreen[bool]):
 
     def _apply_save_error(self, error_text: str) -> None:
         self._set_busy(False, f"Save failed: {error_text}")
-        self.app.notify(escape(f"Save failed: {error_text}"), severity="error")
+        self.app.notify(f"Save failed: {error_text}", severity="error", markup=False)
 
     def _apply_save_success(self, preview: DiscoveryPreview) -> None:
         self.app.notify(
-            escape(f"Added source '{preview.source_id}' ({preview.connector_type.value})"),
+            f"Added source '{preview.source_id}' ({preview.connector_type.value})",
             severity="information",
+            markup=False,
         )
         self.dismiss(True)
 
@@ -436,7 +451,7 @@ class ExportMentionsModal(ModalScreen[bool]):
     def _start_export(self) -> None:
         dest = self.query_one("#export-path-input", Input).value.strip()
         if not dest:
-            self.app.notify(escape("Enter a destination file path."), severity="warning")
+            self.app.notify("Enter a destination file path.", severity="warning", markup=False)
             return
         raw_fmt = self.query_one("#export-format-select", Select).value
         fmt = "csv" if str(raw_fmt) == "csv" else "jsonl"
@@ -468,12 +483,13 @@ class ExportMentionsModal(ModalScreen[bool]):
 
     def _apply_export_error(self, error_text: str) -> None:
         self.query_one("#btn-export", Button).disabled = False
-        self.app.notify(escape(f"Export failed: {error_text}"), severity="error")
+        self.app.notify(f"Export failed: {error_text}", severity="error", markup=False)
 
     def _apply_export_success(self, written: int, fmt: str, destination: str) -> None:
         self.app.notify(
-            escape(f"Exported {written} mention(s) ({fmt}) to {destination}"),
+            f"Exported {written} mention(s) ({fmt}) to {destination}",
             severity="information",
+            markup=False,
         )
         self.dismiss(True)
 
@@ -514,219 +530,3 @@ class ConfirmRemoveModal(ModalScreen[bool]):
     @on(Button.Pressed, "#btn-confirm-remove")
     def _on_confirm_pressed(self) -> None:
         self.dismiss(True)
-
-
-@dataclass(frozen=True)
-class LlmSettingsResult:
-    """Sanitized outcome returned when BYOK LLM settings are saved or cleared."""
-
-    cleared: bool
-    base_url: str
-    model: str
-    api_key: str | None
-    keep_existing_key: bool
-
-
-class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
-    """Centered modal to configure BYOK OpenAI-compatible LLM credentials in sibling .env."""
-
-    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
-
-    def __init__(
-        self,
-        *,
-        env_path: Path,
-        current_base_url: str = "",
-        current_model: str = "",
-        has_api_key: bool = False,
-        existing_api_key: str | None = None,
-        probe_fn: LlmProbeFn | None = None,
-    ) -> None:
-        super().__init__()
-        self._env_path = env_path
-        self._current_base_url = current_base_url
-        self._current_model = current_model
-        self._has_api_key = has_api_key
-        self._existing_api_key = (
-            existing_api_key.strip() if existing_api_key and existing_api_key.strip() else None
-        )
-        self._probe_fn: LlmProbeFn = probe_fn or probe_llm_endpoint
-
-    def compose(self) -> ComposeResult:
-        card = Vertical(classes="modal-card")
-        card.border_title = "BYOK LLM Settings (Heal & Static HTML)"
-        key_placeholder = (
-            "API Key configured (leave blank to keep existing key)"
-            if self._has_api_key
-            else "API Key (sk-... or leave blank for local Ollama)"
-        )
-        with card:
-            yield Static(
-                f"Saved privately to {self._env_path} (gitignored, never stored in config.yaml).\n"
-                "Works with OpenAI, OpenRouter, Groq, DeepSeek, Ollama, "
-                "or any OpenAI-compatible API.",
-                classes="modal-subtitle",
-                markup=False,
-            )
-            yield Input(
-                value=self._current_base_url,
-                placeholder="Base URL (e.g. https://api.openai.com/v1)",
-                id="llm-base-url-input",
-                classes="modal-field",
-            )
-            yield Input(
-                value=self._current_model,
-                placeholder="Model (e.g. gpt-4o-mini, deepseek/deepseek-chat)",
-                id="llm-model-input",
-                classes="modal-field",
-            )
-            yield Input(
-                value="",
-                placeholder=key_placeholder,
-                password=True,
-                id="llm-api-key-input",
-                classes="modal-field",
-            )
-            yield Static("", id="llm-status", markup=False)
-            with Horizontal(classes="modal-actions"):
-                yield Button("Test", id="btn-byok-test", classes="btn-secondary")
-                yield Button("Save", id="btn-llm-save", classes="btn-primary")
-                yield Button("Clear", id="btn-llm-clear", classes="btn-danger")
-                yield Button("Cancel", id="btn-llm-cancel", classes="btn-secondary")
-
-    def on_mount(self) -> None:
-        self.query_one("#llm-base-url-input", Input).focus()
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-    @on(Button.Pressed, "#btn-llm-cancel")
-    def _on_cancel_pressed(self) -> None:
-        self.dismiss(None)
-
-    @on(Button.Pressed, "#btn-llm-save")
-    def _on_save_pressed(self) -> None:
-        self._start_save()
-
-    @on(Input.Submitted, "#llm-api-key-input")
-    def _on_key_submitted(self) -> None:
-        self._start_save()
-
-    @on(Button.Pressed, "#btn-byok-test")
-    def _on_test_pressed(self) -> None:
-        self._start_probe()
-
-    @on(Button.Pressed, "#btn-llm-clear")
-    def _on_clear_pressed(self) -> None:
-        self._set_busy(True, "Clearing BYOK LLM settings...")
-        self._clear_worker()
-
-    def _set_busy(self, busy: bool, message: str) -> None:
-        self.query_one("#btn-byok-test", Button).disabled = busy
-        self.query_one("#btn-llm-save", Button).disabled = busy
-        self.query_one("#btn-llm-clear", Button).disabled = busy
-        status = self.query_one("#llm-status", Static)
-        status.remove_class("status-ok", "status-err")
-        status.update(message)
-
-    def _resolve_saved_api_key(self) -> str | None:
-        if self._existing_api_key:
-            return self._existing_api_key
-        if self._env_path.is_file():
-            raw = dotenv_values(self._env_path).get("FARAMIR_LLM_API_KEY")
-            if isinstance(raw, str) and raw.strip():
-                return raw.strip()
-        return None
-
-    def _start_probe(self) -> None:
-        base_url = self.query_one("#llm-base-url-input", Input).value.strip()
-        model = self.query_one("#llm-model-input", Input).value.strip()
-        typed_key = self.query_one("#llm-api-key-input", Input).value.strip()
-        effective_key = typed_key or (self._resolve_saved_api_key() if self._has_api_key else None)
-        if not base_url:
-            self._apply_probe_result(False, "Enter a Base URL before testing.")
-            return
-        self._set_busy(True, "Testing LLM connection...")
-        self._probe_worker(base_url, model, effective_key)
-
-    @work(thread=True, exclusive=True, group="modal-llm-probe")
-    def _probe_worker(self, base_url: str, model: str, api_key: str | None) -> None:
-        try:
-            result = self._probe_fn(base_url, model, api_key)
-        except Exception as exc:
-            self.app.call_from_thread(
-                self._apply_probe_result,
-                False,
-                f"Connection test failed ({type(exc).__name__}).",
-            )
-            return
-        safe_message = result.message.replace(api_key, "[redacted]") if api_key else result.message
-        self.app.call_from_thread(self._apply_probe_result, result.ok, safe_message)
-
-    def _apply_probe_result(self, ok: bool, message: str) -> None:
-        self._set_busy(False, message)
-        status = self.query_one("#llm-status", Static)
-        status.set_class(ok, "status-ok")
-        status.set_class(not ok, "status-err")
-
-    def _start_save(self) -> None:
-        base_url = self.query_one("#llm-base-url-input", Input).value.strip()
-        model = self.query_one("#llm-model-input", Input).value.strip()
-        raw_key = self.query_one("#llm-api-key-input", Input).value.strip()
-        keep_existing = bool(self._has_api_key and not raw_key)
-        self._set_busy(True, f"Saving settings to {self._env_path.name}...")
-        self._save_worker(base_url, model, raw_key or None, keep_existing)
-
-    @work(thread=True, exclusive=True, group="modal-llm-save")
-    def _save_worker(
-        self,
-        base_url: str,
-        model: str,
-        api_key: str | None,
-        keep_existing: bool,
-    ) -> LlmSettingsResult | None:
-        try:
-            save_llm_env_settings(
-                env_path=self._env_path,
-                base_url=base_url,
-                model=model,
-                api_key=api_key,
-                keep_existing_key=keep_existing,
-            )
-        except Exception as exc:
-            self.app.call_from_thread(self._apply_error, f"{type(exc).__name__}: {exc}")
-            return None
-        return LlmSettingsResult(
-            cleared=False,
-            base_url=base_url,
-            model=model,
-            api_key=api_key,
-            keep_existing_key=keep_existing,
-        )
-
-    @work(thread=True, exclusive=True, group="modal-llm-save")
-    def _clear_worker(self) -> LlmSettingsResult | None:
-        try:
-            save_llm_env_settings(env_path=self._env_path, clear=True)
-        except Exception as exc:
-            self.app.call_from_thread(self._apply_error, f"{type(exc).__name__}: {exc}")
-            return None
-        return LlmSettingsResult(
-            cleared=True,
-            base_url="",
-            model="",
-            api_key=None,
-            keep_existing_key=False,
-        )
-
-    def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
-        if (
-            event.worker.group == "modal-llm-save"
-            and event.state == WorkerState.SUCCESS
-            and isinstance(event.worker.result, LlmSettingsResult)
-        ):
-            self.dismiss(event.worker.result)
-
-    def _apply_error(self, error_text: str) -> None:
-        self._set_busy(False, f"Error: {error_text}")
-        self.app.notify(escape(error_text), severity="error")
