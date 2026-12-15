@@ -1,12 +1,29 @@
 from __future__ import annotations
 
+import re
+from collections.abc import Sequence
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 if TYPE_CHECKING:
     from faramir.domain.models import SourceConfig
+
+MAX_CUSTOM_PRESET_FIELDS = 16
+
+_PRESET_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+_SHORTHAND_SPLIT_RE = re.compile(r"[,\r\n]+")
+_WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 
 
 class ExtractionFieldType(StrEnum):
@@ -230,16 +247,221 @@ PRESET_SCHEMAS: dict[ExtractionPreset, ExtractionSchema] = {
 }
 
 
+_BUILTIN_PRESET_SLUGS: frozenset[str] = frozenset(preset.value for preset in ExtractionPreset)
+
+_FIELD_TYPE_ALIASES: dict[str, ExtractionFieldType] = {
+    "text": ExtractionFieldType.STRING,
+    "bool": ExtractionFieldType.BOOLEAN,
+}
+_REQUIRED_FLAGS: frozenset[str] = frozenset({"required", "true", "1"})
+_OPTIONAL_FLAGS: frozenset[str] = frozenset({"optional", "false", "0"})
+
+
+def _default_label_from_slug(slug: str) -> str:
+    return " ".join(part.capitalize() for part in re.split(r"[-_]+", slug) if part)
+
+
+def validate_preset_slug(slug: str) -> str:
+    """Validate a reusable custom preset slug safe across POSIX/Windows and non-colliding."""
+    if not isinstance(slug, str):
+        raise ValueError(f"Invalid preset slug {slug!r}: expected a string")
+    cleaned = slug.strip()
+    if not _PRESET_SLUG_RE.match(cleaned):
+        raise ValueError(
+            f"Invalid preset slug {slug!r}: must match ^[a-z0-9][a-z0-9_-]{{1,63}}$ "
+            "(lowercase letters, digits, '-' or '_'; 2-64 chars)."
+        )
+    if cleaned.upper() in _WINDOWS_RESERVED_STEMS:
+        raise ValueError(f"Invalid preset slug {slug!r}: uses reserved Windows filename")
+    if cleaned in _BUILTIN_PRESET_SLUGS:
+        reserved = ", ".join(p.value for p in ExtractionPreset)
+        raise ValueError(
+            f"Invalid preset slug {slug!r}: shadows built-in preset ({reserved})."
+        )
+    return cleaned
+
+
+class CustomPresetTemplate(BaseModel):
+    """Reusable user-defined extraction preset template stored in presets/<slug>.yaml."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    slug: str
+    label: str = ""
+    description: str = ""
+    fields: tuple[ExtractionFieldSpec, ...] = Field(
+        min_length=1,
+        max_length=MAX_CUSTOM_PRESET_FIELDS,
+    )
+
+    @field_validator("slug")
+    @classmethod
+    def _validate_slug(cls, value: str) -> str:
+        return validate_preset_slug(value)
+
+    @field_validator("fields")
+    @classmethod
+    def _validate_unique_targets(
+        cls,
+        value: tuple[ExtractionFieldSpec, ...],
+    ) -> tuple[ExtractionFieldSpec, ...]:
+        seen: dict[str, str] = {}
+        for spec in value:
+            target = resolve_core_field(spec.name) or spec.name
+            if target in seen:
+                raise ValueError(
+                    f"Duplicate field target {target!r}: "
+                    f"{seen[target]!r} and {spec.name!r} map to the same field."
+                )
+            seen[target] = spec.name
+        return value
+
+    @model_validator(mode="after")
+    def _normalize_label(self) -> CustomPresetTemplate:
+        cleaned_label = self.label.strip()
+        if not cleaned_label:
+            cleaned_label = _default_label_from_slug(self.slug)
+        if cleaned_label != self.label:
+            object.__setattr__(self, "label", cleaned_label)
+        return self
+
+
+def parse_custom_fields_shorthand(raw: str) -> tuple[ExtractionFieldSpec, ...]:
+    """Parse comma/newline shorthand (`name`, `name:type`, `name:type:required|optional`)."""
+    tokens = [segment.strip() for segment in _SHORTHAND_SPLIT_RE.split(raw) if segment.strip()]
+    if not tokens:
+        raise ValueError(
+            "Enter at least one field (e.g. title:string, url:url:required, price:price)."
+        )
+    if len(tokens) > MAX_CUSTOM_PRESET_FIELDS:
+        raise ValueError(
+            f"Custom presets support at most {MAX_CUSTOM_PRESET_FIELDS} fields "
+            f"(got {len(tokens)})."
+        )
+
+    allowed_types = ", ".join(ft.value for ft in ExtractionFieldType)
+    specs: list[ExtractionFieldSpec] = []
+    seen_targets: dict[str, str] = {}
+
+    for token in tokens:
+        parts = [part.strip() for part in token.split(":")]
+        if len(parts) not in (1, 2, 3) or not parts[0]:
+            raise ValueError(
+                f"Invalid field spec {token!r}. Expected 'name', 'name:type', "
+                "or 'name:type:required|optional'."
+            )
+        if len(parts) >= 2 and not parts[1]:
+            raise ValueError(
+                f"Missing field type in {token!r}. Allowed types: {allowed_types}."
+            )
+        if len(parts) == 3 and not parts[2]:
+            raise ValueError(
+                f"Missing required flag in {token!r}. Expected 'required' or 'optional'."
+            )
+
+        name = parts[0]
+        if len(parts) == 1:
+            field_type = ExtractionFieldType.STRING
+        else:
+            raw_type = parts[1].lower()
+            aliased = _FIELD_TYPE_ALIASES.get(raw_type)
+            if aliased is not None:
+                field_type = aliased
+            else:
+                try:
+                    field_type = ExtractionFieldType(raw_type)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Unknown field type {parts[1]!r} for field {name!r}. "
+                        f"Allowed types: {allowed_types}."
+                    ) from exc
+
+        required = False
+        if len(parts) == 3:
+            flag = parts[2].lower()
+            if flag in _REQUIRED_FLAGS:
+                required = True
+            elif flag in _OPTIONAL_FLAGS:
+                required = False
+            else:
+                raise ValueError(
+                    f"Invalid required flag {parts[2]!r} for field {name!r}. "
+                    "Expected 'required' or 'optional'."
+                )
+
+        try:
+            spec = ExtractionFieldSpec(name=name, field_type=field_type, required=required)
+        except ValidationError as exc:
+            raise ValueError(
+                f"Invalid field name {name!r}: must match ^[a-z][a-z0-9_]*$ "
+                "(lowercase letters, digits, and underscores)."
+            ) from exc
+
+        target = resolve_core_field(spec.name) or spec.name
+        if target in seen_targets:
+            raise ValueError(
+                f"Duplicate field target {target!r}: "
+                f"{seen_targets[target]!r} and {spec.name!r} map to the same field."
+            )
+        seen_targets[target] = spec.name
+        specs.append(spec)
+
+    return tuple(specs)
+
+
+def format_custom_fields_shorthand(fields: Sequence[ExtractionFieldSpec]) -> str:
+    """Serialize ExtractionFieldSpec items to canonical comma-separated shorthand."""
+    parts: list[str] = []
+    for spec in fields:
+        if spec.required:
+            parts.append(f"{spec.name}:{spec.field_type.value}:required")
+        elif spec.field_type == ExtractionFieldType.STRING:
+            parts.append(spec.name)
+        else:
+            parts.append(f"{spec.name}:{spec.field_type.value}")
+    return ", ".join(parts)
+
+
+def merge_field_specs(
+    base: Sequence[ExtractionFieldSpec],
+    overrides: Sequence[ExtractionFieldSpec],
+) -> tuple[ExtractionFieldSpec, ...]:
+    """Merge field specs last-write-wins keyed by alias-normalized core target or field name."""
+    merged: dict[str, ExtractionFieldSpec] = {}
+    for spec in (*base, *overrides):
+        key = resolve_core_field(spec.name) or spec.name
+        merged[key] = spec
+    return tuple(merged.values())
+
+
+def ensure_canonical_url_field(
+    fields: Sequence[ExtractionFieldSpec],
+) -> tuple[tuple[ExtractionFieldSpec, ...], bool]:
+    """Ensure a canonical_url-mapped field exists, prepending url:url:required if missing."""
+    existing = tuple(fields)
+    if any(resolve_core_field(spec.name) == "canonical_url" for spec in existing):
+        return existing, False
+    if len(existing) >= MAX_CUSTOM_PRESET_FIELDS:
+        raise ValueError(
+            f"Custom presets support at most {MAX_CUSTOM_PRESET_FIELDS} fields including "
+            f"the required 'url' field (got {len(existing)} fields without 'url')."
+        )
+    url_spec = ExtractionFieldSpec(
+        name="url",
+        field_type=ExtractionFieldType.URL,
+        required=True,
+        description="Item canonical URL",
+    )
+    return (url_spec, *existing), True
+
+
 def resolve_extraction_schema(source: SourceConfig) -> ExtractionSchema:
     """Resolve the effective ExtractionSchema by merging preset defaults with source.fields."""
     base = PRESET_SCHEMAS[source.preset]
     if not source.fields:
         return base
-    merged: dict[str, ExtractionFieldSpec] = {spec.name: spec for spec in base.fields}
-    for spec in source.fields:
-        merged[spec.name] = spec
     return ExtractionSchema(
         preset=source.preset,
-        fields=tuple(merged.values()),
+        fields=merge_field_specs(base.fields, source.fields),
         min_items=base.min_items,
     )
