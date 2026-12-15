@@ -1,0 +1,24 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from typing import Protocol, runtime_checkable
+
+from faramir.domain.cancellation import CancellationToken
+from faramir.domain.models import RawDocument
+
+
+@runtime_checkable
+class BrowserRenderer(Protocol):
+    """Synchronous optional headless browser renderer for JS-rendered pages."""
+
+    def render(
+        self,
+        url: str,
+        *,
+        user_agent: str,
+        headers: Mapping[str, str] | None = None,
+        cancel_token: CancellationToken | None = None,
+        is_url_allowed: Callable[[str], bool] | None = None,
+    ) -> RawDocument:
+        """Render url in a headless browser and return a RawDocument."""
+        ...

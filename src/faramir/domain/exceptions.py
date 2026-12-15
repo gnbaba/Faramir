@@ -47,6 +47,13 @@ class FetchError(FaramirError):
         super().__init__(f"Fetch failed for {url}: {reason}")
 
 
+class BrowserUnavailableError(FetchError):
+    """Raised when optional Playwright browser fallback is missing or uninitialized."""
+
+    def __init__(self, url: str, reason: str) -> None:
+        super().__init__(url, reason, retryable=False)
+
+
 class SelectorConfigError(FaramirError):
     """Raised when a selector specification is missing or malformed."""
 

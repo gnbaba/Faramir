@@ -66,6 +66,7 @@ class SourceConfig(BaseModel):
     contract_path: str | None = None
     preset: ExtractionPreset = ExtractionPreset.MENTION
     fields: tuple[ExtractionFieldSpec, ...] = ()
+    allow_browser_fallback: bool = False
     extra_params: dict[str, JsonValue] = Field(default_factory=dict)
 
 
@@ -100,6 +101,7 @@ class RawDocument(BaseModel):
     etag: str | None = None
     last_modified: str | None = None
     next_cursor: str | None = None
+    rendered_by_browser: bool = False
 
 
 class RawMention(BaseModel):

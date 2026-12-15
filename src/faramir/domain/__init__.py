@@ -42,6 +42,7 @@ from faramir.domain.enums import (
     SelectorOrigin,
 )
 from faramir.domain.exceptions import (
+    BrowserUnavailableError,
     ContractViolationError,
     ExportError,
     FaramirError,
@@ -109,6 +110,7 @@ __all__ = [
     "CORE_FIELD_ALIASES",
     "DEFAULT_COMPILE_CORE_COLUMNS",
     "AlertSeverity",
+    "BrowserUnavailableError",
     "CompileDedupeMode",
     "CompileFilter",
     "CompileFormat",
