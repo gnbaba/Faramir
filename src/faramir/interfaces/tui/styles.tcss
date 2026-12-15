@@ -561,6 +561,11 @@ Button:disabled {
     background: #181825;
 }
 
+#add-custom-fields-input,
+#add-save-preset-input {
+    width: 1fr;
+}
+
 #add-actions {
     margin-top: 0;
 }

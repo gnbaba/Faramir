@@ -31,7 +31,16 @@ from faramir.domain.exceptions import (
     RecipeError,
 )
 from faramir.domain.models import RawDocument, SourceConfig
-from faramir.domain.schemas import ExtractionFieldSpec, ExtractionFieldType, ExtractionPreset
+from faramir.domain.schemas import (
+    PRESET_SCHEMAS,
+    CustomPresetTemplate,
+    ExtractionFieldSpec,
+    ExtractionPreset,
+    ensure_canonical_url_field,
+    merge_field_specs,
+    parse_custom_fields_shorthand,
+    validate_preset_slug,
+)
 from faramir.domain.selectors import SelectorVersionRecord
 from faramir.harness.fixture_runner import (
     FixtureCaseResult,
@@ -50,6 +59,11 @@ from faramir.infrastructure.db import create_pool, run_migrations
 from faramir.infrastructure.db.sqlite import SqliteDatabase, run_sqlite_migrations
 from faramir.infrastructure.exports import CsvExporter, JsonlExporter, write_compiled_dataset
 from faramir.infrastructure.memory_store import FileSiteMemoryStore
+from faramir.infrastructure.presets import (
+    load_preset_template,
+    presets_dir_for_config,
+    save_preset_template,
+)
 from faramir.infrastructure.recipes import (
     exports_dir_for_config,
     list_recipes,
@@ -431,46 +445,29 @@ def init(
     )
 
 
-def _parse_preset_option(raw_preset: str) -> ExtractionPreset:
-    cleaned = raw_preset.strip().lower()
+def _resolve_preset_option(
+    raw_preset: str,
+    config_path: Path,
+) -> tuple[ExtractionPreset, tuple[ExtractionFieldSpec, ...]]:
+    cleaned_lower = raw_preset.strip().lower()
     try:
-        return ExtractionPreset(cleaned)
-    except ValueError as exc:
+        return ExtractionPreset(cleaned_lower), ()
+    except ValueError:
+        pass
+    try:
+        template = load_preset_template(presets_dir_for_config(config_path), raw_preset.strip())
+    except (OSError, ValueError, ValidationError) as exc:
         valid = ", ".join(p.value for p in ExtractionPreset)
         raise typer.BadParameter(
-            f"Unknown preset {raw_preset!r}. Expected one of: {valid}."
+            f"Unknown preset {raw_preset!r} (built-ins: {valid}): {_sanitize_error(exc)}"
         ) from exc
+    return ExtractionPreset.CUSTOM, template.fields
 
 
-def _parse_field_option(raw_field: str) -> ExtractionFieldSpec:
-    parts = [part.strip() for part in raw_field.split(":")]
-    if len(parts) not in (2, 3) or not parts[0] or not parts[1]:
-        raise typer.BadParameter(
-            f"Invalid --field {raw_field!r}. Expected 'name:type' or 'name:type:required'."
-        )
-    name, raw_type = parts[0], parts[1].lower()
+def _parse_field_option(raw_field: str) -> tuple[ExtractionFieldSpec, ...]:
     try:
-        field_type = ExtractionFieldType(raw_type)
+        return parse_custom_fields_shorthand(raw_field)
     except ValueError as exc:
-        valid = ", ".join(ft.value for ft in ExtractionFieldType)
-        raise typer.BadParameter(
-            f"Unknown field type {raw_type!r} in --field {raw_field!r}. Expected one of: {valid}."
-        ) from exc
-    required = False
-    if len(parts) == 3:
-        flag = parts[2].lower()
-        if flag in ("required", "true", "1"):
-            required = True
-        elif flag in ("optional", "false", "0"):
-            required = False
-        else:
-            raise typer.BadParameter(
-                f"Invalid required flag {parts[2]!r} in --field {raw_field!r}. "
-                "Expected 'required' or 'optional'."
-            )
-    try:
-        return ExtractionFieldSpec(name=name, field_type=field_type, required=required)
-    except ValidationError as exc:
         raise typer.BadParameter(f"Invalid --field {raw_field!r}: {exc}") from exc
 
 
@@ -494,14 +491,27 @@ def add(
         str,
         typer.Option(
             "--preset",
-            help="Extraction schema preset (mention, article, product, job, custom).",
+            help=(
+                "Extraction schema preset "
+                "(mention, article, product, job, custom, or saved preset slug)."
+            ),
         ),
     ] = ExtractionPreset.MENTION.value,
     field: Annotated[
         list[str] | None,
         typer.Option(
             "--field",
-            help="Repeatable custom field spec: name:type[:required].",
+            help="Repeatable custom field spec: name[:type[:required|optional]].",
+        ),
+    ] = None,
+    save_preset: Annotated[
+        str | None,
+        typer.Option(
+            "--save-preset",
+            help=(
+                "Save effective fields as a reusable custom preset "
+                "(<config_dir>/presets/<slug>.yaml)."
+            ),
         ),
     ] = None,
     yes: Annotated[
@@ -528,10 +538,35 @@ def add(
         )
         raise typer.Exit(code=1)
 
-    parsed_preset = _parse_preset_option(preset)
-    parsed_fields = tuple(_parse_field_option(spec) for spec in (field or ()))
+    parsed_preset, base_fields = _resolve_preset_option(preset, config)
+    cli_fields: tuple[ExtractionFieldSpec, ...] = ()
+    for spec in field or ():
+        cli_fields = merge_field_specs(cli_fields, _parse_field_option(spec))
+    parsed_fields = merge_field_specs(base_fields, cli_fields)
     if parsed_fields and parsed_preset == ExtractionPreset.MENTION:
         parsed_preset = ExtractionPreset.CUSTOM
+
+    template_to_save: CustomPresetTemplate | None = None
+    if save_preset is not None:
+        try:
+            clean_save_slug = validate_preset_slug(save_preset)
+            template_fields = (
+                merge_field_specs(PRESET_SCHEMAS[parsed_preset].fields, parsed_fields)
+                if parsed_preset != ExtractionPreset.CUSTOM
+                else parsed_fields
+            )
+            if not template_fields:
+                raise ValueError(
+                    "--save-preset requires at least one field "
+                    "(pass --field or a structured --preset like article, product, or job)."
+                )
+            ensured_fields, _ = ensure_canonical_url_field(template_fields)
+            template_to_save = CustomPresetTemplate(
+                slug=clean_save_slug,
+                fields=ensured_fields,
+            )
+        except (ValueError, ValidationError) as exc:
+            raise typer.BadParameter(f"Invalid --save-preset {save_preset!r}: {exc}") from exc
 
     load_dotenv_if_present(config)
     existing_ids = _read_existing_source_ids(config)
@@ -610,11 +645,19 @@ def add(
             source=new_source,
             custom_selector_yaml=selector_yaml_to_save,
         )
+        saved_preset_path: Path | None = None
+        if template_to_save is not None:
+            saved_preset_path = save_preset_template(
+                presets_dir_for_config(config),
+                template_to_save,
+            )
     except (OSError, ValueError, ValidationError) as exc:
         typer.echo(f"Failed to update config: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
 
     typer.echo(f"Added source '{preview.source_id}' ({preview.connector_type.value}) to {config}")
+    if saved_preset_path is not None and template_to_save is not None:
+        typer.echo(f"Saved custom preset '{template_to_save.slug}' to {saved_preset_path}")
     typer.echo(f"Next: faramir run --config {config} --source {preview.source_id}")
 
 

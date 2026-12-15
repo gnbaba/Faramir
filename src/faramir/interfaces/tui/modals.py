@@ -18,8 +18,21 @@ from faramir.connectors.discovery import DiscoveryPreview
 from faramir.connectors.registry import build_default_registry
 from faramir.domain.enums import ConnectorType
 from faramir.domain.models import Mention, SourceConfig
-from faramir.domain.schemas import ExtractionPreset
+from faramir.domain.schemas import (
+    CustomPresetTemplate,
+    ExtractionFieldSpec,
+    ExtractionPreset,
+    ensure_canonical_url_field,
+    format_custom_fields_shorthand,
+    parse_custom_fields_shorthand,
+    validate_preset_slug,
+)
 from faramir.infrastructure.exports import CsvExporter, JsonlExporter
+from faramir.infrastructure.presets import (
+    list_preset_templates,
+    presets_dir_for_config,
+    save_preset_template,
+)
 from faramir.interfaces.bootstrap import (
     append_source_to_config,
     build_discovery_service,
@@ -58,6 +71,7 @@ class DiscoveryServiceLike(Protocol):
         existing_source_ids: Collection[str] = (),
         keywords: Sequence[str] = (),
         preset: ExtractionPreset = ExtractionPreset.MENTION,
+        fields: Sequence[ExtractionFieldSpec] = (),
         allow_browser_fallback: bool = False,
     ) -> DiscoveryPreview: ...
 
@@ -130,8 +144,25 @@ class AddSourceModal(ModalScreen[bool]):
         self._preview: DiscoveryPreview | None = None
         self._probed_keywords: tuple[str, ...] = ()
         self._probed_preset: ExtractionPreset = ExtractionPreset.MENTION
+        self._probed_fields: tuple[ExtractionFieldSpec, ...] = ()
+        self._probed_auto_added_url: bool = False
+        self._syncing_form: bool = False
+        self._saved_presets: dict[str, CustomPresetTemplate] = {
+            tpl.slug: tpl
+            for tpl in list_preset_templates(presets_dir_for_config(config_path))
+        }
 
     def compose(self) -> ComposeResult:
+        preset_options: list[tuple[str, str]] = [
+            ("Preset: Mention (default)", ExtractionPreset.MENTION.value),
+            ("Preset: Article / Changelog", ExtractionPreset.ARTICLE.value),
+            ("Preset: Product Catalog", ExtractionPreset.PRODUCT.value),
+            ("Preset: Job Board", ExtractionPreset.JOB.value),
+        ]
+        for tpl in self._saved_presets.values():
+            preset_options.append((f"Saved: {tpl.label} ({tpl.slug})", f"preset:{tpl.slug}"))
+        preset_options.append(("Preset: Custom (Define Fields)", ExtractionPreset.CUSTOM.value))
+
         card = Vertical(id="add-modal-card", classes="modal-card add-modal-card")
         card.border_title = "Add Public Site"
         with card:
@@ -142,18 +173,27 @@ class AddSourceModal(ModalScreen[bool]):
                     classes="modal-field",
                 )
                 preset_select: Select[str] = Select(
-                    (
-                        ("Preset: Mention (default)", ExtractionPreset.MENTION.value),
-                        ("Preset: Article / Changelog", ExtractionPreset.ARTICLE.value),
-                        ("Preset: Product Catalog", ExtractionPreset.PRODUCT.value),
-                        ("Preset: Job Board", ExtractionPreset.JOB.value),
-                    ),
+                    tuple(preset_options),
                     value=ExtractionPreset.MENTION.value,
                     allow_blank=False,
                     id="add-preset-select",
                     classes="modal-field",
                 )
                 yield preset_select
+                custom_fields_input = Input(
+                    placeholder="Fields: title:string, url:url:required, price:price, location",
+                    id="add-custom-fields-input",
+                    classes="modal-field",
+                )
+                custom_fields_input.display = False
+                yield custom_fields_input
+                save_preset_input = Input(
+                    placeholder="Optional: save preset slug (e.g. real-estate)",
+                    id="add-save-preset-input",
+                    classes="modal-field",
+                )
+                save_preset_input.display = False
+                yield save_preset_input
                 yield Input(
                     placeholder="Optional keywords (comma-separated)",
                     id="add-keywords-input",
@@ -205,37 +245,91 @@ class AddSourceModal(ModalScreen[bool]):
     def _on_keywords_submitted(self) -> None:
         self._trigger_probe()
 
-    def _selected_preset(self) -> ExtractionPreset:
-        raw_val = self.query_one("#add-preset-select", Select).value
+    @on(Input.Submitted, "#add-custom-fields-input")
+    def _on_custom_fields_submitted(self) -> None:
+        self._trigger_probe()
+
+    @on(Input.Submitted, "#add-save-preset-input")
+    def _on_save_preset_submitted(self) -> None:
+        self._trigger_probe()
+
+    @on(Select.Changed, "#add-preset-select")
+    def _on_preset_changed(self, event: Select.Changed) -> None:
+        if self._syncing_form:
+            return
+        value = str(event.value)
+        fields_input = self.query_one("#add-custom-fields-input", Input)
+        slug_input = self.query_one("#add-save-preset-input", Input)
+        if value == ExtractionPreset.CUSTOM.value:
+            fields_input.display = True
+            slug_input.display = True
+        elif value.startswith("preset:"):
+            slug = value[len("preset:") :]
+            tpl = self._saved_presets.get(slug)
+            self._syncing_form = True
+            try:
+                fields_input.display = True
+                slug_input.display = True
+                fields_input.value = (
+                    format_custom_fields_shorthand(tpl.fields) if tpl is not None else ""
+                )
+                slug_input.value = ""
+            finally:
+                self._syncing_form = False
+        else:
+            fields_input.display = False
+            slug_input.display = False
+
+    def _resolve_preset_selection(
+        self,
+    ) -> tuple[ExtractionPreset, tuple[ExtractionFieldSpec, ...], str | None, bool]:
+        raw_val = str(self.query_one("#add-preset-select", Select).value)
+        if raw_val == ExtractionPreset.CUSTOM.value or raw_val.startswith("preset:"):
+            raw_fields = self.query_one("#add-custom-fields-input", Input).value
+            parsed_fields = parse_custom_fields_shorthand(raw_fields)
+            ensured_fields, auto_added_url = ensure_canonical_url_field(parsed_fields)
+            raw_slug = self.query_one("#add-save-preset-input", Input).value.strip()
+            save_slug = validate_preset_slug(raw_slug) if raw_slug else None
+            return ExtractionPreset.CUSTOM, ensured_fields, save_slug, auto_added_url
         try:
-            return ExtractionPreset(str(raw_val))
+            return ExtractionPreset(raw_val), (), None, False
         except ValueError:
-            return ExtractionPreset.MENTION
+            return ExtractionPreset.MENTION, (), None, False
 
     @on(Button.Pressed, "#btn-save")
     def _on_save_pressed(self) -> None:
         if self._preview is None:
             self.app.notify("Probe a URL before saving.", severity="warning", markup=False)
             return
+        try:
+            preset, fields, save_slug, _auto_added_url = self._resolve_preset_selection()
+        except ValueError as exc:
+            self.query_one("#add-status", Static).update(f"Invalid custom preset: {exc}")
+            return
         keywords = _parse_keywords(self.query_one("#add-keywords-input", Input).value)
-        preset = self._selected_preset()
         allow_browser = bool(self.query_one("#add-allow-browser", Checkbox).value)
         self._set_busy(True, "Saving source to config.yaml...")
-        self._save_worker(self._preview, keywords, preset, allow_browser)
+        self._save_worker(self._preview, keywords, preset, fields, save_slug, allow_browser)
 
     def _trigger_probe(self) -> None:
         url = self.query_one("#add-url-input", Input).value.strip()
         if not url:
             self.query_one("#add-status", Static).update("Please enter a public http(s) URL.")
             return
+        try:
+            preset, fields, _save_slug, auto_added_url = self._resolve_preset_selection()
+        except ValueError as exc:
+            self.query_one("#add-status", Static).update(f"Invalid custom preset: {exc}")
+            return
         keywords = _parse_keywords(self.query_one("#add-keywords-input", Input).value)
-        preset = self._selected_preset()
         allow_browser = bool(self.query_one("#add-allow-browser", Checkbox).value)
         self._preview = None
         self._probed_keywords = keywords
         self._probed_preset = preset
+        self._probed_fields = fields
+        self._probed_auto_added_url = auto_added_url
         self._set_busy(True, f"Probing {url}...")
-        self._probe_worker(url, keywords, preset, allow_browser)
+        self._probe_worker(url, keywords, preset, fields, allow_browser)
 
     def _set_busy(self, busy: bool, message: str) -> None:
         self.query_one("#btn-probe", Button).disabled = busy
@@ -248,6 +342,7 @@ class AddSourceModal(ModalScreen[bool]):
         url: str,
         keywords: tuple[str, ...],
         preset: ExtractionPreset,
+        fields: tuple[ExtractionFieldSpec, ...],
         allow_browser_fallback: bool,
     ) -> None:
         try:
@@ -264,6 +359,7 @@ class AddSourceModal(ModalScreen[bool]):
                     existing_source_ids=self._existing_source_ids,
                     keywords=keywords,
                     preset=preset,
+                    fields=fields,
                     allow_browser_fallback=allow_browser_fallback,
                 )
         except Exception as exc:
@@ -285,6 +381,11 @@ class AddSourceModal(ModalScreen[bool]):
             f"Detected: {preview.source_id} ({preview.connector_type.value}) -> "
             f"{preview.base_url}  [contract: {contract_label}]"
         ]
+        if self._probed_auto_added_url:
+            lines.append(
+                "Note: auto-included required 'url:url:required' field so scraped items "
+                "pass normalization."
+            )
         if preview.needs_manual_selectors:
             lines.append(
                 f"Manual selectors required: Save will write starter "
@@ -321,8 +422,10 @@ class AddSourceModal(ModalScreen[bool]):
         preview: DiscoveryPreview,
         keywords: tuple[str, ...],
         preset: ExtractionPreset,
+        fields: tuple[ExtractionFieldSpec, ...],
+        save_slug: str | None,
         allow_browser_fallback: bool,
-    ) -> DiscoveryPreview | None:
+    ) -> tuple[DiscoveryPreview, str | None] | None:
         try:
             selector_yaml = preview.custom_selector_yaml
             if preview.needs_manual_selectors and selector_yaml is None:
@@ -340,6 +443,7 @@ class AddSourceModal(ModalScreen[bool]):
                 base_url=preview.base_url,
                 keywords=keywords,
                 preset=preset,
+                fields=fields,
                 allow_browser_fallback=allow_browser_fallback,
                 selector_path=(
                     f"selectors/{preview.source_id}.yaml"
@@ -352,29 +456,36 @@ class AddSourceModal(ModalScreen[bool]):
                 source=source,
                 custom_selector_yaml=selector_yaml,
             )
+            if save_slug is not None:
+                save_preset_template(
+                    presets_dir_for_config(self._config_path),
+                    CustomPresetTemplate(slug=save_slug, fields=fields),
+                )
         except Exception as exc:
             self.app.call_from_thread(self._apply_save_error, f"{type(exc).__name__}: {exc}")
             return None
-        return preview
+        return (preview, save_slug)
 
     def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
         if (
             event.worker.group == "modal-save"
             and event.state == WorkerState.SUCCESS
-            and isinstance(event.worker.result, DiscoveryPreview)
+            and isinstance(event.worker.result, tuple)
+            and len(event.worker.result) == 2
+            and isinstance(event.worker.result[0], DiscoveryPreview)
         ):
-            self._apply_save_success(event.worker.result)
+            preview, save_slug = event.worker.result
+            self._apply_save_success(preview, save_slug)
 
     def _apply_save_error(self, error_text: str) -> None:
         self._set_busy(False, f"Save failed: {error_text}")
         self.app.notify(f"Save failed: {error_text}", severity="error", markup=False)
 
-    def _apply_save_success(self, preview: DiscoveryPreview) -> None:
-        self.app.notify(
-            f"Added source '{preview.source_id}' ({preview.connector_type.value})",
-            severity="information",
-            markup=False,
-        )
+    def _apply_save_success(self, preview: DiscoveryPreview, save_slug: str | None) -> None:
+        message = f"Added source '{preview.source_id}' ({preview.connector_type.value})"
+        if save_slug is not None:
+            message = f"{message} and saved preset '{save_slug}'"
+        self.app.notify(message, severity="information", markup=False)
         self.dismiss(True)
 
 
