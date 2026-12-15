@@ -285,6 +285,20 @@ def render_mentions_table(
     _resolve_rich_console(console).print(table)
 
 
+_UTF_ENCODINGS: frozenset[str] = frozenset({"utf-8", "utf8", "utf-16", "utf-32"})
+
+
+def _sanitize_for_stream(text: str, stream: object | None) -> str:
+    """Replace unencodable characters on non-UTF streams without altering UTF-8 output."""
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    if encoding.lower().replace("_", "-") in _UTF_ENCODINGS:
+        return text
+    try:
+        return text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+    except LookupError:
+        return text.encode("ascii", errors="replace").decode("ascii", errors="replace")
+
+
 def render_discovery_preview(
     preview: DiscoveryPreview,
     *,
@@ -294,16 +308,26 @@ def render_discovery_preview(
 ) -> None:
     """Render `faramir add` discovery preview as plain lines or a Rich table."""
     contract_label = "PASS" if preview.contract_passed else "FAIL"
+    schema_summary = ", ".join(
+        f"{s.label} ({s.detected_type})" for s in preview.suggested_presets
+    )
     if not rich_enabled:
+        def _plain(text: str) -> str:
+            return _sanitize_for_stream(text, sys.stdout)
+
         typer.echo(
-            f"Discovered: source_id={preview.source_id} "
-            f"connector={preview.connector_type.value} "
-            f"base_url={preview.base_url} contract={contract_label}"
+            _plain(
+                f"Discovered: source_id={preview.source_id} "
+                f"connector={preview.connector_type.value} "
+                f"base_url={preview.base_url} contract={contract_label}"
+            )
         )
         for note in preview.notes:
-            typer.echo(f"Note: {note}")
+            typer.echo(_plain(f"Note: {note}"))
+        if schema_summary:
+            typer.echo(_plain(f"Detected page schemas: {schema_summary}"))
         for violation in preview.contract_violations:
-            typer.echo(f"Violation: {violation}")
+            typer.echo(_plain(f"Violation: {violation}"))
         if not preview.sample_mentions:
             typer.echo("Sample mentions: none")
             return
@@ -316,31 +340,38 @@ def render_discovery_preview(
             author = mention.author_handle or "-"
             excerpt = _truncate_excerpt(mention.body or mention.title or "", excerpt_length)
             url = mention.canonical_url or "-"
-            typer.echo(f"  - {published} | {author} | {excerpt} | {url}")
+            typer.echo(_plain(f"  - {published} | {author} | {excerpt} | {url}"))
         return
 
     out = _resolve_rich_console(console)
+    target_stream = getattr(out, "file", sys.stdout)
+
+    def _safe(text: str) -> str:
+        return escape(_sanitize_for_stream(text, target_stream))
+
     badge = (
         "[bold green]PASS[/bold green]"
         if preview.contract_passed
         else "[bold yellow]FAIL[/bold yellow]"
     )
     out.print(
-        f"[bold]Discovered:[/bold] {escape(preview.source_id)} "
-        f"({escape(preview.connector_type.value)}) -> {escape(preview.base_url)} "
+        f"[bold]Discovered:[/bold] {_safe(preview.source_id)} "
+        f"({_safe(preview.connector_type.value)}) -> {_safe(preview.base_url)} "
         f"[contract={badge}]"
     )
     for note in preview.notes:
-        out.print(f"[cyan]Note:[/cyan] {escape(note)}")
+        out.print(f"[cyan]Note:[/cyan] {_safe(note)}")
+    if schema_summary:
+        out.print(f"[cyan]Detected page schemas:[/cyan] {_safe(schema_summary)}")
     for violation in preview.contract_violations:
-        out.print(f"[yellow]Violation:[/yellow] {escape(violation)}")
+        out.print(f"[yellow]Violation:[/yellow] {_safe(violation)}")
 
     if not preview.sample_mentions:
         out.print("No sample mentions extracted.")
         return
 
     table = Table(
-        title=f"Discovery Preview: {escape(preview.source_id)}",
+        title=f"Discovery Preview: {_safe(preview.source_id)}",
         box=box.ROUNDED,
     )
     table.add_column("published_at", overflow="fold")
@@ -357,10 +388,10 @@ def render_discovery_preview(
         excerpt = _truncate_excerpt(mention.body or mention.title or "", excerpt_length)
         url = mention.canonical_url or "-"
         table.add_row(
-            escape(published),
-            escape(author),
-            escape(excerpt),
-            escape(url),
+            _safe(published),
+            _safe(author),
+            _safe(excerpt),
+            _safe(url),
         )
     out.print(table)
 

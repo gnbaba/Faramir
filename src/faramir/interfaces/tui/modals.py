@@ -22,6 +22,7 @@ from faramir.domain.schemas import (
     CustomPresetTemplate,
     ExtractionFieldSpec,
     ExtractionPreset,
+    PresetSuggestion,
     ensure_canonical_url_field,
     format_custom_fields_shorthand,
     parse_custom_fields_shorthand,
@@ -143,9 +144,10 @@ class AddSourceModal(ModalScreen[bool]):
         self._environ = environ
         self._preview: DiscoveryPreview | None = None
         self._probed_keywords: tuple[str, ...] = ()
-        self._probed_preset: ExtractionPreset = ExtractionPreset.MENTION
+        self._probed_preset: ExtractionPreset | None = None
         self._probed_fields: tuple[ExtractionFieldSpec, ...] = ()
         self._probed_auto_added_url: bool = False
+        self._suggested_presets: tuple[PresetSuggestion, ...] = ()
         self._syncing_form: bool = False
         self._saved_presets: dict[str, CustomPresetTemplate] = {
             tpl.slug: tpl
@@ -194,6 +196,16 @@ class AddSourceModal(ModalScreen[bool]):
                 )
                 save_preset_input.display = False
                 yield save_preset_input
+                suggestion_select: Select[str] = Select(
+                    (),
+                    prompt="Detected on page - pick to apply...",
+                    allow_blank=True,
+                    value=Select.NULL,
+                    id="add-suggestion-select",
+                    classes="modal-field",
+                )
+                suggestion_select.display = False
+                yield suggestion_select
                 yield Input(
                     placeholder="Optional keywords (comma-separated)",
                     id="add-keywords-input",
@@ -270,15 +282,97 @@ class AddSourceModal(ModalScreen[bool]):
             try:
                 fields_input.display = True
                 slug_input.display = True
-                fields_input.value = (
-                    format_custom_fields_shorthand(tpl.fields) if tpl is not None else ""
-                )
+                with fields_input.prevent(Input.Changed):
+                    fields_input.value = (
+                        format_custom_fields_shorthand(tpl.fields) if tpl is not None else ""
+                    )
                 slug_input.value = ""
             finally:
                 self._syncing_form = False
         else:
             fields_input.display = False
             slug_input.display = False
+        suggestion_select: Select[str] = self.query_one("#add-suggestion-select", Select)
+        if not suggestion_select.is_blank():
+            with suggestion_select.prevent(Select.Changed):
+                suggestion_select.clear()
+        self._sync_save_button_staleness()
+
+    @on(Input.Changed, "#add-custom-fields-input")
+    def _on_custom_fields_changed(self) -> None:
+        self._sync_save_button_staleness()
+
+    def _is_drafted_selector_stale(self) -> bool:
+        if self._preview is None or self._preview.custom_selector_yaml is None:
+            return False
+        try:
+            current_preset, current_fields, _slug, _auto = self._resolve_preset_selection()
+        except ValueError:
+            return True
+        return (current_preset, current_fields) != (self._probed_preset, self._probed_fields)
+
+    def _sync_save_button_staleness(self, *, update_status: bool = True) -> bool:
+        if self._preview is None:
+            return False
+        save_btn = self.query_one("#btn-save", Button)
+        if self._preview.custom_selector_yaml is None:
+            save_btn.disabled = False
+            return False
+        is_stale = self._is_drafted_selector_stale()
+        save_btn.disabled = is_stale
+        if is_stale and update_status:
+            self.query_one("#add-status", Static).update(
+                "Preset or fields changed after selector drafting. "
+                "Press Probe to re-draft selectors before saving."
+            )
+        return is_stale
+
+    def _set_suggested_presets(self, suggestions: tuple[PresetSuggestion, ...]) -> None:
+        self._suggested_presets = suggestions
+        suggestion_select: Select[str] = self.query_one("#add-suggestion-select", Select)
+        options = [
+            (f"Apply: {s.label} ({s.detected_type})", str(idx))
+            for idx, s in enumerate(suggestions)
+        ]
+        with suggestion_select.prevent(Select.Changed):
+            suggestion_select.set_options(options)
+            suggestion_select.clear()
+        suggestion_select.display = bool(options)
+
+    @on(Select.Changed, "#add-suggestion-select")
+    def _on_suggestion_changed(self, event: Select.Changed) -> None:
+        if event.value is Select.NULL or not isinstance(event.value, str):
+            return
+        try:
+            idx = int(event.value)
+        except ValueError:
+            return
+        if idx < 0 or idx >= len(self._suggested_presets):
+            return
+        suggestion = self._suggested_presets[idx]
+        preset_select: Select[str] = self.query_one("#add-preset-select", Select)
+        fields_input = self.query_one("#add-custom-fields-input", Input)
+        slug_input = self.query_one("#add-save-preset-input", Input)
+        with preset_select.prevent(Select.Changed):
+            preset_select.value = suggestion.preset.value
+        if suggestion.preset == ExtractionPreset.CUSTOM:
+            fields_input.display = True
+            slug_input.display = True
+            with fields_input.prevent(Input.Changed):
+                fields_input.value = format_custom_fields_shorthand(suggestion.fields)
+            slug_input.value = ""
+        else:
+            fields_input.display = False
+            slug_input.display = False
+        is_stale = self._sync_save_button_staleness(update_status=False)
+        if is_stale:
+            self.query_one("#add-status", Static).update(
+                f"Applied '{suggestion.label}'. Press Probe to re-draft selectors before saving."
+            )
+        else:
+            self.query_one("#add-status", Static).update(
+                f"Applied '{suggestion.label}'. Press Probe to re-preview or Save."
+            )
 
     def _resolve_preset_selection(
         self,
@@ -324,9 +418,10 @@ class AddSourceModal(ModalScreen[bool]):
         keywords = _parse_keywords(self.query_one("#add-keywords-input", Input).value)
         allow_browser = bool(self.query_one("#add-allow-browser", Checkbox).value)
         self._preview = None
+        self._set_suggested_presets(())
         self._probed_keywords = keywords
-        self._probed_preset = preset
-        self._probed_fields = fields
+        self._probed_preset = None
+        self._probed_fields = ()
         self._probed_auto_added_url = auto_added_url
         self._set_busy(True, f"Probing {url}...")
         self._probe_worker(url, keywords, preset, fields, allow_browser)
@@ -365,17 +460,28 @@ class AddSourceModal(ModalScreen[bool]):
         except Exception as exc:
             self.app.call_from_thread(self._apply_probe_error, f"{type(exc).__name__}: {exc}")
             return
-        self.app.call_from_thread(self._apply_probe_result, preview)
+        self.app.call_from_thread(self._apply_probe_result, preview, preset, fields)
 
     def _apply_probe_error(self, error_text: str) -> None:
         self._preview = None
+        self._probed_preset = None
+        self._probed_fields = ()
+        self._set_suggested_presets(())
         table = self.query_one("#add-preview-table", DataTable)
         table.clear()
         self._set_busy(False, f"Probe failed: {error_text}")
         self.app.notify(f"Probe failed: {error_text}", severity="error", markup=False)
 
-    def _apply_probe_result(self, preview: DiscoveryPreview) -> None:
+    def _apply_probe_result(
+        self,
+        preview: DiscoveryPreview,
+        probed_preset: ExtractionPreset,
+        probed_fields: tuple[ExtractionFieldSpec, ...],
+    ) -> None:
         self._preview = preview
+        self._probed_preset = probed_preset
+        self._probed_fields = probed_fields
+        self._set_suggested_presets(preview.suggested_presets)
         contract_label = "PASS" if preview.contract_passed else "FAIL"
         lines = [
             f"Detected: {preview.source_id} ({preview.connector_type.value}) -> "
@@ -415,6 +521,7 @@ class AddSourceModal(ModalScreen[bool]):
             )
 
         self._set_busy(False, "\n".join(lines))
+        self._sync_save_button_staleness()
 
     @work(thread=True, exclusive=True, group="modal-save")
     def _save_worker(
