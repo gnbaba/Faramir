@@ -5,13 +5,14 @@ import inspect
 import os
 import subprocess
 import sys
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
 import faramir.domain as d
 import faramir.ports as p
+from faramir.domain.cancellation import CancellationToken
 
 
 class FakeRobotsPolicy:
@@ -32,6 +33,18 @@ class FakeHttpCache:
 
 class FakeFetcher:
     def fetch(self, url: str, *, headers: Mapping[str, str] | None = None) -> d.RawDocument:
+        raise NotImplementedError
+
+class FakeBrowserRenderer:
+    def render(
+        self,
+        url: str,
+        *,
+        user_agent: str,
+        headers: Mapping[str, str] | None = None,
+        cancel_token: CancellationToken | None = None,
+        is_url_allowed: Callable[[str], bool] | None = None,
+    ) -> d.RawDocument:
         raise NotImplementedError
 
 class FakeParser:
@@ -203,7 +216,8 @@ class FakeSiteMemoryStore:
 
 
 def _assert_typed_fakes(
-    r: p.RobotsPolicy, rl: p.RateLimiter, hc: p.HttpCache, f: p.Fetcher, pa: p.Parser,
+    r: p.RobotsPolicy, rl: p.RateLimiter, hc: p.HttpCache, f: p.Fetcher,
+    br: p.BrowserRenderer, pa: p.Parser,
     co: p.Connector, n: p.Normalizer, de: p.Deduplicator, t: p.Tagger, ex: p.Exporter,
     mr: p.MentionRepository, rr: p.RunRepository, cr: p.CheckpointRepository,
     sr: p.SelectorRepository, qr: p.QuarantineRepository, cv: p.ContractValidator,
@@ -211,6 +225,7 @@ def _assert_typed_fakes(
 ) -> tuple[tuple[type[object], object], ...]:
     return (
         (p.RobotsPolicy, r), (p.RateLimiter, rl), (p.HttpCache, hc), (p.Fetcher, f),
+        (p.BrowserRenderer, br),
         (p.Parser, pa), (p.Connector, co), (p.Normalizer, n), (p.Deduplicator, de),
         (p.Tagger, t), (p.Exporter, ex), (p.MentionRepository, mr), (p.RunRepository, rr),
         (p.CheckpointRepository, cr), (p.SelectorRepository, sr),
@@ -218,15 +233,16 @@ def _assert_typed_fakes(
         (p.AlertSink, al), (p.SelectorRepairer, rep), (p.SiteMemoryStore, mem),
     )
 
-def test_all_19_protocols_are_synchronous_and_runtime_checkable() -> None:
+def test_all_20_protocols_are_synchronous_and_runtime_checkable() -> None:
     pairs = _assert_typed_fakes(
-        FakeRobotsPolicy(), FakeRateLimiter(), FakeHttpCache(), FakeFetcher(), FakeParser(),
+        FakeRobotsPolicy(), FakeRateLimiter(), FakeHttpCache(), FakeFetcher(),
+        FakeBrowserRenderer(), FakeParser(),
         FakeConnector(), FakeNormalizer(), FakeDeduplicator(), FakeTagger(), FakeExporter(),
         FakeMentionRepository(), FakeRunRepository(), FakeCheckpointRepository(),
         FakeSelectorRepository(), FakeQuarantineRepository(), FakeContractValidator(),
         FakeAlertSink(), FakeSelectorRepairer(), FakeSiteMemoryStore(),
     )
-    assert len(pairs) == 19
+    assert len(pairs) == 20
     for protocol_cls, fake_instance in pairs:
         assert isinstance(fake_instance, protocol_cls)
         for name, member in inspect.getmembers(protocol_cls):
@@ -234,7 +250,9 @@ def test_all_19_protocols_are_synchronous_and_runtime_checkable() -> None:
                 assert not inspect.iscoroutinefunction(member), f"{protocol_cls.__name__}.{name}"
 
 def test_domain_and_ports_import_no_infrastructure_packages() -> None:
-    infra = {"httpx", "psycopg", "psycopg_pool", "parsel", "yaml", "protego", "feedparser"}
+    infra = {
+        "httpx", "psycopg", "psycopg_pool", "parsel", "yaml", "protego", "feedparser", "playwright"
+    }
     forbidden = infra | {"typer", "apscheduler"}
     src_root = Path(__file__).resolve().parents[2] / "src" / "faramir"
     for subdir in ("domain", "ports"):
@@ -248,6 +266,22 @@ def test_domain_and_ports_import_no_infrastructure_packages() -> None:
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     root = node.module.split(".")[0]
                     assert root not in disallowed, f"{py_file.name}: {root}"
+    # Core packages must never import playwright or faramir.infrastructure
+    for subdir in ("domain", "ports", "pipeline", "healing", "connectors"):
+        for py_file in (src_root / subdir).rglob("*.py"):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        assert alias.name.split(".")[0] != "playwright", f"{py_file}: {alias.name}"
+                        assert not alias.name.startswith("faramir.infrastructure"), (
+                            f"{py_file}: {alias.name}"
+                        )
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    assert node.module.split(".")[0] != "playwright", f"{py_file}: {node.module}"
+                    assert not node.module.startswith("faramir.infrastructure"), (
+                        f"{py_file}: {node.module}"
+                    )
     script = (
         "import sys, faramir.domain, faramir.ports; "
         f"bad = {sorted(forbidden)!r}; "

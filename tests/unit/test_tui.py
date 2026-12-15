@@ -19,7 +19,16 @@ from dotenv import dotenv_values
 from textual.command import CommandPalette
 from textual.containers import Vertical
 from textual.content import Content
-from textual.widgets import Button, DataTable, Footer, Input, Select, SelectionList, Static
+from textual.widgets import (
+    Button,
+    Checkbox,
+    DataTable,
+    Footer,
+    Input,
+    Select,
+    SelectionList,
+    Static,
+)
 from typer.testing import CliRunner
 
 from faramir.connectors.discovery import DiscoveryPreview
@@ -183,6 +192,7 @@ class _FakeDiscoveryService:
         existing_source_ids: Collection[str] = (),
         keywords: Sequence[str] = (),
         preset: ExtractionPreset = ExtractionPreset.MENTION,
+        allow_browser_fallback: bool = False,
     ) -> DiscoveryPreview:
         self.calls.append(
             {
@@ -191,6 +201,7 @@ class _FakeDiscoveryService:
                 "existing_source_ids": tuple(existing_source_ids),
                 "keywords": tuple(keywords),
                 "preset": preset,
+                "allow_browser_fallback": allow_browser_fallback,
             }
         )
         return self._preview
@@ -547,6 +558,7 @@ def test_tui_add_source_modal_probes_and_saves_to_config(tmp_path: Path) -> None
         enable_llm: bool = True,
         environ: Mapping[str, str] | None = None,
         memory_dir: Path | None = None,
+        allow_browser_fallback: bool = False,
     ) -> _FakeDiscoveryContext:
         ctx = _FakeDiscoveryContext(fake_service)
         contexts.append(ctx)
@@ -1335,6 +1347,8 @@ def test_tui_add_source_modal_preset_selector_and_extra_fields_safe_reader(
     )
     fake_service = _FakeDiscoveryService(preview)
 
+    factory_browser_flags: list[bool] = []
+
     def _fake_discovery_factory(
         *,
         user_agent: str = "FaramirBot/0.1",
@@ -1342,7 +1356,9 @@ def test_tui_add_source_modal_preset_selector_and_extra_fields_safe_reader(
         enable_llm: bool = True,
         environ: Mapping[str, str] | None = None,
         memory_dir: Path | None = None,
+        allow_browser_fallback: bool = False,
     ) -> _FakeDiscoveryContext:
+        factory_browser_flags.append(allow_browser_fallback)
         return _FakeDiscoveryContext(fake_service)
 
     async def _run() -> None:
@@ -1373,12 +1389,17 @@ def test_tui_add_source_modal_preset_selector_and_extra_fields_safe_reader(
             app.screen.query_one("#add-url-input", Input).value = "https://books.toscrape.com"
             preset_select: Select[str] = app.screen.query_one("#add-preset-select", Select)
             preset_select.value = ExtractionPreset.PRODUCT.value
+            browser_checkbox = app.screen.query_one("#add-allow-browser", Checkbox)
+            assert browser_checkbox.value is False
+            browser_checkbox.value = True
             await pilot.click("#btn-probe")
             await app.workers.wait_for_complete()
             await pilot.pause()
 
             assert len(fake_service.calls) == 1
             assert fake_service.calls[0]["preset"] == ExtractionPreset.PRODUCT
+            assert fake_service.calls[0]["allow_browser_fallback"] is True
+            assert factory_browser_flags == [True]
 
             await pilot.click("#btn-save")
             await app.workers.wait_for_complete()
@@ -1388,6 +1409,7 @@ def test_tui_add_source_modal_preset_selector_and_extra_fields_safe_reader(
         reloaded = load_app_config(config_path, environ={})
         by_id = {src.source_id: src for src in reloaded.sources}
         assert by_id["books-shop"].preset == ExtractionPreset.PRODUCT
+        assert by_id["books-shop"].allow_browser_fallback is True
 
     asyncio.run(_run())
 
@@ -1525,6 +1547,31 @@ def test_tui_compile_studio_modal_compile_save_and_80x24_visibility(tmp_path: Pa
             await pilot.pause()
             assert isinstance(compact_app.screen, CompileStudioModal)
             for btn_id in ("#btn-compile-run", "#btn-compile-save", "#btn-compile-cancel"):
+                btn = compact_app.screen.query_one(btn_id, Button)
+                assert btn.region.width > 0
+                assert btn.region.height > 0
+                assert btn.region.y >= 0
+                assert btn.region.bottom <= 24
+
+    asyncio.run(_run())
+
+
+def test_tui_add_source_modal_80x24_pinned_footer_and_browser_checkbox(tmp_path: Path) -> None:
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+
+    async def _run() -> None:
+        compact_app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        async with compact_app.run_test(size=(80, 24), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("a")
+            await pilot.pause()
+            assert isinstance(compact_app.screen, AddSourceModal)
+            checkbox = compact_app.screen.query_one("#add-allow-browser", Checkbox)
+            assert checkbox.value is False
+            await pilot.click("#add-allow-browser")
+            await pilot.pause()
+            assert checkbox.value is True
+            for btn_id in ("#btn-probe", "#btn-save", "#btn-cancel"):
                 btn = compact_app.screen.query_one(btn_id, Button)
                 assert btn.region.width > 0
                 assert btn.region.height > 0

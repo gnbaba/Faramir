@@ -1446,3 +1446,105 @@ def test_invalid_selector_yaml_transient_error_feeds_validation_error_to_attempt
     assert outcome.draft_record is not None
 
 
+def test_offline_heal_activation_preserves_requires_js_true_in_site_memory(
+    tmp_path: Path,
+) -> None:
+    from faramir.infrastructure.memory_store import FileSiteMemoryStore
+
+    store = FileSiteMemoryStore(tmp_path / "memory")
+    store.record_facts("example.com", requires_js=True, last_status="js_shell")
+
+    broken_yaml = _spec_yaml(version="2.0.0", item_selector="css:article.old")
+    broken_spec = parse_selector_yaml(broken_yaml)
+    working_yaml = _spec_yaml(version="1.0.0", item_selector="css:article.card-v2")
+    working_spec = parse_selector_yaml(working_yaml)
+    fixture = _write_fixture(tmp_path)
+
+    validator = DataContractValidator(clock=lambda: NOW)
+    fixture_runner = GoldenFixtureRunner(validator=validator, clock=lambda: NOW)
+
+    # 1. healed_from_memory preserves requires_js=True
+    historical = SelectorVersionRecord.from_spec(
+        source_id="docs-board",
+        spec=working_spec,
+        spec_yaml=working_yaml,
+        created_by=SelectorOrigin.GIT_SEED,
+        is_active=False,
+        verified_at=NOW,
+    )
+    mem_repo = FakeSelectorRepo([historical])
+    mem_engine = SelfHealingEngine(
+        selector_repo=mem_repo,
+        quarantine_repo=FakeQuarantineRepo(),
+        memory_replayer=SelectorMemoryReplayer(
+            selector_repo=mem_repo,
+            spec_loader=parse_selector_yaml,
+            validator=validator,
+            fixture_runner=fixture_runner,
+        ),
+        spec_loader=parse_selector_yaml,
+        validator=validator,
+        fixture_runner=fixture_runner,
+        clock=lambda: NOW,
+        memory_store=store,
+    )
+    mem_outcome = mem_engine.heal_batch(
+        batch=_batch(),
+        parser=StaticHtmlParser(),
+        source=_source(),
+        current_spec=broken_spec,
+        current_spec_yaml=broken_yaml,
+        contract=_contract(),
+        fixture_cases=(fixture,),
+    )
+    assert mem_outcome.status == "healed_from_memory"
+    pb_after_mem = store.load("example.com")
+    assert pb_after_mem is not None
+    assert pb_after_mem.requires_js is True
+    assert pb_after_mem.last_status == "healed_from_memory"
+
+    # 2. healed_by_llm also preserves requires_js=True
+    llm_repo = FakeSelectorRepo()
+    repairer = ScriptedRepairer(
+        [
+            RepairProposal(
+                source_id="docs-board",
+                origin=SelectorOrigin.SELF_HEAL_LLM,
+                proposed_spec=working_spec,
+                proposed_yaml=working_yaml,
+                rationale="fixed selector",
+            )
+        ]
+    )
+    llm_engine = SelfHealingEngine(
+        selector_repo=llm_repo,
+        quarantine_repo=FakeQuarantineRepo(),
+        memory_replayer=SelectorMemoryReplayer(
+            selector_repo=llm_repo,
+            spec_loader=parse_selector_yaml,
+            validator=validator,
+            fixture_runner=fixture_runner,
+        ),
+        spec_loader=parse_selector_yaml,
+        validator=validator,
+        fixture_runner=fixture_runner,
+        repairer=repairer,
+        clock=lambda: NOW,
+        memory_store=store,
+    )
+    llm_outcome = llm_engine.heal_batch(
+        batch=_batch(),
+        parser=StaticHtmlParser(),
+        source=_source(),
+        current_spec=broken_spec,
+        current_spec_yaml=broken_yaml,
+        contract=_contract(),
+        fixture_cases=(fixture,),
+    )
+    assert llm_outcome.status == "healed_by_llm"
+    pb_after_llm = store.load("example.com")
+    assert pb_after_llm is not None
+    assert pb_after_llm.requires_js is True
+    assert pb_after_llm.last_status == "healed_by_llm"
+
+

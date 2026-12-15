@@ -736,3 +736,64 @@ def test_quarantine_nav_heavy_ssr_snippet_keeps_main_article_while_raw_payload_s
     # Full raw_payload still retains the complete document (unstripped chrome)
     assert "top-nav" in batch.raw_payload
     assert batch.raw_payload_truncated is False
+
+
+def test_orchestrator_records_requires_js_true_when_rendered_by_browser(tmp_path: Path) -> None:
+    from faramir.infrastructure.memory_store import FileSiteMemoryStore
+
+    store = FileSiteMemoryStore(tmp_path / "memory")
+    rr = FakeRunRepo()
+    mr = FakeMentionRepo()
+    orch = PipelineOrchestrator(
+        run_repo=rr,
+        mention_repo=mr,
+        checkpoint_repo=FakeCheckpointRepo(),
+        quarantine_repo=FakeQuarantineRepo(),
+        contract_validator=DataContractValidator(clock=lambda: NOW),
+        normalizer=MentionNormalizer(),
+        deduplicator=TwoStageDeduplicator(clock=lambda: NOW),
+        tagger=RuleBasedTagger(),
+        alert_sink=FakeAlertSink(),
+        clock=lambda: NOW,
+        memory_store=store,
+    )
+
+    browser_doc = RawDocument(
+        url="https://quotes.toscrape.com/js/",
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        body="<html><body><div class='quote'>JS quote</div></body></html>",
+        fetched_at=NOW,
+        rendered_by_browser=True,
+    )
+    browser_run = orch.run_source(
+        source=_source(),
+        connector=FakeConnector([browser_doc], FakeParser({browser_doc.url: [_raw("1")]})),
+        selector_config=_selector(),
+        selector_version="1.0.0+12345678",
+        contract=_contract(),
+    )
+    assert browser_run.status == RunStatus.SUCCEEDED
+    js_playbook = store.load("quotes.toscrape.com")
+    assert js_playbook is not None
+    assert js_playbook.requires_js is True
+
+    plain_doc = RawDocument(
+        url="https://static.example.com/posts",
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        body="<html><body><p>Plain HTTP</p></body></html>",
+        fetched_at=NOW,
+        rendered_by_browser=False,
+    )
+    plain_run = orch.run_source(
+        source=_source(),
+        connector=FakeConnector([plain_doc], FakeParser({plain_doc.url: [_raw("2")]})),
+        selector_config=_selector(),
+        selector_version="1.0.0+12345678",
+        contract=_contract(),
+    )
+    assert plain_run.status == RunStatus.SUCCEEDED
+    plain_playbook = store.load("static.example.com")
+    assert plain_playbook is not None
+    assert plain_playbook.requires_js is False

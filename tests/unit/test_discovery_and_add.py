@@ -1163,6 +1163,7 @@ def test_discovery_stamps_preset_and_cli_add_writes_plain_yaml_primitives(
         *,
         enable_llm: bool = True,
         memory_dir: Path | None = None,
+        allow_browser_fallback: bool = False,
     ) -> Iterator[Any]:
         class _Holder:
             def __init__(self, svc: SourceDiscoveryService) -> None:
@@ -1194,4 +1195,110 @@ def test_discovery_stamps_preset_and_cli_add_writes_plain_yaml_primitives(
     assert len(reloaded.sources) == 1
     assert reloaded.sources[0].preset == ExtractionPreset.PRODUCT
     assert reloaded.sources[0].fields[0].name == "sku"
+
+
+def test_discovery_js_shell_hint_and_cli_add_allow_browser_persistence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from faramir.infrastructure.memory_store import FileSiteMemoryStore
+
+    spa_url = "https://quotes.toscrape.com/js/"
+    spa_html = (
+        f"<!DOCTYPE html><html><head><script>{'x' * 5000}</script></head>"
+        '<body><div id="__next"></div></body></html>'
+    )
+    store = FileSiteMemoryStore(tmp_path / "memory")
+
+    # 1. Without allow_browser_fallback -> actionable --allow-browser hint + requires_js=True
+    service = SourceDiscoveryService(
+        fetcher=_FakeFetcher({spa_url: _doc(spa_url, spa_html)}),
+        registry=build_default_registry(),
+        validator=DataContractValidator(),
+        default_spec_loader=_default_spec_loader,
+        memory_store=store,
+    )
+    shell_preview = service.discover(spa_url, allow_browser_fallback=False)
+    assert any("--allow-browser" in note for note in shell_preview.notes)
+    pb_shell = store.load("quotes.toscrape.com")
+    assert pb_shell is not None
+    assert pb_shell.requires_js is True
+
+    # 2. Browser-rendered doc with allow_browser_fallback=True records requires_js=True
+    rendered_doc = RawDocument(
+        url=spa_url,
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        body=_CUSTOM_HTML,
+        fetched_at=_NOW,
+        rendered_by_browser=True,
+    )
+    store2 = FileSiteMemoryStore(tmp_path / "memory2")
+    rendered_service = SourceDiscoveryService(
+        fetcher=_FakeFetcher({spa_url: rendered_doc}),
+        registry=build_default_registry(),
+        validator=DataContractValidator(),
+        default_spec_loader=_default_spec_loader,
+        memory_store=store2,
+    )
+    rendered_preview = rendered_service.discover(spa_url, allow_browser_fallback=True)
+    assert not any("--allow-browser" in note for note in rendered_preview.notes)
+    pb_rendered = store2.load("quotes.toscrape.com")
+    assert pb_rendered is not None
+    assert pb_rendered.requires_js is True
+
+    # 3. CLI `faramir add --allow-browser` persists allow_browser_fallback: true; default omits it
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text('database_url: "sqlite:///faramir.db"\nsources: []\n', encoding="utf-8")
+    seen_flags: list[bool] = []
+
+    @contextmanager
+    def _spy_discovery_ctx(
+        *,
+        enable_llm: bool = True,
+        memory_dir: Path | None = None,
+        allow_browser_fallback: bool = False,
+    ) -> Iterator[Any]:
+        seen_flags.append(allow_browser_fallback)
+
+        class _Holder:
+            def __init__(self, svc: SourceDiscoveryService) -> None:
+                self.service = svc
+
+        yield _Holder(rendered_service if allow_browser_fallback else service)
+
+    monkeypatch.setattr(cli_mod, "build_discovery_service", _spy_discovery_ctx)
+
+    res_plain = _RUNNER.invoke(
+        cli_mod.app,
+        ["add", spa_url, "--source-id", "spa-plain", "--config", str(cfg_path), "--yes"],
+    )
+    assert res_plain.exit_code == 0, res_plain.output
+    assert "--allow-browser" in res_plain.output
+
+    res_browser = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "add",
+            spa_url,
+            "--source-id",
+            "spa-browser",
+            "--config",
+            str(cfg_path),
+            "--allow-browser",
+            "--yes",
+        ],
+    )
+    assert res_browser.exit_code == 0, res_browser.output
+    assert seen_flags == [False, True]
+
+    raw_entries = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))["sources"]
+    by_id = {entry["source_id"]: entry for entry in raw_entries}
+    assert "allow_browser_fallback" not in by_id["spa-plain"]
+    assert by_id["spa-browser"]["allow_browser_fallback"] is True
+
+    reloaded_cfg = load_app_config(cfg_path, environ={})
+    loaded_by_id = {src.source_id: src for src in reloaded_cfg.sources}
+    assert loaded_by_id["spa-plain"].allow_browser_fallback is False
+    assert loaded_by_id["spa-browser"].allow_browser_fallback is True
 
