@@ -5,7 +5,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 from urllib.parse import urljoin, urlsplit
 
@@ -30,6 +30,7 @@ from faramir.domain.schemas import (
     ExtractionFieldSpec,
     ExtractionPreset,
     ExtractionSchema,
+    resolve_core_field,
     resolve_extraction_schema,
 )
 from faramir.domain.selectors import SelectorConfig
@@ -43,6 +44,21 @@ _NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
 _FEED_MIME_TYPES = frozenset({"application/rss+xml", "application/atom+xml"})
 _MAX_PREVIEW_ITEMS = 3
 _MAX_SLUG_LEN = 64
+_MISSING_CUSTOM_URL_NOTE = (
+    "Warning: custom preset has no 'url' or 'canonical_url' field; "
+    "scraped items without a URL will be dropped during normalization."
+)
+
+
+def _with_custom_url_warning(preview: DiscoveryPreview) -> DiscoveryPreview:
+    if (
+        preview.preset != ExtractionPreset.CUSTOM
+        or not preview.fields
+        or any(resolve_core_field(spec.name) == "canonical_url" for spec in preview.fields)
+        or _MISSING_CUSTOM_URL_NOTE in preview.notes
+    ):
+        return preview
+    return replace(preview, notes=(*preview.notes, _MISSING_CUSTOM_URL_NOTE))
 
 DefaultSpecLoader = Callable[[ConnectorType, str], tuple[SelectorConfig, DataContract]]
 
@@ -206,6 +222,28 @@ class SourceDiscoveryService:
         allow_browser_fallback: bool = False,
     ) -> DiscoveryPreview:
         """Fetch url with compliance checks, detect connector type, and preview up to 3 rows."""
+        preview = self._discover_without_warnings(
+            url,
+            source_id=source_id,
+            existing_source_ids=existing_source_ids,
+            keywords=keywords,
+            preset=preset,
+            fields=fields,
+            allow_browser_fallback=allow_browser_fallback,
+        )
+        return _with_custom_url_warning(preview)
+
+    def _discover_without_warnings(
+        self,
+        url: str,
+        *,
+        source_id: str | None = None,
+        existing_source_ids: Collection[str] = (),
+        keywords: Sequence[str] = (),
+        preset: ExtractionPreset = ExtractionPreset.MENTION,
+        fields: Sequence[ExtractionFieldSpec] = (),
+        allow_browser_fallback: bool = False,
+    ) -> DiscoveryPreview:
         _validate_discovery_url(url)
         resolved_id = source_id or slugify_source_id(url, existing_source_ids)
         cleaned_keywords = tuple(kw.strip() for kw in keywords if kw.strip())
