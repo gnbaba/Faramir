@@ -884,3 +884,77 @@ def test_cli_export_jsonl_csv_and_validation(
         ],
     )
     assert bad_limit.exit_code == 2
+
+
+def test_save_llm_env_settings_max_tokens_disable_thinking_and_clear(tmp_path: Path) -> None:
+    from dotenv import dotenv_values
+
+    from faramir.interfaces.bootstrap import save_llm_env_settings
+
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        'DATABASE_URL="postgresql://faramir:secret@localhost:5432/faramir"\n',
+        encoding="utf-8",
+    )
+
+    # Write max_tokens + disable_thinking
+    save_llm_env_settings(
+        env_path=env_path,
+        base_url="https://openrouter.ai/api/v1",
+        model="deepseek/deepseek-chat",
+        api_key="sk-test-key",
+        max_tokens=16384,
+        disable_thinking=True,
+    )
+    parsed = dotenv_values(env_path)
+    assert parsed["FARAMIR_LLM_MAX_TOKENS"] == "16384"
+    assert parsed["FARAMIR_LLM_DISABLE_THINKING"] == "1"
+    assert parsed["DATABASE_URL"] == "postgresql://faramir:secret@localhost:5432/faramir"
+
+    # Reject out-of-range and bool max_tokens without corrupting .env
+    for bad_tokens in (100, 511, 32769, 99999, True, False):
+        with pytest.raises(ValueError, match="FARAMIR_LLM_MAX_TOKENS"):
+            save_llm_env_settings(
+                env_path=env_path,
+                base_url="https://openrouter.ai/api/v1",
+                model="deepseek/deepseek-chat",
+                keep_existing_key=True,
+                max_tokens=bad_tokens,
+            )
+
+    # Passing max_tokens=None and disable_thinking=False comments them out cleanly
+    save_llm_env_settings(
+        env_path=env_path,
+        base_url="https://openrouter.ai/api/v1",
+        model="deepseek/deepseek-chat",
+        keep_existing_key=True,
+        max_tokens=None,
+        disable_thinking=False,
+    )
+    parsed_reverted = dotenv_values(env_path)
+    assert "FARAMIR_LLM_MAX_TOKENS" not in parsed_reverted
+    assert "FARAMIR_LLM_DISABLE_THINKING" not in parsed_reverted
+    raw_reverted = env_path.read_text(encoding="utf-8")
+    assert "# FARAMIR_LLM_MAX_TOKENS=" in raw_reverted
+    assert "# FARAMIR_LLM_DISABLE_THINKING=" in raw_reverted
+
+    # Re-write all 5 keys, then clear=True clears all 5 while preserving DATABASE_URL
+    save_llm_env_settings(
+        env_path=env_path,
+        base_url="https://openrouter.ai/api/v1",
+        model="deepseek/deepseek-chat",
+        keep_existing_key=True,
+        max_tokens=12000,
+        disable_thinking=True,
+    )
+    save_llm_env_settings(env_path=env_path, clear=True)
+    parsed_cleared = dotenv_values(env_path)
+    assert parsed_cleared["DATABASE_URL"] == "postgresql://faramir:secret@localhost:5432/faramir"
+    for key in (
+        "FARAMIR_LLM_BASE_URL",
+        "FARAMIR_LLM_MODEL",
+        "FARAMIR_LLM_API_KEY",
+        "FARAMIR_LLM_MAX_TOKENS",
+        "FARAMIR_LLM_DISABLE_THINKING",
+    ):
+        assert key not in parsed_cleared

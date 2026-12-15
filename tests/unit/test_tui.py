@@ -25,6 +25,7 @@ from textual.widgets import (
     DataTable,
     Footer,
     Input,
+    OptionList,
     Select,
     SelectionList,
     Static,
@@ -55,6 +56,7 @@ from faramir.infrastructure.db.sqlite import (
     SqliteQuarantineRepository,
     SqliteRunRepository,
 )
+from faramir.infrastructure.llm import LlmModelListResult
 from faramir.interfaces import cli as cli_mod
 from faramir.interfaces.bootstrap import (
     ensure_migrations_applied,
@@ -68,6 +70,7 @@ from faramir.interfaces.tui.modals import (
     ConfirmRemoveModal,
     ExportMentionsModal,
     LlmSettingsModal,
+    ModelPickerModal,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1491,6 +1494,7 @@ def test_tui_compile_studio_modal_compile_save_and_80x24_visibility(tmp_path: Pa
             # Save a recipe from the modal, then compile
             app.screen.query_one("#compile-recipe-name", Input).value = "tui-digest"
             app.screen.query_one("#compile-output-filename", Input).value = "tui-digest.csv"
+            await pilot.pause()
             await pilot.click("#btn-compile-save")
             await app.workers.wait_for_complete()
             await pilot.pause()
@@ -1579,5 +1583,280 @@ def test_tui_add_source_modal_80x24_pinned_footer_and_browser_checkbox(tmp_path:
                 assert btn.region.bottom <= 24
 
     asyncio.run(_run())
+
+
+def test_tui_llm_presets_model_picker_tuning_and_validation(tmp_path: Path) -> None:
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+    list_calls: list[tuple[str, str | None]] = []
+
+    def _fake_list_models(base_url: str, api_key: str | None) -> LlmModelListResult:
+        list_calls.append((base_url, api_key))
+        return LlmModelListResult(
+            ok=True,
+            models=(
+                "vendor/fast-model-[preview]",
+                "gpt-4o-mini",
+                "qwen/qwen3-235b-a22b-thinking",
+                "openai/whisper-large-v3",
+            ),
+            message="Found 4 model(s).",
+            status_code=200,
+        )
+
+    async def _run() -> None:
+        app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            environ={},
+            list_models_fn=_fake_list_models,
+        )
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("k")
+            await pilot.pause()
+            assert isinstance(app.screen, LlmSettingsModal)
+
+            provider_select: Select[str] = app.screen.query_one("#llm-provider-select", Select)
+            url_input = app.screen.query_one("#llm-base-url-input", Input)
+            key_input = app.screen.query_one("#llm-api-key-input", Input)
+            model_input = app.screen.query_one("#llm-model-input", Input)
+            max_tokens_input = app.screen.query_one("#llm-max-tokens-input", Input)
+            disable_thinking_cb = app.screen.query_one("#llm-disable-thinking", Checkbox)
+
+            # 1. Choosing OpenRouter sets URL without wiping key or model
+            key_input.value = "sk-openrouter-test"
+            model_input.value = "existing-model"
+            provider_select.value = "openrouter"
+            await pilot.pause()
+            assert url_input.value == "https://openrouter.ai/api/v1"
+            assert key_input.value == "sk-openrouter-test"
+            assert model_input.value == "existing-model"
+
+            # 2. Editing URL to custom flips Select to "custom" without wiping key/model
+            url_input.value = "https://custom-gateway.example/v1"
+            await pilot.pause()
+            assert provider_select.value == "custom"
+            assert key_input.value == "sk-openrouter-test"
+            assert model_input.value == "existing-model"
+
+            # 3. Switch back to OpenRouter and open stacked ModelPickerModal via Browse
+            provider_select.value = "openrouter"
+            await pilot.pause()
+            await pilot.click("#btn-llm-browse")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert list_calls == [("https://openrouter.ai/api/v1", "sk-openrouter-test")]
+            assert isinstance(app.screen, ModelPickerModal)
+
+            option_list = app.screen.query_one("#model-picker-list", OptionList)
+            show_avoid = app.screen.query_one("#model-picker-show-avoid", Checkbox)
+            search_input = app.screen.query_one("#model-picker-search", Input)
+
+            # AVOID model hidden by default (3 of 4 shown)
+            assert show_avoid.value is False
+            assert option_list.option_count == 3
+
+            # Toggling Show Avoid reveals all 4
+            show_avoid.value = True
+            await pilot.pause()
+            assert option_list.option_count == 4
+
+            # Filter for untrusted bracketed model ID and select it safely
+            search_input.value = "[preview]"
+            await pilot.pause()
+            assert option_list.option_count == 1
+            await pilot.click("#btn-picker-select")
+            await pilot.pause()
+
+            assert isinstance(app.screen, LlmSettingsModal)
+            assert model_input.value == "vendor/fast-model-[preview]"
+
+            # 4. Invalid Max Tokens shows inline error and does NOT touch .env
+            env_path = tmp_path / ".env"
+            for bad_tokens in ("abc", "100"):
+                max_tokens_input.value = bad_tokens
+                await pilot.pause(0.25)
+                await pilot.click("#btn-llm-save")
+                await pilot.pause()
+                assert isinstance(app.screen, LlmSettingsModal)
+                status = str(app.screen.query_one("#llm-status", Static).content)
+                assert "512" in status and "32768" in status
+                assert not env_path.exists()
+
+            # 5. Valid Max Tokens + Disable Thinking saves cleanly to .env & app._environ
+            max_tokens_input.value = "16384"
+            disable_thinking_cb.value = True
+            await pilot.pause(0.25)
+            await pilot.click("#btn-llm-save")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert not isinstance(app.screen, LlmSettingsModal)
+            assert app._environ["FARAMIR_LLM_BASE_URL"] == "https://openrouter.ai/api/v1"
+            assert app._environ["FARAMIR_LLM_MODEL"] == "vendor/fast-model-[preview]"
+            assert app._environ["FARAMIR_LLM_MAX_TOKENS"] == "16384"
+            assert app._environ["FARAMIR_LLM_DISABLE_THINKING"] == "1"
+            parsed_env = dotenv_values(env_path)
+            assert parsed_env["FARAMIR_LLM_MAX_TOKENS"] == "16384"
+            assert parsed_env["FARAMIR_LLM_DISABLE_THINKING"] == "1"
+
+    asyncio.run(_run())
+
+
+def test_tui_llm_settings_and_model_picker_80x24_pinned_footers(tmp_path: Path) -> None:
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+
+    def _fake_list_models(_base_url: str, _api_key: str | None) -> LlmModelListResult:
+        return LlmModelListResult(
+            ok=True,
+            models=("gpt-4o-mini", "deepseek/deepseek-chat", "vendor/model-[free]"),
+            message="Found 3 model(s).",
+            status_code=200,
+        )
+
+    async def _run() -> None:
+        compact_app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            environ={"FARAMIR_LLM_BASE_URL": "https://api.openai.com/v1"},
+            list_models_fn=_fake_list_models,
+        )
+        async with compact_app.run_test(size=(80, 24), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("k")
+            await pilot.pause()
+            assert isinstance(compact_app.screen, LlmSettingsModal)
+            for btn_id in ("#btn-byok-test", "#btn-llm-save", "#btn-llm-clear", "#btn-llm-cancel"):
+                btn = compact_app.screen.query_one(btn_id, Button)
+                assert btn.region.width > 0
+                assert btn.region.height > 0
+                assert btn.region.y >= 0
+                assert btn.region.bottom <= 24
+
+            await pilot.click("#btn-llm-browse")
+            await compact_app.workers.wait_for_complete()
+            await pilot.pause()
+            assert isinstance(compact_app.screen, ModelPickerModal)
+            for btn_id in ("#btn-picker-select", "#btn-picker-cancel"):
+                btn = compact_app.screen.query_one(btn_id, Button)
+                assert btn.region.width > 0
+                assert btn.region.height > 0
+                assert btn.region.y >= 0
+                assert btn.region.bottom <= 24
+
+    asyncio.run(_run())
+
+
+def test_tui_toast_handles_pydantic_and_css_brackets_without_markup_error(tmp_path: Path) -> None:
+    from textual.widgets._toast import Toast
+
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+    pydantic_warning = (
+        "LLM repair proposed invalid selector: 1 validation error "
+        "[type=too_short, input_value=[], input_type=list]\n"
+        + ("x" * 300)
+    )
+    css_warning = 'Selector failed: css:a[href*="/gp/goldbox"]'
+
+    async def _run() -> None:
+        app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("a")
+            await pilot.pause()
+            assert isinstance(app.screen, AddSourceModal)
+
+            logging.getLogger("faramir.infrastructure.llm.openai_repairer").warning(
+                "%s", pydantic_warning
+            )
+            app._notify_safe(css_warning, severity="warning")
+            await pilot.pause()
+
+            # Modal remains active and responsive with zero MarkupError crashes
+            assert isinstance(app.screen, AddSourceModal)
+            url_input = app.screen.query_one("#add-url-input", Input)
+            url_input.value = "https://example.com/feed.xml"
+            assert url_input.value == "https://example.com/feed.xml"
+
+            # Full untruncated details preserved in Activity Log
+            activity = str(app.query_one("#activity-log", Static).content)
+            assert "[type=too_short, input_value=[], input_type=list]" in activity
+            assert ("x" * 300) in activity
+            assert css_warning in activity
+            assert r"\[" not in activity
+
+            # Emitted toast notifications are markup-disabled, concise (<= 220), and not escaped
+            notifications = list(app._notifications)
+            assert len(notifications) >= 2
+            for notif in notifications:
+                assert notif.markup is False
+                assert len(notif.message) <= 220
+                assert r"\[" not in notif.message
+
+            toast_messages = [notif.message for notif in notifications]
+            assert any(
+                "[type=too_short, input_value=[], input_type=list]" in msg and msg.endswith("...")
+                for msg in toast_messages
+            )
+            assert any(css_warning in msg for msg in toast_messages)
+
+            rendered_toasts = [str(toast.render()) for toast in app.screen.query(Toast)]
+            assert rendered_toasts
+            for rendered in rendered_toasts:
+                assert r"\[" not in rendered
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not isinstance(app.screen, AddSourceModal)
+
+    asyncio.run(_run())
+
+
+def test_tui_all_notify_calls_use_markup_false_and_no_escape() -> None:
+    def _contains_escape_call(node: ast.AST) -> bool:
+        for child in ast.walk(node):
+            if isinstance(child, ast.Call):
+                func = child.func
+                if isinstance(func, ast.Name) and func.id == "escape":
+                    return True
+                if isinstance(func, ast.Attribute) and func.attr == "escape":
+                    return True
+        return False
+
+    tui_dir = _REPO_ROOT / "src" / "faramir" / "interfaces" / "tui"
+    py_files = sorted(tui_dir.rglob("*.py"))
+    assert py_files
+
+    notify_calls = 0
+    for py_file in py_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "notify"
+            ):
+                continue
+            notify_calls += 1
+            loc = f"{py_file.relative_to(_REPO_ROOT)}:{node.lineno}"
+
+            markup_kw = next((kw for kw in node.keywords if kw.arg == "markup"), None)
+            assert markup_kw is not None, f"{loc} missing explicit markup=False on .notify()"
+            assert (
+                isinstance(markup_kw.value, ast.Constant) and markup_kw.value.value is False
+            ), f"{loc} must pass literal markup=False to .notify()"
+
+            for arg in node.args:
+                assert not _contains_escape_call(arg), (
+                    f"{loc} must not wrap .notify() positional arg in escape()"
+                )
+            for kw in node.keywords:
+                if kw.arg in {"message", "title"}:
+                    assert not _contains_escape_call(kw.value), (
+                        f"{loc} must not wrap .notify() {kw.arg}= in escape()"
+                    )
+
+    assert notify_calls >= 18
+
 
 

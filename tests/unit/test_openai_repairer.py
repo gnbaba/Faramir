@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterator
 from typing import Any
 from uuid import uuid4
 
@@ -18,7 +19,12 @@ from faramir.domain.models import RawDocument
 from faramir.domain.schemas import PRESET_SCHEMAS, ExtractionPreset
 from faramir.domain.selectors import SelectorConfig
 from faramir.infrastructure.config import parse_selector_yaml
-from faramir.infrastructure.llm import OpenAICompatibleRepairer, probe_llm_endpoint
+from faramir.infrastructure.llm import (
+    LlmModelListResult,
+    OpenAICompatibleRepairer,
+    list_llm_models,
+    probe_llm_endpoint,
+)
 from faramir.infrastructure.llm.openai_repairer import _normalize_llm_selector_yaml
 from faramir.ports.healing import SelectorRepairer
 
@@ -898,5 +904,127 @@ def test_html_llm_normalization_prefixes_pseudo_elements_extra_transforms_and_no
         assert expected_substr in exc_info.value.action_hint
         assert secret_key not in exc_info.value.action_hint
         assert secret_key not in caplog.text
+
+
+def test_list_llm_models_shapes_gemini_prefix_cap_and_error_redaction() -> None:
+    secret_key = "sk-list-secret-99999"
+
+    # 1. Standard OpenAI shape with NVIDIA-style duplicate entries deduplicated & sorted
+    def _openai_handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://integrate.api.nvidia.com/v1/models"
+        assert request.headers["authorization"] == f"Bearer {secret_key}"
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "meta/llama-3.1-8b-instruct"},
+                    {"id": "meta/llama-3.1-8b-instruct"},
+                    {"id": "  "},
+                    {"id": "deepseek-ai/deepseek-r1"},
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_openai_handler)) as client:
+        res_openai = list_llm_models(
+            "https://integrate.api.nvidia.com/v1/chat/completions",
+            secret_key,
+            client=client,
+        )
+    assert isinstance(res_openai, LlmModelListResult)
+    assert res_openai.ok is True
+    assert res_openai.status_code == 200
+    assert res_openai.models == (
+        "deepseek-ai/deepseek-r1",
+        "meta/llama-3.1-8b-instruct",
+    )
+
+    # 2. Flat list shape
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, json=[{"id": "m-b"}, {"id": "m-a"}])
+        )
+    ) as client:
+        res_flat = list_llm_models("https://api.example.test/v1", client=client)
+    assert res_flat.ok is True
+    assert res_flat.models == ("m-a", "m-b")
+
+    # 3. Ollama shape without Authorization header
+    def _ollama_handler(request: httpx.Request) -> httpx.Response:
+        assert "authorization" not in request.headers
+        return httpx.Response(
+            200,
+            json={"models": [{"name": "llama3.2:latest"}, {"model": "qwen2.5:7b"}]},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_ollama_handler)) as client:
+        res_ollama = list_llm_models("http://localhost:11434/v1", None, client=client)
+    assert res_ollama.ok is True
+    assert res_ollama.models == ("llama3.2:latest", "qwen2.5:7b")
+
+    # 4. Gemini host strips leading "models/" prefix ONLY on generativelanguage.googleapis.com
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={"data": [{"id": "models/gemini-2.5-flash"}, {"id": "models/gemini-2.5-pro"}]},
+            )
+        )
+    ) as client:
+        res_gemini = list_llm_models(
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            secret_key,
+            client=client,
+        )
+        res_other = list_llm_models(
+            "https://proxy.example.test/v1",
+            secret_key,
+            client=client,
+        )
+    assert res_gemini.ok is True
+    assert res_gemini.models == ("gemini-2.5-flash", "gemini-2.5-pro")
+    assert res_other.ok is True
+    assert res_other.models == ("models/gemini-2.5-flash", "models/gemini-2.5-pro")
+
+    # 5. Streamed byte cap enforcement (rejects > max_response_bytes cleanly)
+    class _OversizedStream(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield b'{"data": [' + b"x" * 600
+            yield b"y" * 600 + b"]}"
+
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, stream=_OversizedStream()))
+    ) as client:
+        res_capped = list_llm_models(
+            "https://api.openai.com/v1",
+            secret_key,
+            max_response_bytes=1024,
+            client=client,
+        )
+    assert res_capped.ok is False
+    assert "4 MiB limit" in res_capped.message
+    assert secret_key not in res_capped.message
+
+    # 6. HTTP 401 and 404 clean messages with zero secret or raw body leakage
+    for status_code, expected_text in (
+        (401, "Authentication failed (HTTP 401)"),
+        (404, "Provider does not expose /models (HTTP 404)"),
+        (405, "Provider does not expose /models (HTTP 405)"),
+        (502, "Model discovery failed (HTTP 502)"),
+    ):
+        with httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req, code=status_code: httpx.Response(
+                    code,
+                    text=f"raw secret echo {secret_key}",
+                )
+            )
+        ) as client:
+            res_err = list_llm_models("https://api.openai.com/v1", secret_key, client=client)
+        assert res_err.ok is False
+        assert res_err.status_code == status_code
+        assert expected_text in res_err.message
+        assert secret_key not in res_err.message
+        assert "raw secret echo" not in res_err.message
 
 
