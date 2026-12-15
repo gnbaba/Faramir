@@ -1360,3 +1360,55 @@ def test_discovery_warns_when_custom_preset_lacks_url_and_config_roundtrips_cust
     ]
 
 
+def test_discovery_populates_suggested_presets_for_static_html_only() -> None:
+    # 1. Static HTML with selector_drafter=None and JSON-LD Product populates suggested_presets
+    shop_url = "https://shop.example.com/catalog"
+    shop_html = (
+        "<!doctype html><html><head>"
+        '<script type="application/ld+json">{"@type": "Product", "name": "Widget"}</script>'
+        "</head><body><p>Catalog</p></body></html>"
+    )
+    shop_service, _ = _build_service({shop_url: _doc(shop_url, shop_html)}, selector_drafter=None)
+    shop_preview = shop_service.discover(shop_url)
+    assert shop_preview.connector_type == ConnectorType.STATIC_HTML
+    assert shop_preview.needs_manual_selectors is True
+    assert len(shop_preview.suggested_presets) == 1
+    assert shop_preview.suggested_presets[0].preset == ExtractionPreset.PRODUCT
+    assert shop_preview.suggested_presets[0].detected_type == "Product"
+
+    # 2. JS shell static HTML still picks up <head> JSON-LD (gating out boilerplate og:type)
+    spa_url = "https://spa-events.example.com/upcoming"
+    spa_html = (
+        "<!doctype html><html><head>"
+        f"<script>{'x' * 5000}</script>"
+        '<script type="application/ld+json">{"@type": "Event", "name": "Summit"}</script>'
+        '<meta property="og:type" content="article">'
+        '</head><body><div id="__next"></div></body></html>'
+    )
+    spa_service, _ = _build_service({spa_url: _doc(spa_url, spa_html)}, selector_drafter=None)
+    spa_preview = spa_service.discover(spa_url, allow_browser_fallback=False)
+    assert any("--allow-browser" in note for note in spa_preview.notes)
+    assert [s.detected_type for s in spa_preview.suggested_presets] == ["Event"]
+
+    # 3. Direct RSS/Atom and alternate-link RSS discovery omit suggested_presets
+    rss_url = "https://blog.example.com/feed.xml"
+    home_url = "https://blog.example.com/"
+    home_html = (
+        "<!doctype html><html><head>"
+        '<link rel="alternate" type="application/rss+xml" href="/feed.xml">'
+        '<script type="application/ld+json">{"@type": "Article", "headline": "Hi"}</script>'
+        "</head><body><h1>Blog</h1></body></html>"
+    )
+    rss_service, _ = _build_service(
+        {
+            rss_url: _doc(rss_url, _SAMPLE_RSS_XML, content_type="application/rss+xml"),
+            home_url: _doc(home_url, home_html),
+        }
+    )
+    assert rss_service.discover(rss_url).suggested_presets == ()
+    alt_preview = rss_service.discover(home_url)
+    assert alt_preview.connector_type == ConnectorType.RSS_ATOM
+    assert alt_preview.suggested_presets == ()
+
+
+

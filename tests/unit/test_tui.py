@@ -47,7 +47,12 @@ from faramir.domain import (
 from faramir.domain.cancellation import CancellationToken
 from faramir.domain.enums import LlmErrorCategory
 from faramir.domain.healing import LlmDiagnostic, LlmProbeResult
-from faramir.domain.schemas import ExtractionFieldSpec, ExtractionFieldType, ExtractionPreset
+from faramir.domain.schemas import (
+    ExtractionFieldSpec,
+    ExtractionFieldType,
+    ExtractionPreset,
+    PresetSuggestion,
+)
 from faramir.healing.loop import HealOutcome
 from faramir.infrastructure.config import AppConfig, load_app_config
 from faramir.infrastructure.db.sqlite import (
@@ -2003,6 +2008,414 @@ def test_tui_all_notify_calls_use_markup_false_and_no_escape() -> None:
                     )
 
     assert notify_calls >= 18
+
+
+def test_tui_add_source_modal_ephemeral_preset_suggestions_reset_and_80x24(tmp_path: Path) -> None:
+    from faramir.infrastructure.presets import presets_dir_for_config
+
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+    event_fields = (
+        ExtractionFieldSpec(name="title", field_type=ExtractionFieldType.STRING, required=True),
+        ExtractionFieldSpec(name="url", field_type=ExtractionFieldType.URL, required=True),
+        ExtractionFieldSpec(name="start_date", field_type=ExtractionFieldType.DATE),
+        ExtractionFieldSpec(name="price", field_type=ExtractionFieldType.PRICE),
+    )
+    suggestions = (
+        PresetSuggestion(
+            label="Product Catalog",
+            preset=ExtractionPreset.PRODUCT,
+            detected_type="Product",
+        ),
+        PresetSuggestion(
+            label="Event",
+            preset=ExtractionPreset.CUSTOM,
+            fields=event_fields,
+            detected_type="Event",
+        ),
+    )
+    preview_with_suggestions = DiscoveryPreview(
+        source_id="events-example-com",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://events.example.com/upcoming",
+        sample_mentions=(),
+        contract_passed=False,
+        contract_violations=(),
+        needs_manual_selectors=True,
+        suggested_presets=suggestions,
+    )
+    preview_empty = DiscoveryPreview(
+        source_id="plain-example-com",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://plain.example.com/",
+        sample_mentions=(),
+        contract_passed=False,
+        contract_violations=(),
+        needs_manual_selectors=True,
+        suggested_presets=(),
+    )
+
+    outcomes: list[DiscoveryPreview | Exception] = [
+        preview_with_suggestions,
+        RuntimeError("connection reset"),
+        preview_with_suggestions,
+        preview_empty,
+        preview_with_suggestions,
+    ]
+
+    class _SequenceDiscoveryService:
+        def __init__(self, items: list[DiscoveryPreview | Exception]) -> None:
+            self._items = items
+            self.calls: list[dict[str, Any]] = []
+
+        def discover(
+            self,
+            url: str,
+            *,
+            source_id: str | None = None,
+            existing_source_ids: Collection[str] = (),
+            keywords: Sequence[str] = (),
+            preset: ExtractionPreset = ExtractionPreset.MENTION,
+            fields: Sequence[ExtractionFieldSpec] = (),
+            allow_browser_fallback: bool = False,
+        ) -> DiscoveryPreview:
+            self.calls.append({"url": url, "preset": preset, "fields": tuple(fields)})
+            outcome = self._items.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    seq_service = _SequenceDiscoveryService(outcomes)
+
+    def _seq_factory(**kwargs: Any) -> _FakeDiscoveryContext:
+        return _FakeDiscoveryContext(seq_service)  # type: ignore[arg-type]
+
+    async def _run() -> None:
+        app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            discovery_factory=_seq_factory,
+            environ={},
+        )
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("a")
+            await pilot.pause()
+            assert isinstance(app.screen, AddSourceModal)
+
+            suggestion_select: Select[str] = app.screen.query_one("#add-suggestion-select", Select)
+            preset_select: Select[str] = app.screen.query_one("#add-preset-select", Select)
+            fields_input = app.screen.query_one("#add-custom-fields-input", Input)
+            slug_input = app.screen.query_one("#add-save-preset-input", Input)
+            assert suggestion_select.display is False
+            assert suggestion_select.is_blank() is True
+
+            # 1) Probe with detected suggestions -> reveals picker
+            app.screen.query_one("#add-url-input", Input).value = (
+                "https://events.example.com/upcoming"
+            )
+            await pilot.click("#btn-probe")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert suggestion_select.display is True
+            assert suggestion_select.is_blank() is True
+
+            # 2) Apply built-in Product suggestion without circular loop
+            suggestion_select.value = "0"
+            await pilot.pause()
+            assert preset_select.value == ExtractionPreset.PRODUCT.value
+            assert fields_input.display is False
+            assert slug_input.display is False
+            status_product = str(app.screen.query_one("#add-status", Static).content)
+            assert "Applied 'Product Catalog'" in status_product
+            assert "Press Probe to re-preview or Save." in status_product
+
+            # Manual preset change clears suggestion selection cleanly
+            preset_select.value = ExtractionPreset.JOB.value
+            await pilot.pause()
+            assert suggestion_select.is_blank() is True
+
+            # 3) Apply custom Event suggestion -> reveals fields, leaves save slug empty
+            suggestion_select.value = "1"
+            await pilot.pause()
+            assert preset_select.value == ExtractionPreset.CUSTOM.value
+            assert fields_input.display is True
+            assert slug_input.display is True
+            assert "url:url:required" in fields_input.value
+            assert "start_date:date" in fields_input.value
+            assert slug_input.value == ""
+            status_event = str(app.screen.query_one("#add-status", Static).content)
+            assert "Applied 'Event'" in status_event
+            assert "Press Probe to re-preview or Save." in status_event
+
+            # 4) Stale reset on probe error hides picker & clears stored suggestions
+            await pilot.pause(0.25)
+            await pilot.click("#btn-probe")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert len(seq_service.calls) == 2
+            assert suggestion_select.display is False
+            assert app.screen._suggested_presets == ()
+
+            # 5) Re-probe with suggestions, then probe empty URL -> hides picker cleanly
+            preset_select.value = ExtractionPreset.MENTION.value
+            await pilot.pause(0.25)
+            await pilot.click("#btn-probe")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert len(seq_service.calls) == 3
+            assert suggestion_select.display is True
+
+            app.screen.query_one("#add-url-input", Input).value = "https://plain.example.com/"
+            await pilot.pause(0.25)
+            await pilot.click("#btn-probe")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert len(seq_service.calls) == 4
+            assert suggestion_select.display is False
+            assert app.screen._suggested_presets == ()
+
+            # 6) Re-probe with suggestions, apply Event, and Save -> zero presets/*.yaml written
+            app.screen.query_one("#add-url-input", Input).value = (
+                "https://events.example.com/upcoming"
+            )
+            await pilot.pause(0.25)
+            await pilot.click("#btn-probe")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert len(seq_service.calls) == 5
+            suggestion_select.value = "1"
+            await pilot.pause()
+            await pilot.click("#btn-save")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not isinstance(app.screen, AddSourceModal)
+
+            presets_dir = presets_dir_for_config(config_path)
+            assert not presets_dir.exists() or list(presets_dir.glob("*.yaml")) == []
+            reloaded = load_app_config(config_path, environ={})
+            by_id = {src.source_id: src for src in reloaded.sources}
+            assert by_id["events-example-com"].preset == ExtractionPreset.CUSTOM
+            assert [f.name for f in by_id["events-example-com"].fields] == [
+                "title",
+                "url",
+                "start_date",
+                "price",
+            ]
+
+        # 7) 80x24 layout regression test with suggestion picker + custom inputs all visible
+        compact_service = _FakeDiscoveryService(preview_with_suggestions)
+        compact_app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            discovery_factory=lambda **kwargs: _FakeDiscoveryContext(compact_service),
+            environ={},
+        )
+        async with compact_app.run_test(size=(80, 24), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("a")
+            await pilot.pause()
+            assert isinstance(compact_app.screen, AddSourceModal)
+            compact_app.screen.query_one("#add-url-input", Input).value = (
+                "https://events.example.com/upcoming"
+            )
+            await pilot.click("#btn-probe")
+            await compact_app.workers.wait_for_complete()
+            await pilot.pause()
+            compact_sugg: Select[str] = compact_app.screen.query_one(
+                "#add-suggestion-select", Select
+            )
+            assert compact_sugg.display is True
+            compact_sugg.value = "1"
+            await pilot.pause()
+            assert compact_app.screen.query_one("#add-custom-fields-input", Input).display is True
+            assert compact_app.screen.query_one("#add-save-preset-input", Input).display is True
+            for btn_id in ("#btn-probe", "#btn-save", "#btn-cancel"):
+                btn = compact_app.screen.query_one(btn_id, Button)
+                assert btn.region.width > 0
+                assert btn.region.height > 0
+                assert btn.region.y >= 0
+                assert btn.region.bottom <= 24
+
+    asyncio.run(_run())
+
+
+def test_tui_add_source_modal_blocks_stale_drafted_selector_drift(tmp_path: Path) -> None:
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+    product_suggestion = PresetSuggestion(
+        label="Product Catalog",
+        preset=ExtractionPreset.PRODUCT,
+        detected_type="Product",
+    )
+    drafted_mention_yaml = (
+        'version: "1.0.0"\nconnector_type: static_html\ntier: 2\nengine: parsel_html\n'
+        'item_selector: "css:article"\nfields:\n  canonical_url:\n'
+        '    expr: ["css:a::attr(href)"]\n    required: true\n'
+    )
+    drafted_product_yaml = (
+        drafted_mention_yaml + 'extra_fields:\n  price: "css:.price::text"\n'
+    )
+    drafted_custom_yaml = (
+        drafted_mention_yaml + 'extra_fields:\n  rent: "css:.rent::text"\n'
+    )
+
+    preview_mention_draft = DiscoveryPreview(
+        source_id="shop-drift",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://shop.example.com/items",
+        sample_mentions=(),
+        contract_passed=True,
+        contract_violations=(),
+        custom_selector_yaml=drafted_mention_yaml,
+        needs_manual_selectors=False,
+        preset=ExtractionPreset.MENTION,
+        suggested_presets=(product_suggestion,),
+    )
+    preview_product_draft = DiscoveryPreview(
+        source_id="shop-drift",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://shop.example.com/items",
+        sample_mentions=(),
+        contract_passed=True,
+        contract_violations=(),
+        custom_selector_yaml=drafted_product_yaml,
+        needs_manual_selectors=False,
+        preset=ExtractionPreset.PRODUCT,
+        suggested_presets=(product_suggestion,),
+    )
+    preview_custom_draft = DiscoveryPreview(
+        source_id="rentals-drift",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://rentals.example.com/",
+        sample_mentions=(),
+        contract_passed=True,
+        contract_violations=(),
+        custom_selector_yaml=drafted_custom_yaml,
+        needs_manual_selectors=False,
+        preset=ExtractionPreset.CUSTOM,
+        suggested_presets=(),
+    )
+    preview_manual = DiscoveryPreview(
+        source_id="manual-site",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://manual.example.com/",
+        sample_mentions=(),
+        contract_passed=False,
+        contract_violations=(),
+        custom_selector_yaml=None,
+        needs_manual_selectors=True,
+        preset=ExtractionPreset.MENTION,
+        suggested_presets=(product_suggestion,),
+    )
+
+    outcomes: list[DiscoveryPreview] = [
+        preview_mention_draft,
+        preview_product_draft,
+        preview_custom_draft,
+        preview_manual,
+    ]
+
+    class _DriftDiscoveryService:
+        def discover(
+            self,
+            url: str,
+            *,
+            source_id: str | None = None,
+            existing_source_ids: Collection[str] = (),
+            keywords: Sequence[str] = (),
+            preset: ExtractionPreset = ExtractionPreset.MENTION,
+            fields: Sequence[ExtractionFieldSpec] = (),
+            allow_browser_fallback: bool = False,
+        ) -> DiscoveryPreview:
+            return outcomes.pop(0)
+
+    drift_service = _DriftDiscoveryService()
+
+    async def _run() -> None:
+        app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            discovery_factory=lambda **kw: _FakeDiscoveryContext(
+                drift_service  # type: ignore[arg-type]
+            ),
+            environ={},
+        )
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("a")
+            await pilot.pause()
+            assert isinstance(app.screen, AddSourceModal)
+
+            save_btn = app.screen.query_one("#btn-save", Button)
+            preset_select: Select[str] = app.screen.query_one("#add-preset-select", Select)
+            sugg_select: Select[str] = app.screen.query_one("#add-suggestion-select", Select)
+            fields_input = app.screen.query_one("#add-custom-fields-input", Input)
+            status = app.screen.query_one("#add-status", Static)
+
+            # 1) Probe under Mention (drafted Mention YAML) -> Save enabled
+            app.screen.query_one("#add-url-input", Input).value = "https://shop.example.com/items"
+            await pilot.click("#btn-probe")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert save_btn.disabled is False
+
+            # 2) Apply Product suggestion -> drafted selectors stale -> Save disabled
+            sugg_select.value = "0"
+            await pilot.pause()
+            assert preset_select.value == ExtractionPreset.PRODUCT.value
+            assert save_btn.disabled is True
+            assert "Press Probe to re-draft selectors before saving." in str(status.content)
+
+            # 3) Switching back to Mention restores Save; re-applying & re-probing enables Save
+            preset_select.value = ExtractionPreset.MENTION.value
+            await pilot.pause()
+            assert save_btn.disabled is False
+
+            sugg_select.value = "0"
+            await pilot.pause()
+            assert save_btn.disabled is True
+
+            await pilot.pause(0.25)
+            await pilot.click("#btn-probe")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert save_btn.disabled is False
+
+            # 4) Drafted CUSTOM probe -> editing custom fields disables Save; reverting re-enables
+            preset_select.value = ExtractionPreset.CUSTOM.value
+            await pilot.pause()
+            fields_input.value = "url:url:required, rent:price"
+            await pilot.pause(0.25)
+            await pilot.click("#btn-probe")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert save_btn.disabled is False
+
+            fields_input.value = "url:url:required, rent:price, bedrooms:number"
+            await pilot.pause()
+            assert save_btn.disabled is True
+            assert "Preset or fields changed after selector drafting." in str(status.content)
+
+            fields_input.value = "url:url:required, rent:price"
+            await pilot.pause()
+            assert save_btn.disabled is False
+
+            # 5) Manual starter probe (custom_selector_yaml=None) keeps Save enabled on change
+            preset_select.value = ExtractionPreset.MENTION.value
+            await pilot.pause(0.25)
+            await pilot.click("#btn-probe")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert save_btn.disabled is False
+
+            sugg_select.value = "0"
+            await pilot.pause()
+            assert save_btn.disabled is False
+            assert "Press Probe to re-preview or Save." in str(status.content)
+
+    asyncio.run(_run())
+
+
 
 
 

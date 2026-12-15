@@ -18,12 +18,18 @@ import pytest
 from rich.console import Console
 from typer.testing import CliRunner
 
+from faramir.connectors.discovery import DiscoveryPreview
 from faramir.domain import (
     ConnectorTier,
     ConnectorType,
+    ExtractionFieldSpec,
+    ExtractionFieldType,
+    ExtractionPreset,
     Mention,
+    PresetSuggestion,
     QuarantinedBatch,
     QuarantineStatus,
+    RawMention,
     RunStatus,
     ScrapeRun,
     SelectorOrigin,
@@ -45,6 +51,7 @@ from faramir.interfaces.console import (
     SourceStatusRow,
     build_console,
     is_rich_enabled,
+    render_discovery_preview,
     render_mentions_table,
     render_runs_summary,
     render_status_dashboard,
@@ -661,3 +668,127 @@ def test_rich_is_isolated_strictly_to_interfaces_console() -> None:
         check=True,
         env={**os.environ, "PYTHONPATH": str(src_root.parent)},
     )
+
+
+def test_render_discovery_preview_displays_detected_schemas_plain_rich_and_cp1252(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    preview = DiscoveryPreview(
+        source_id="events-example-com",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://events.example.com",
+        sample_mentions=(),
+        contract_passed=False,
+        contract_violations=(),
+        needs_manual_selectors=True,
+        notes=("Manual selectors required.",),
+        suggested_presets=(
+            PresetSuggestion(
+                label="Product Catalog",
+                preset=ExtractionPreset.PRODUCT,
+                detected_type="Product",
+            ),
+            PresetSuggestion(
+                label="Event",
+                preset=ExtractionPreset.CUSTOM,
+                fields=(
+                    ExtractionFieldSpec(
+                        name="title", field_type=ExtractionFieldType.STRING, required=True
+                    ),
+                    ExtractionFieldSpec(
+                        name="url", field_type=ExtractionFieldType.URL, required=True
+                    ),
+                ),
+                detected_type="Event",
+            ),
+        ),
+    )
+
+    render_discovery_preview(preview, rich_enabled=False)
+    plain_out = capsys.readouterr().out
+    assert "Detected page schemas: Product Catalog (Product), Event (Event)" in plain_out
+
+    raw_buffer = io.BytesIO()
+    cp1252_stream = io.TextIOWrapper(raw_buffer, encoding="cp1252", errors="strict")
+    rich_console = Console(file=cp1252_stream, safe_box=True, force_terminal=True)
+    render_discovery_preview(preview, rich_enabled=True, console=rich_console)
+    cp1252_stream.flush()
+    rendered = raw_buffer.getvalue().decode("cp1252")
+    rendered.encode("cp1252", errors="strict")
+    assert "Detected page schemas:" in rendered
+    assert "Product Catalog (Product), Event (Event)" in rendered
+
+
+def test_render_discovery_preview_sanitizes_cjk_and_emoji_on_cp1252_but_preserves_utf8(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unicode_preview = DiscoveryPreview(
+        source_id="intl-shop",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://intl.example.com/catalog",
+        sample_mentions=(
+            RawMention(
+                source_id="intl-shop",
+                selector_version="1.0.0",
+                fetched_at=_NOW,
+                author_handle="kenji",
+                published_at=_NOW,
+                title="Deal \u65e5\u672c\u8a9e \U0001f680",
+                body="Launch \u65e5\u672c\u8a9e \U0001f680 \u20ac50",
+                canonical_url="https://intl.example.com/item/1",
+            ),
+        ),
+        contract_passed=True,
+        contract_violations=(),
+        notes=("Fetched \u65e5\u672c\u8a9e \U0001f680",),
+        suggested_presets=(
+            PresetSuggestion(
+                label="Shop \u65e5\u672c\u8a9e \U0001f680",
+                preset=ExtractionPreset.PRODUCT,
+                detected_type="Product",
+            ),
+        ),
+    )
+
+    # 1. Strict cp1252 Rich Console -> zero UnicodeEncodeError
+    rich_cp_buf = io.BytesIO()
+    rich_cp_stream = io.TextIOWrapper(rich_cp_buf, encoding="cp1252", errors="strict")
+    rich_cp_console = Console(file=rich_cp_stream, safe_box=True, force_terminal=True)
+    render_discovery_preview(unicode_preview, rich_enabled=True, console=rich_cp_console)
+    rich_cp_stream.flush()
+    rich_cp_text = rich_cp_buf.getvalue().decode("cp1252")
+    rich_cp_text.encode("cp1252", errors="strict")
+    assert "Detected page schemas:" in rich_cp_text
+    assert "Launch" in rich_cp_text
+
+    # 2. Strict cp1252 plain sys.stdout -> zero UnicodeEncodeError
+    plain_cp_buf = io.BytesIO()
+    plain_cp_stream = io.TextIOWrapper(plain_cp_buf, encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "stdout", plain_cp_stream)
+    render_discovery_preview(unicode_preview, rich_enabled=False)
+    plain_cp_stream.flush()
+    plain_cp_text = plain_cp_buf.getvalue().decode("cp1252")
+    plain_cp_text.encode("cp1252", errors="strict")
+    assert "Detected page schemas:" in plain_cp_text
+    assert "Launch" in plain_cp_text
+
+    # 3. UTF-8 streams preserve CJK & emoji intact in both plain and Rich modes
+    rich_utf_buf = io.BytesIO()
+    rich_utf_stream = io.TextIOWrapper(rich_utf_buf, encoding="utf-8", errors="strict")
+    rich_utf_console = Console(file=rich_utf_stream, safe_box=True, force_terminal=True)
+    render_discovery_preview(unicode_preview, rich_enabled=True, console=rich_utf_console)
+    rich_utf_stream.flush()
+    rich_utf_text = rich_utf_buf.getvalue().decode("utf-8")
+    assert "\u65e5\u672c\u8a9e" in rich_utf_text
+    assert "\U0001f680" in rich_utf_text
+
+    plain_utf_buf = io.BytesIO()
+    plain_utf_stream = io.TextIOWrapper(plain_utf_buf, encoding="utf-8", errors="strict")
+    monkeypatch.setattr(sys, "stdout", plain_utf_stream)
+    render_discovery_preview(unicode_preview, rich_enabled=False)
+    plain_utf_stream.flush()
+    plain_utf_text = plain_utf_buf.getvalue().decode("utf-8")
+    assert "\u65e5\u672c\u8a9e" in plain_utf_text
+    assert "\U0001f680" in plain_utf_text
+
+
