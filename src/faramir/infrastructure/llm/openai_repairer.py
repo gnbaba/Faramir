@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import re
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -35,7 +36,9 @@ logger = logging.getLogger(__name__)
 
 _MIN_MAX_TOKENS = 512
 _MAX_MAX_TOKENS = 32768
+_MAX_MODELS_RESPONSE_BYTES = 4 * 1024 * 1024
 _NVIDIA_API_HOST = "integrate.api.nvidia.com"
+_GEMINI_API_HOST = "generativelanguage.googleapis.com"
 _OPTIONAL_CHAT_PARAMS = ("chat_template_kwargs", "response_format", "temperature")
 _NON_HTML_TOKENS = ("json", "xml", "rss", "atom", "plain")
 
@@ -407,6 +410,192 @@ def _raise_for_llm_status(status_code: int, source_id: str, action: str) -> None
     )
 
 
+@dataclass(frozen=True)
+class LlmModelListResult:
+    """Outcome of a streamed GET {base_url}/models discovery request."""
+
+    ok: bool
+    models: tuple[str, ...] = ()
+    message: str = ""
+    status_code: int | None = None
+
+
+def _redact_secret(message: str, secret: str | None) -> str:
+    if not secret:
+        return message
+    return message.replace(secret, "[redacted]")
+
+
+def _read_stream_bounded(response: httpx.Response, max_bytes: int) -> bytes | None:
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in response.iter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _extract_model_ids_from_payload(
+    body: Any,
+    *,
+    strip_gemini_prefix: bool,
+) -> tuple[bool, tuple[str, ...]]:
+    """Extract normalized model IDs from OpenAI, flat-list, or Ollama /models JSON."""
+    raw_items: list[Any] | None = None
+    ollama_shape = False
+    if isinstance(body, dict) and isinstance(body.get("data"), list):
+        raw_items = body["data"]
+    elif isinstance(body, list):
+        raw_items = body
+    elif isinstance(body, dict) and isinstance(body.get("models"), list):
+        raw_items = body["models"]
+        ollama_shape = True
+    else:
+        return False, ()
+
+    unique_ids: set[str] = set()
+    for item in raw_items:
+        raw_id: Any = None
+        if isinstance(item, dict):
+            if ollama_shape:
+                raw_id = item.get("name") or item.get("model") or item.get("id")
+            else:
+                raw_id = item.get("id")
+        elif isinstance(item, str):
+            raw_id = item
+        if not isinstance(raw_id, str):
+            continue
+        cleaned = raw_id.strip()
+        if strip_gemini_prefix:
+            cleaned = cleaned.removeprefix("models/").strip()
+        if cleaned:
+            unique_ids.add(cleaned)
+    return True, tuple(sorted(unique_ids))
+
+
+def list_llm_models(
+    base_url: str,
+    api_key: str | None = None,
+    *,
+    timeout_seconds: float = 10.0,
+    max_response_bytes: int = _MAX_MODELS_RESPONSE_BYTES,
+    client: httpx.Client | None = None,
+) -> LlmModelListResult:
+    """Streamed zero-token GET {base_url}/models catalog scanner with 4 MiB byte cap."""
+    cleaned_key = api_key.strip() if api_key and api_key.strip() else None
+    try:
+        normalized_base = _normalize_base_url(base_url)
+    except ValueError as exc:
+        return LlmModelListResult(
+            ok=False,
+            message=_redact_secret(f"Invalid Base URL: {exc}", cleaned_key),
+        )
+
+    models_url = f"{normalized_base}/models"
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if cleaned_key is not None:
+        headers["Authorization"] = f"Bearer {cleaned_key}"
+
+    try:
+        if client is not None:
+            with client.stream(
+                "GET",
+                models_url,
+                headers=headers,
+                timeout=timeout_seconds,
+            ) as response:
+                status = response.status_code
+                raw_bytes = (
+                    _read_stream_bounded(response, max_response_bytes)
+                    if 200 <= status < 300
+                    else b""
+                )
+        else:
+            with (
+                httpx.Client(timeout=timeout_seconds) as local_client,
+                local_client.stream(
+                    "GET",
+                    models_url,
+                    headers=headers,
+                    timeout=timeout_seconds,
+                ) as response,
+            ):
+                status = response.status_code
+                raw_bytes = (
+                    _read_stream_bounded(response, max_response_bytes)
+                    if 200 <= status < 300
+                    else b""
+                )
+    except httpx.TimeoutException:
+        return LlmModelListResult(
+            ok=False,
+            message="LLM probe timed out. Check Base URL and network connectivity.",
+        )
+    except (httpx.HTTPError, OSError):
+        return LlmModelListResult(
+            ok=False,
+            message="Could not reach LLM Base URL. Check Base URL and network/Ollama status.",
+        )
+
+    if 200 <= status < 300:
+        if raw_bytes is None:
+            return LlmModelListResult(
+                ok=False,
+                message="Model catalog response exceeded 4 MiB limit. Type your Model ID manually.",
+                status_code=status,
+            )
+        try:
+            body: Any = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return LlmModelListResult(
+                ok=True,
+                models=(),
+                message="Model catalog not listed.",
+                status_code=status,
+            )
+        host = (urlsplit(normalized_base).hostname or "").lower()
+        catalog_listed, models = _extract_model_ids_from_payload(
+            body,
+            strip_gemini_prefix=(host == _GEMINI_API_HOST),
+        )
+        if not catalog_listed:
+            return LlmModelListResult(
+                ok=True,
+                models=(),
+                message="Model catalog not listed.",
+                status_code=status,
+            )
+        return LlmModelListResult(
+            ok=True,
+            models=models,
+            message=f"Found {len(models)} model(s).",
+            status_code=status,
+        )
+
+    if status in (401, 403):
+        return LlmModelListResult(
+            ok=False,
+            message=f"Authentication failed (HTTP {status}). Check your API key.",
+            status_code=status,
+        )
+    if status in (404, 405):
+        return LlmModelListResult(
+            ok=False,
+            message=(
+                f"Provider does not expose /models (HTTP {status}). "
+                "Type your Model ID manually."
+            ),
+            status_code=status,
+        )
+    return LlmModelListResult(
+        ok=False,
+        message=f"Model discovery failed (HTTP {status}).",
+        status_code=status,
+    )
+
+
 def probe_llm_endpoint(
     base_url: str,
     model: str,
@@ -416,52 +605,17 @@ def probe_llm_endpoint(
     client: httpx.Client | None = None,
 ) -> LlmProbeResult:
     """Zero-token GET {base_url}/models connectivity and catalog probe."""
-    try:
-        normalized_base = _normalize_base_url(base_url)
-    except ValueError as exc:
-        return LlmProbeResult(
-            ok=False,
-            message=f"Invalid Base URL: {exc}",
-            category=LlmErrorCategory.CONNECTION_ERROR,
-        )
+    listed = list_llm_models(
+        base_url,
+        api_key,
+        timeout_seconds=timeout_seconds,
+        client=client,
+    )
+    status = listed.status_code
 
-    models_url = f"{normalized_base}/models"
-    cleaned_key = api_key.strip() if api_key and api_key.strip() else None
-    headers: dict[str, str] = {"Accept": "application/json"}
-    if cleaned_key is not None:
-        headers["Authorization"] = f"Bearer {cleaned_key}"
-
-    try:
-        if client is not None:
-            response = client.get(models_url, headers=headers, timeout=timeout_seconds)
-        else:
-            with httpx.Client(timeout=timeout_seconds) as local_client:
-                response = local_client.get(models_url, headers=headers, timeout=timeout_seconds)
-    except httpx.TimeoutException:
-        return LlmProbeResult(
-            ok=False,
-            message="LLM probe timed out. Check Base URL and network connectivity.",
-            category=LlmErrorCategory.TIMEOUT,
-        )
-    except (httpx.HTTPError, OSError):
-        return LlmProbeResult(
-            ok=False,
-            message="Could not reach LLM Base URL. Check Base URL and network/Ollama status.",
-            category=LlmErrorCategory.CONNECTION_ERROR,
-        )
-
-    status = response.status_code
-    if 200 <= status < 300:
-        try:
-            body: Any = response.json()
-        except ValueError:
-            body = None
-        if isinstance(body, dict) and isinstance(body.get("data"), list):
-            catalog_ids = {
-                item["id"]
-                for item in body["data"]
-                if isinstance(item, dict) and isinstance(item.get("id"), str)
-            }
+    if listed.ok:
+        catalog_listed = listed.message.startswith("Found ")
+        if catalog_listed:
             target_model = model.strip()
             if not target_model:
                 return LlmProbeResult(
@@ -470,7 +624,7 @@ def probe_llm_endpoint(
                     model_found=None,
                     status_code=status,
                 )
-            if target_model in catalog_ids:
+            if target_model in listed.models:
                 return LlmProbeResult(
                     ok=True,
                     message="Connected ✓ (model found in catalog)",
@@ -490,6 +644,17 @@ def probe_llm_endpoint(
             status_code=status,
         )
 
+    if status is None:
+        category = (
+            LlmErrorCategory.TIMEOUT
+            if "timed out" in listed.message.lower()
+            else LlmErrorCategory.CONNECTION_ERROR
+        )
+        return LlmProbeResult(
+            ok=False,
+            message=listed.message,
+            category=category,
+        )
     if status in (401, 403):
         return LlmProbeResult(
             ok=False,
@@ -522,6 +687,13 @@ def probe_llm_endpoint(
         return LlmProbeResult(
             ok=False,
             message=f"LLM provider server error (HTTP {status}). Retry shortly.",
+            status_code=status,
+            category=LlmErrorCategory.PROVIDER_ERROR,
+        )
+    if 200 <= status < 300:
+        return LlmProbeResult(
+            ok=False,
+            message=listed.message,
             status_code=status,
             category=LlmErrorCategory.PROVIDER_ERROR,
         )

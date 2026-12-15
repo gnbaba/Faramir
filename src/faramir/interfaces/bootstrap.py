@@ -797,6 +797,14 @@ _LLM_ENV_KEYS: tuple[str, ...] = (
     "FARAMIR_LLM_BASE_URL",
     "FARAMIR_LLM_MODEL",
     "FARAMIR_LLM_API_KEY",
+    "FARAMIR_LLM_MAX_TOKENS",
+    "FARAMIR_LLM_DISABLE_THINKING",
+)
+_LLM_UNQUOTED_ENV_KEYS: frozenset[str] = frozenset(
+    {"FARAMIR_LLM_MAX_TOKENS", "FARAMIR_LLM_DISABLE_THINKING"}
+)
+_LLM_OPTIONAL_ENV_KEYS: frozenset[str] = frozenset(
+    {"FARAMIR_LLM_MAX_TOKENS", "FARAMIR_LLM_DISABLE_THINKING"}
 )
 _ENV_ASSIGN_RE = re.compile(r"^[ \t]*(?:#[ \t]*)?(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=")
 
@@ -820,6 +828,8 @@ def _validate_llm_base_url(base_url: str) -> str:
 
 
 def _format_dotenv_assignment(key: str, value: str) -> str:
+    if key in _LLM_UNQUOTED_ENV_KEYS:
+        return f"{key}={value}\n"
     escaped = value.replace("'", "\\'")
     return f"{key}='{escaped}'\n"
 
@@ -849,6 +859,8 @@ def save_llm_env_settings(
     api_key: str | None = None,
     keep_existing_key: bool = False,
     clear: bool = False,
+    max_tokens: int | None = None,
+    disable_thinking: bool | None = None,
 ) -> Path:
     """Atomically update BYOK FARAMIR_LLM_* keys in .env while preserving unrelated entries."""
     updates: dict[str, str | None]
@@ -868,6 +880,19 @@ def save_llm_env_settings(
             cleaned_key = (api_key or "").strip()
             _reject_control_chars(cleaned_key, "FARAMIR_LLM_API_KEY")
             updates["FARAMIR_LLM_API_KEY"] = cleaned_key if cleaned_key else None
+        if max_tokens is not None:
+            if (
+                isinstance(max_tokens, bool)
+                or not isinstance(max_tokens, int)
+                or not (512 <= max_tokens <= 32768)
+            ):
+                raise ValueError(
+                    "FARAMIR_LLM_MAX_TOKENS must be an integer between 512 and 32768"
+                )
+            updates["FARAMIR_LLM_MAX_TOKENS"] = str(max_tokens)
+        else:
+            updates["FARAMIR_LLM_MAX_TOKENS"] = None
+        updates["FARAMIR_LLM_DISABLE_THINKING"] = "1" if disable_thinking is True else None
 
     existing_lines = (
         env_path.read_text(encoding="utf-8").splitlines(keepends=True)
@@ -897,7 +922,13 @@ def save_llm_env_settings(
         else:
             output_lines.append(_format_dotenv_assignment(key, new_value))
 
-    missing_keys = [key for key in _LLM_ENV_KEYS if key in updates and key not in seen_keys]
+    missing_keys = [
+        key
+        for key in _LLM_ENV_KEYS
+        if key in updates
+        and key not in seen_keys
+        and (updates[key] is not None or key not in _LLM_OPTIONAL_ENV_KEYS)
+    ]
     if missing_keys:
         if output_lines and not output_lines[-1].endswith("\n"):
             output_lines[-1] = f"{output_lines[-1]}\n"
