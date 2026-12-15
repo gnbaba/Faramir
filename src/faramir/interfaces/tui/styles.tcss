@@ -546,3 +546,20 @@ Button:disabled {
 #compile-actions {
     margin-top: 0;
 }
+
+/* Add Source Modal (pinned footer safe for 80x24 terminals) */
+.add-modal-card {
+    height: 92%;
+    max-height: 94%;
+    padding: 0 1;
+}
+
+#add-source-scroll {
+    height: 1fr;
+    width: 1fr;
+    background: #181825;
+}
+
+#add-actions {
+    margin-top: 0;
+}

@@ -10,10 +10,10 @@ from dotenv import dotenv_values
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.markup import escape
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Input, Select, Static
+from textual.widgets import Button, Checkbox, DataTable, Input, Select, Static
 from textual.worker import Worker, WorkerState
 
 from faramir.connectors.discovery import DiscoveryPreview
@@ -44,6 +44,7 @@ class DiscoveryServiceLike(Protocol):
         existing_source_ids: Collection[str] = (),
         keywords: Sequence[str] = (),
         preset: ExtractionPreset = ExtractionPreset.MENTION,
+        allow_browser_fallback: bool = False,
     ) -> DiscoveryPreview: ...
 
 
@@ -73,6 +74,7 @@ class DiscoveryFactory(Protocol):
         enable_llm: bool = ...,
         environ: Mapping[str, str] | None = ...,
         memory_dir: Path | None = ...,
+        allow_browser_fallback: bool = ...,
     ) -> DiscoveryContextLike: ...
 
 
@@ -116,44 +118,51 @@ class AddSourceModal(ModalScreen[bool]):
         self._probed_preset: ExtractionPreset = ExtractionPreset.MENTION
 
     def compose(self) -> ComposeResult:
-        card = Vertical(classes="modal-card")
+        card = Vertical(id="add-modal-card", classes="modal-card add-modal-card")
         card.border_title = "Add Public Site"
         with card:
-            yield Input(
-                placeholder="https://example.com/feed.xml or forum URL",
-                id="add-url-input",
-                classes="modal-field",
-            )
-            preset_select: Select[str] = Select(
-                (
-                    ("Preset: Mention (default)", ExtractionPreset.MENTION.value),
-                    ("Preset: Article / Changelog", ExtractionPreset.ARTICLE.value),
-                    ("Preset: Product Catalog", ExtractionPreset.PRODUCT.value),
-                    ("Preset: Job Board", ExtractionPreset.JOB.value),
-                ),
-                value=ExtractionPreset.MENTION.value,
-                allow_blank=False,
-                id="add-preset-select",
-                classes="modal-field",
-            )
-            yield preset_select
-            yield Input(
-                placeholder="Optional keywords (comma-separated)",
-                id="add-keywords-input",
-                classes="modal-field",
-            )
-            yield Static(
-                "Enter a public URL and press Probe to auto-detect its connector.",
-                id="add-status",
-                markup=False,
-            )
-            table: DataTable[str] = DataTable(
-                id="add-preview-table",
-                cursor_type="row",
-                zebra_stripes=True,
-            )
-            yield table
-            with Horizontal(classes="modal-actions"):
+            with VerticalScroll(id="add-source-scroll"):
+                yield Input(
+                    placeholder="https://example.com/feed.xml or forum URL",
+                    id="add-url-input",
+                    classes="modal-field",
+                )
+                preset_select: Select[str] = Select(
+                    (
+                        ("Preset: Mention (default)", ExtractionPreset.MENTION.value),
+                        ("Preset: Article / Changelog", ExtractionPreset.ARTICLE.value),
+                        ("Preset: Product Catalog", ExtractionPreset.PRODUCT.value),
+                        ("Preset: Job Board", ExtractionPreset.JOB.value),
+                    ),
+                    value=ExtractionPreset.MENTION.value,
+                    allow_blank=False,
+                    id="add-preset-select",
+                    classes="modal-field",
+                )
+                yield preset_select
+                yield Input(
+                    placeholder="Optional keywords (comma-separated)",
+                    id="add-keywords-input",
+                    classes="modal-field",
+                )
+                yield Checkbox(
+                    "Allow JS browser fallback",
+                    value=False,
+                    id="add-allow-browser",
+                    compact=True,
+                )
+                yield Static(
+                    "Enter a public URL and press Probe to auto-detect its connector.",
+                    id="add-status",
+                    markup=False,
+                )
+                table: DataTable[str] = DataTable(
+                    id="add-preview-table",
+                    cursor_type="row",
+                    zebra_stripes=True,
+                )
+                yield table
+            with Horizontal(id="add-actions", classes="modal-actions"):
                 yield Button("Probe", id="btn-probe", classes="btn-primary")
                 yield Button("Save", id="btn-save", classes="btn-secondary", disabled=True)
                 yield Button("Cancel", id="btn-cancel", classes="btn-secondary")
@@ -196,8 +205,9 @@ class AddSourceModal(ModalScreen[bool]):
             return
         keywords = _parse_keywords(self.query_one("#add-keywords-input", Input).value)
         preset = self._selected_preset()
+        allow_browser = bool(self.query_one("#add-allow-browser", Checkbox).value)
         self._set_busy(True, "Saving source to config.yaml...")
-        self._save_worker(self._preview, keywords, preset)
+        self._save_worker(self._preview, keywords, preset, allow_browser)
 
     def _trigger_probe(self) -> None:
         url = self.query_one("#add-url-input", Input).value.strip()
@@ -206,11 +216,12 @@ class AddSourceModal(ModalScreen[bool]):
             return
         keywords = _parse_keywords(self.query_one("#add-keywords-input", Input).value)
         preset = self._selected_preset()
+        allow_browser = bool(self.query_one("#add-allow-browser", Checkbox).value)
         self._preview = None
         self._probed_keywords = keywords
         self._probed_preset = preset
         self._set_busy(True, f"Probing {url}...")
-        self._probe_worker(url, keywords, preset)
+        self._probe_worker(url, keywords, preset, allow_browser)
 
     def _set_busy(self, busy: bool, message: str) -> None:
         self.query_one("#btn-probe", Button).disabled = busy
@@ -223,6 +234,7 @@ class AddSourceModal(ModalScreen[bool]):
         url: str,
         keywords: tuple[str, ...],
         preset: ExtractionPreset,
+        allow_browser_fallback: bool,
     ) -> None:
         try:
             with self._discovery_factory(
@@ -231,12 +243,14 @@ class AddSourceModal(ModalScreen[bool]):
                 enable_llm=True,
                 environ=self._environ,
                 memory_dir=self._config_path.resolve().parent / "memory",
+                allow_browser_fallback=allow_browser_fallback,
             ) as discovery:
                 preview = discovery.service.discover(
                     url,
                     existing_source_ids=self._existing_source_ids,
                     keywords=keywords,
                     preset=preset,
+                    allow_browser_fallback=allow_browser_fallback,
                 )
         except Exception as exc:
             self.app.call_from_thread(self._apply_probe_error, f"{type(exc).__name__}: {exc}")
@@ -293,6 +307,7 @@ class AddSourceModal(ModalScreen[bool]):
         preview: DiscoveryPreview,
         keywords: tuple[str, ...],
         preset: ExtractionPreset,
+        allow_browser_fallback: bool,
     ) -> DiscoveryPreview | None:
         try:
             selector_yaml = preview.custom_selector_yaml
@@ -311,6 +326,7 @@ class AddSourceModal(ModalScreen[bool]):
                 base_url=preview.base_url,
                 keywords=keywords,
                 preset=preset,
+                allow_browser_fallback=allow_browser_fallback,
                 selector_path=(
                     f"selectors/{preview.source_id}.yaml"
                     if selector_yaml is not None

@@ -145,7 +145,7 @@ class PipelineOrchestrator:
         cancel_token: CancellationToken | None = None,
     ) -> dm.ScrapeRun:
         cp = self._checkpoint_repo.get(source.source_id)
-        raw, doc, not_mod, all_304, cursor = self._collect(
+        raw, doc, not_mod, all_304, cursor, used_browser = self._collect(
             source, connector, selector_config, cp, cancel_token
         )
         if cancel_token is not None:
@@ -180,7 +180,7 @@ class PipelineOrchestrator:
         if len(raw) > 0:
             self._record_memory_facts(
                 doc.url if doc is not None else source.base_url,
-                requires_js=False,
+                requires_js=used_browser,
                 verified_preset=source.preset.value,
                 verified_item_selector=selector_config.item_selector,
                 verified_extra_fields=tuple(sorted(selector_config.extra_fields.keys())),
@@ -193,20 +193,22 @@ class PipelineOrchestrator:
         self, source: dm.SourceConfig, connector: Connector,
         selector_config: SelectorConfig, checkpoint: dm.SourceCheckpoint | None,
         cancel_token: CancellationToken | None = None,
-    ) -> tuple[list[dm.RawMention], dm.RawDocument | None, int, bool, str | None]:
-        docs, not_mod, first_doc, cursor = 0, 0, None, None
+    ) -> tuple[list[dm.RawMention], dm.RawDocument | None, int, bool, str | None, bool]:
+        docs, not_mod, first_doc, cursor, used_browser = 0, 0, None, None, False
         all_raw: list[dm.RawMention] = []
         for doc in connector.collect(source, selector_config, checkpoint):
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
             docs += 1
+            if doc.rendered_by_browser:
+                used_browser = True
             cursor = doc.next_cursor if doc.next_cursor is not None else cursor
             if doc.not_modified:
                 not_mod += 1
                 continue
             first_doc = first_doc or doc
             all_raw.extend(connector.parser.parse(doc, source, selector_config))
-        return all_raw, first_doc, not_mod, docs > 0 and not_mod == docs, cursor
+        return all_raw, first_doc, not_mod, docs > 0 and not_mod == docs, cursor, used_browser
 
     def _dedupe(self, matched: Sequence[dm.Mention]) -> dm.DedupeResult:
         if not matched:

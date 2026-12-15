@@ -35,6 +35,7 @@ from faramir.healing.loop import SelfHealingEngine, validate_repair_boundaries
 from faramir.healing.memory import FixtureCaseSpec, SelectorMemoryReplayer
 from faramir.healing.replay import QuarantineReplayer
 from faramir.infrastructure.alerts import LoggingAlertSink, WebhookAlertSink
+from faramir.infrastructure.browser import PlaywrightBrowserRenderer
 from faramir.infrastructure.config import (
     AppConfig,
     load_app_config,
@@ -66,6 +67,7 @@ from faramir.infrastructure.db.sqlite import (
 from faramir.infrastructure.http import (
     CompliantHttpFetcher,
     DomainRateLimiter,
+    FallbackBrowserFetcher,
     ProtegoRobotsPolicy,
 )
 from faramir.infrastructure.llm import OpenAICompatibleRepairer
@@ -74,7 +76,9 @@ from faramir.pipeline.deduplicator import TwoStageDeduplicator
 from faramir.pipeline.normalizer import MentionNormalizer
 from faramir.pipeline.orchestrator import PipelineOrchestrator
 from faramir.pipeline.tagger import RuleBasedTagger, matches_source_keywords
-from faramir.ports.fetching import Fetcher, HttpCache
+from faramir.ports.browser import BrowserRenderer
+from faramir.ports.fetching import Fetcher, HttpCache, RateLimiter, RobotsPolicy
+from faramir.ports.memory import SiteMemoryStore
 from faramir.ports.quality import AlertSink
 from faramir.ports.repositories import (
     CheckpointRepository,
@@ -622,6 +626,8 @@ def append_source_to_config(
         source_dict["preset"] = source.preset.value
     if source.fields:
         source_dict["fields"] = [spec.model_dump(mode="json") for spec in source.fields]
+    if source.allow_browser_fallback:
+        source_dict["allow_browser_fallback"] = True
     if source.extra_params:
         source_dict["extra_params"] = dict(source.extra_params)
 
@@ -973,6 +979,7 @@ def build_discovery_service(
     environ: Mapping[str, str] | None = None,
     cancel_token: CancellationToken | None = None,
     memory_dir: Path | None = None,
+    allow_browser_fallback: bool = False,
 ) -> DiscoveryContainer:
     """Wire an HTTP-only SourceDiscoveryService with optional boundary-guarded LLM drafting."""
     http_client: httpx.Client | None = None
@@ -983,12 +990,26 @@ def build_discovery_service(
             cancel_token.register(http_client)
         robots = ProtegoRobotsPolicy(http_client, user_agent=user_agent)
         rate_limiter = DomainRateLimiter(default_interval_seconds=default_rate_limit_seconds)
-        fetcher = CompliantHttpFetcher(
+        memory_store = FileSiteMemoryStore(memory_dir) if memory_dir is not None else None
+        http_fetcher = CompliantHttpFetcher(
             http_client,
             robots,
             rate_limiter,
             http_cache=None,
             user_agent=user_agent,
+        )
+        fetcher: Fetcher = (
+            FallbackBrowserFetcher(
+                primary=http_fetcher,
+                browser_renderer=PlaywrightBrowserRenderer(),
+                robots_policy=robots,
+                rate_limiter=rate_limiter,
+                user_agent=user_agent,
+                memory_store=memory_store,
+                cancel_token=cancel_token,
+            )
+            if allow_browser_fallback
+            else http_fetcher
         )
         registry = build_default_registry()
         validator = DataContractValidator()
@@ -1071,7 +1092,7 @@ def build_discovery_service(
             validator=validator,
             default_spec_loader=_default_spec_loader,
             selector_drafter=selector_drafter,
-            memory_store=FileSiteMemoryStore(memory_dir) if memory_dir is not None else None,
+            memory_store=memory_store,
         )
         return DiscoveryContainer(
             service=service,
@@ -1116,6 +1137,10 @@ class AppContainer:
     replayer: QuarantineReplayer | None = None
     llm_enabled: bool = False
     cancel_token: CancellationToken | None = None
+    robots: RobotsPolicy | None = None
+    rate_limiter: RateLimiter | None = None
+    memory_store: SiteMemoryStore | None = None
+    browser_renderer: BrowserRenderer | None = None
     _closed: bool = field(default=False, init=False, repr=False)
 
     def __enter__(self) -> AppContainer:
@@ -1322,6 +1347,10 @@ def build_container(
             replayer=replayer,
             llm_enabled=llm_enabled,
             cancel_token=cancel_token,
+            robots=robots,
+            rate_limiter=rate_limiter,
+            memory_store=memory_store,
+            browser_renderer=PlaywrightBrowserRenderer(),
         )
     except Exception:
         if cancel_token is not None:
@@ -1382,7 +1411,23 @@ def run_single_source(
     active_spec = parse_selector_yaml(active_record.spec_yaml)
     selector_version = format_selector_version(active_record)
     effective_spec = active_spec.model_copy(update={"version": selector_version})
-    connector = container.registry.create(source.connector_type, container.fetcher)
+    effective_fetcher: Fetcher = container.fetcher
+    if (
+        source.allow_browser_fallback
+        and container.robots is not None
+        and container.rate_limiter is not None
+        and container.browser_renderer is not None
+    ):
+        effective_fetcher = FallbackBrowserFetcher(
+            primary=container.fetcher,
+            browser_renderer=container.browser_renderer,
+            robots_policy=container.robots,
+            rate_limiter=container.rate_limiter,
+            user_agent=container.config.user_agent,
+            memory_store=container.memory_store,
+            cancel_token=effective_token,
+        )
+    connector = container.registry.create(source.connector_type, effective_fetcher)
     return container.orchestrator.run_source(
         source=source,
         connector=connector,

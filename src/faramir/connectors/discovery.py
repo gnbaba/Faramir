@@ -203,6 +203,7 @@ class SourceDiscoveryService:
         keywords: Sequence[str] = (),
         preset: ExtractionPreset = ExtractionPreset.MENTION,
         fields: Sequence[ExtractionFieldSpec] = (),
+        allow_browser_fallback: bool = False,
     ) -> DiscoveryPreview:
         """Fetch url with compliance checks, detect connector type, and preview up to 3 rows."""
         _validate_discovery_url(url)
@@ -270,6 +271,7 @@ class SourceDiscoveryService:
             keywords=cleaned_keywords,
             preset=preset,
             fields=cleaned_fields,
+            allow_browser_fallback=allow_browser_fallback,
         )
 
     def _evaluate(
@@ -395,15 +397,25 @@ class SourceDiscoveryService:
         keywords: tuple[str, ...],
         preset: ExtractionPreset = ExtractionPreset.MENTION,
         fields: tuple[ExtractionFieldSpec, ...] = (),
+        allow_browser_fallback: bool = False,
     ) -> DiscoveryPreview:
         is_js_shell = detect_js_rendered_shell(doc.body)
-        if is_js_shell:
-            self._record_js_shell_fact(doc.url)
-        js_shell_notes: tuple[str, ...] = (
-            ("Page appears to be a client-side JS shell with minimal static HTML.",)
-            if is_js_shell
-            else ()
-        )
+        if doc.rendered_by_browser:
+            self._record_js_fact(doc.url, last_status=None)
+        elif is_js_shell:
+            self._record_js_fact(doc.url, last_status="js_shell")
+        js_shell_notes: tuple[str, ...]
+        if is_js_shell and not allow_browser_fallback:
+            js_shell_notes = (
+                "Page appears to be a client-side JS shell. Re-run with --allow-browser "
+                "(requires faramir[browser]).",
+            )
+        elif is_js_shell:
+            js_shell_notes = (
+                "Page appears to be a client-side JS shell with minimal static HTML.",
+            )
+        else:
+            js_shell_notes = ()
         default_spec, _ = self._default_spec_loader(ConnectorType.STATIC_HTML, source_id)
         default_preview, default_count = self._evaluate(
             connector_type=ConnectorType.STATIC_HTML,
@@ -507,13 +519,13 @@ class SourceDiscoveryService:
             return None
         return format_playbook_for_llm(playbook) if playbook is not None else None
 
-    def _record_js_shell_fact(self, url: str) -> None:
+    def _record_js_fact(self, url: str, *, last_status: str | None) -> None:
         if self._memory_store is None:
             return
         domain = normalize_domain_key(url)
         if domain is None:
             return
         try:
-            self._memory_store.record_facts(domain, requires_js=True, last_status="js_shell")
+            self._memory_store.record_facts(domain, requires_js=True, last_status=last_status)
         except Exception as exc:
             _LOGGER.warning("Failed to record js_shell site memory for %s: %s", domain, exc)

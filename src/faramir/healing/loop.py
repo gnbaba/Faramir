@@ -225,7 +225,7 @@ class SelfHealingEngine:
             self._quarantine_repo.mark_resolved(batch.batch_id, QuarantineStatus.HEALED)
             self._record_memory_facts(
                 batch.source_url or source.base_url,
-                requires_js=False,
+                requires_js=None,
                 verified_preset=source.preset.value,
                 verified_item_selector=activated_spec.item_selector,
                 verified_extra_fields=tuple(sorted(activated_spec.extra_fields.keys())),
@@ -334,7 +334,7 @@ class SelfHealingEngine:
                 self._quarantine_repo.mark_resolved(batch.batch_id, QuarantineStatus.HEALED)
                 self._record_memory_facts(
                     batch.source_url or source.base_url,
-                    requires_js=False,
+                    requires_js=None,
                     verified_preset=source.preset.value,
                     verified_item_selector=candidate_spec.item_selector,
                     verified_extra_fields=tuple(sorted(candidate_spec.extra_fields.keys())),

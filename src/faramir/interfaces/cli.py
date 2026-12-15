@@ -512,6 +512,13 @@ def add(
         bool,
         typer.Option("--no-llm", help="Disable optional LLM selector drafting."),
     ] = False,
+    allow_browser: Annotated[
+        bool,
+        typer.Option(
+            "--allow-browser/--no-allow-browser",
+            help="Allow optional Playwright JS browser fallback (requires faramir[browser]).",
+        ),
+    ] = False,
 ) -> None:
     """Auto-detect a public source URL, preview 3 rows, and append it to config.yaml."""
     if not config.is_file():
@@ -539,6 +546,7 @@ def add(
             build_discovery_service(
                 enable_llm=not no_llm,
                 memory_dir=config.resolve().parent / "memory",
+                allow_browser_fallback=allow_browser,
             ) as discovery,
         ):
             preview = discovery.service.discover(
@@ -548,6 +556,7 @@ def add(
                 keywords=parsed_keywords,
                 preset=parsed_preset,
                 fields=parsed_fields,
+                allow_browser_fallback=allow_browser,
             )
     except (PolicyBlockedError, NeedsPaidApiError, FetchError, ValueError) as exc:
         typer.echo(f"Discovery failed: {_sanitize_error(exc)}", err=True)
@@ -589,6 +598,7 @@ def add(
             keywords=parsed_keywords,
             preset=parsed_preset,
             fields=parsed_fields,
+            allow_browser_fallback=allow_browser,
             selector_path=(
                 f"selectors/{preview.source_id}.yaml"
                 if selector_yaml_to_save is not None
