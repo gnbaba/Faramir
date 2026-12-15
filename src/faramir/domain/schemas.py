@@ -89,6 +89,17 @@ class ExtractionSchema(BaseModel):
     min_items: int = Field(default=1, ge=0)
 
 
+class PresetSuggestion(BaseModel):
+    """Ephemeral probe-time preset suggestion inferred from page structured data."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    label: str
+    preset: ExtractionPreset
+    fields: tuple[ExtractionFieldSpec, ...] = ()
+    detected_type: str
+
+
 PRESET_SCHEMAS: dict[ExtractionPreset, ExtractionSchema] = {
     ExtractionPreset.MENTION: ExtractionSchema(
         preset=ExtractionPreset.MENTION,

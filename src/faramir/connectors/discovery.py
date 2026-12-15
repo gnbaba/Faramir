@@ -13,6 +13,7 @@ import feedparser
 from parsel import Selector
 
 from faramir.connectors.registry import ConnectorRegistry
+from faramir.connectors.static_html.schema_detector import detect_page_presets
 from faramir.domain.contracts import MAX_DOM_SNIPPET_BYTES, DataContract, VolumeBaseline
 from faramir.domain.enums import ConnectorType
 from faramir.domain.exceptions import (
@@ -30,6 +31,7 @@ from faramir.domain.schemas import (
     ExtractionFieldSpec,
     ExtractionPreset,
     ExtractionSchema,
+    PresetSuggestion,
     resolve_core_field,
     resolve_extraction_schema,
 )
@@ -91,6 +93,7 @@ class DiscoveryPreview:
     notes: tuple[str, ...] = ()
     preset: ExtractionPreset = ExtractionPreset.MENTION
     fields: tuple[ExtractionFieldSpec, ...] = ()
+    suggested_presets: tuple[PresetSuggestion, ...] = ()
 
 
 def slugify_source_id(url: str, existing_ids: Collection[str] = ()) -> str:
@@ -428,6 +431,27 @@ class SourceDiscoveryService:
         return None
 
     def _fallback_static_html(
+        self,
+        *,
+        doc: RawDocument,
+        source_id: str,
+        keywords: tuple[str, ...],
+        preset: ExtractionPreset = ExtractionPreset.MENTION,
+        fields: tuple[ExtractionFieldSpec, ...] = (),
+        allow_browser_fallback: bool = False,
+    ) -> DiscoveryPreview:
+        suggested_presets = detect_page_presets(doc.body)
+        preview = self._fallback_static_html_inner(
+            doc=doc,
+            source_id=source_id,
+            keywords=keywords,
+            preset=preset,
+            fields=fields,
+            allow_browser_fallback=allow_browser_fallback,
+        )
+        return replace(preview, suggested_presets=suggested_presets)
+
+    def _fallback_static_html_inner(
         self,
         *,
         doc: RawDocument,
