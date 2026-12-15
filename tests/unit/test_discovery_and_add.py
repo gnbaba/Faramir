@@ -1302,3 +1302,61 @@ def test_discovery_js_shell_hint_and_cli_add_allow_browser_persistence(
     assert loaded_by_id["spa-plain"].allow_browser_fallback is False
     assert loaded_by_id["spa-browser"].allow_browser_fallback is True
 
+
+def test_discovery_warns_when_custom_preset_lacks_url_and_config_roundtrips_custom_fields(
+    tmp_path: Path,
+) -> None:
+    rss_url = "https://blog.example.com/feed.xml"
+    service, _ = _build_service(
+        {rss_url: _doc(rss_url, _SAMPLE_RSS_XML, content_type="application/rss+xml")}
+    )
+
+    missing_url_preview = service.discover(
+        rss_url,
+        preset=ExtractionPreset.CUSTOM,
+        fields=(
+            ExtractionFieldSpec(name="rent", field_type=ExtractionFieldType.PRICE),
+            ExtractionFieldSpec(name="location", field_type=ExtractionFieldType.STRING),
+        ),
+    )
+    assert any(
+        "no 'url' or 'canonical_url' field" in note for note in missing_url_preview.notes
+    )
+
+    with_url_preview = service.discover(
+        rss_url,
+        preset=ExtractionPreset.CUSTOM,
+        fields=(
+            ExtractionFieldSpec(name="url", field_type=ExtractionFieldType.URL, required=True),
+            ExtractionFieldSpec(name="rent", field_type=ExtractionFieldType.PRICE),
+        ),
+    )
+    assert not any(
+        "no 'url' or 'canonical_url' field" in note for note in with_url_preview.notes
+    )
+
+    # append_source_to_config round-trips SourceConfig(preset=CUSTOM, fields=...)
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text('database_url: "sqlite:///faramir.db"\nsources: []\n', encoding="utf-8")
+    custom_src = SourceConfig(
+        source_id="custom-listings",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://listings.example.com",
+        preset=ExtractionPreset.CUSTOM,
+        fields=(
+            ExtractionFieldSpec(name="url", field_type=ExtractionFieldType.URL, required=True),
+            ExtractionFieldSpec(name="rent", field_type=ExtractionFieldType.PRICE),
+            ExtractionFieldSpec(name="location", field_type=ExtractionFieldType.STRING),
+        ),
+    )
+    append_source_to_config(config_path=cfg_path, source=custom_src)
+    reloaded = load_app_config(cfg_path, environ={})
+    assert len(reloaded.sources) == 1
+    assert reloaded.sources[0].preset == ExtractionPreset.CUSTOM
+    assert [(f.name, f.field_type, f.required) for f in reloaded.sources[0].fields] == [
+        ("url", ExtractionFieldType.URL, True),
+        ("rent", ExtractionFieldType.PRICE, False),
+        ("location", ExtractionFieldType.STRING, False),
+    ]
+
+

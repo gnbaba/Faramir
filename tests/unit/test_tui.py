@@ -47,7 +47,7 @@ from faramir.domain import (
 from faramir.domain.cancellation import CancellationToken
 from faramir.domain.enums import LlmErrorCategory
 from faramir.domain.healing import LlmDiagnostic, LlmProbeResult
-from faramir.domain.schemas import ExtractionPreset
+from faramir.domain.schemas import ExtractionFieldSpec, ExtractionFieldType, ExtractionPreset
 from faramir.healing.loop import HealOutcome
 from faramir.infrastructure.config import AppConfig, load_app_config
 from faramir.infrastructure.db.sqlite import (
@@ -195,6 +195,7 @@ class _FakeDiscoveryService:
         existing_source_ids: Collection[str] = (),
         keywords: Sequence[str] = (),
         preset: ExtractionPreset = ExtractionPreset.MENTION,
+        fields: Sequence[ExtractionFieldSpec] = (),
         allow_browser_fallback: bool = False,
     ) -> DiscoveryPreview:
         self.calls.append(
@@ -204,6 +205,7 @@ class _FakeDiscoveryService:
                 "existing_source_ids": tuple(existing_source_ids),
                 "keywords": tuple(keywords),
                 "preset": preset,
+                "fields": tuple(fields),
                 "allow_browser_fallback": allow_browser_fallback,
             }
         )
@@ -1575,6 +1577,150 @@ def test_tui_add_source_modal_80x24_pinned_footer_and_browser_checkbox(tmp_path:
             await pilot.click("#add-allow-browser")
             await pilot.pause()
             assert checkbox.value is True
+            for btn_id in ("#btn-probe", "#btn-save", "#btn-cancel"):
+                btn = compact_app.screen.query_one(btn_id, Button)
+                assert btn.region.width > 0
+                assert btn.region.height > 0
+                assert btn.region.y >= 0
+                assert btn.region.bottom <= 24
+
+    asyncio.run(_run())
+
+
+def test_tui_add_source_modal_custom_preset_save_reload_and_80x24_layout(tmp_path: Path) -> None:
+    from faramir.infrastructure.presets import load_preset_template, presets_dir_for_config
+
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+    preview = DiscoveryPreview(
+        source_id="rentals-example-com",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://rentals.example.com/listings",
+        sample_mentions=(
+            RawMention(
+                source_id="rentals-example-com",
+                external_id="r-1",
+                canonical_url="https://rentals.example.com/listings/1",
+                fetched_at=_NOW,
+                title="Sunny 2BR",
+                selector_version="1.0.0",
+                schema_preset="custom",
+                extra_fields={"rent": 2400.0, "location": "Austin"},
+            ),
+        ),
+        contract_passed=True,
+        contract_violations=(),
+        preset=ExtractionPreset.CUSTOM,
+    )
+    fake_service = _FakeDiscoveryService(preview)
+
+    def _fake_discovery_factory(**kwargs: Any) -> _FakeDiscoveryContext:
+        return _FakeDiscoveryContext(fake_service)
+
+    async def _run() -> None:
+        app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            discovery_factory=_fake_discovery_factory,
+            environ={},
+        )
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("a")
+            await pilot.pause()
+            assert isinstance(app.screen, AddSourceModal)
+
+            fields_input = app.screen.query_one("#add-custom-fields-input", Input)
+            slug_input = app.screen.query_one("#add-save-preset-input", Input)
+            preset_select: Select[str] = app.screen.query_one("#add-preset-select", Select)
+            assert fields_input.display is False
+            assert slug_input.display is False
+
+            # 1) Select "custom" -> reveals both inputs
+            preset_select.value = ExtractionPreset.CUSTOM.value
+            await pilot.pause()
+            assert fields_input.display is True
+            assert slug_input.display is True
+
+            # 2) Invalid shorthand shows inline #add-status error without calling discovery
+            app.screen.query_one("#add-url-input", Input).value = (
+                "https://rentals.example.com/listings"
+            )
+            fields_input.value = "rent:not_a_type"
+            await pilot.click("#btn-probe")
+            await pilot.pause()
+            assert fake_service.calls == []
+            status_err = str(app.screen.query_one("#add-status", Static).content)
+            assert "Invalid custom preset" in status_err
+
+            # 3) Valid shorthand auto-includes url:url:required, forwards preset+fields, and saves
+            fields_input.value = "rent:price, location"
+            slug_input.value = "real-estate"
+            await pilot.pause(0.25)
+            await pilot.click("#btn-probe")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert len(fake_service.calls) == 1
+            assert fake_service.calls[0]["preset"] == ExtractionPreset.CUSTOM
+            probed_fields = fake_service.calls[0]["fields"]
+            assert [(f.name, f.field_type, f.required) for f in probed_fields] == [
+                ("url", ExtractionFieldType.URL, True),
+                ("rent", ExtractionFieldType.PRICE, False),
+                ("location", ExtractionFieldType.STRING, False),
+            ]
+            status_ok = str(app.screen.query_one("#add-status", Static).content)
+            assert "url:url:required" in status_ok
+
+            await pilot.click("#btn-save")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not isinstance(app.screen, AddSourceModal)
+
+            # Verify persisted config.yaml and presets/real-estate.yaml
+            reloaded = load_app_config(config_path, environ={})
+            by_id = {src.source_id: src for src in reloaded.sources}
+            assert by_id["rentals-example-com"].preset == ExtractionPreset.CUSTOM
+            assert [f.name for f in by_id["rentals-example-com"].fields] == [
+                "url",
+                "rent",
+                "location",
+            ]
+            saved_tpl = load_preset_template(presets_dir_for_config(config_path), "real-estate")
+            assert saved_tpl.label == "Real Estate"
+            assert [f.name for f in saved_tpl.fields] == ["url", "rent", "location"]
+
+            # 4) Re-opening AddSourceModal lists "Saved: Real Estate (real-estate)" and pre-fills
+            await pilot.press("a")
+            await pilot.pause()
+            assert isinstance(app.screen, AddSourceModal)
+            preset_select_2: Select[str] = app.screen.query_one("#add-preset-select", Select)
+            option_labels = [str(label) for label, _val in preset_select_2._options]
+            assert "Saved: Real Estate (real-estate)" in option_labels
+
+            preset_select_2.value = "preset:real-estate"
+            await pilot.pause()
+            fields_input_2 = app.screen.query_one("#add-custom-fields-input", Input)
+            slug_input_2 = app.screen.query_one("#add-save-preset-input", Input)
+            assert fields_input_2.display is True
+            assert slug_input_2.display is True
+            assert fields_input_2.value == "url:url:required, rent:price, location"
+            assert slug_input_2.value == ""
+
+            await pilot.press("escape")
+            await pilot.pause()
+
+        # 5) 80x24 layout regression test with "custom" selected and both inputs visible
+        compact_app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        async with compact_app.run_test(size=(80, 24), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("a")
+            await pilot.pause()
+            assert isinstance(compact_app.screen, AddSourceModal)
+            compact_select: Select[str] = compact_app.screen.query_one("#add-preset-select", Select)
+            compact_select.value = ExtractionPreset.CUSTOM.value
+            await pilot.pause()
+            assert compact_app.screen.query_one("#add-custom-fields-input", Input).display is True
+            assert compact_app.screen.query_one("#add-save-preset-input", Input).display is True
             for btn_id in ("#btn-probe", "#btn-save", "#btn-cancel"):
                 btn = compact_app.screen.query_one(btn_id, Button)
                 assert btn.region.width > 0

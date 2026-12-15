@@ -958,3 +958,162 @@ def test_save_llm_env_settings_max_tokens_disable_thinking_and_clear(tmp_path: P
         "FARAMIR_LLM_DISABLE_THINKING",
     ):
         assert key not in parsed_cleared
+
+
+def test_cli_add_custom_presets_save_load_and_field_merge_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from faramir.connectors.discovery import DiscoveryPreview
+    from faramir.domain.schemas import (
+        ExtractionFieldSpec,
+        ExtractionFieldType,
+        ExtractionPreset,
+    )
+    from faramir.infrastructure.presets import load_preset_template, presets_dir_for_config
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text('database_url: "sqlite:///faramir.db"\nsources: []\n', encoding="utf-8")
+
+    discover_calls: list[dict[str, Any]] = []
+
+    class _StubDiscoveryService:
+        def discover(
+            self,
+            url: str,
+            *,
+            source_id: str | None = None,
+            existing_source_ids: Sequence[str] = (),
+            keywords: Sequence[str] = (),
+            preset: ExtractionPreset = ExtractionPreset.MENTION,
+            fields: Sequence[ExtractionFieldSpec] = (),
+            allow_browser_fallback: bool = False,
+        ) -> DiscoveryPreview:
+            discover_calls.append(
+                {"url": url, "source_id": source_id, "preset": preset, "fields": tuple(fields)}
+            )
+            return DiscoveryPreview(
+                source_id=source_id or "stub-site",
+                connector_type=ConnectorType.RSS_ATOM,
+                base_url=url,
+                sample_mentions=(),
+                contract_passed=True,
+                contract_violations=(),
+                preset=preset,
+                fields=tuple(fields),
+            )
+
+    @contextmanager
+    def _fake_discovery_ctx(**kwargs: Any) -> Iterator[Any]:
+        class _Holder:
+            service = _StubDiscoveryService()
+
+        yield _Holder()
+
+    monkeypatch.setattr(cli_mod, "build_discovery_service", _fake_discovery_ctx)
+
+    # 1. Save a new custom preset via --field (including 1-part string shorthand) + --save-preset
+    res_save = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "add",
+            "https://homes.example.com/feed.xml",
+            "--config",
+            str(cfg_path),
+            "--source-id",
+            "homes-1",
+            "--field",
+            "rent:price",
+            "--field",
+            "location",
+            "--save-preset",
+            "real-estate",
+            "--yes",
+        ],
+    )
+    assert res_save.exit_code == 0, res_save.output
+    saved_file = presets_dir_for_config(cfg_path) / "real-estate.yaml"
+    assert saved_file.is_file()
+    assert "real-estate" in res_save.output
+
+    saved_tpl = load_preset_template(presets_dir_for_config(cfg_path), "real-estate")
+    assert [f.name for f in saved_tpl.fields] == ["url", "rent", "location"]
+    assert saved_tpl.fields[0].required is True
+
+    # 2. Reuse saved preset slug via --preset real-estate and override rent last-write-wins
+    res_load = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "add",
+            "https://apartments.example.com/feed.xml",
+            "--config",
+            str(cfg_path),
+            "--source-id",
+            "homes-2",
+            "--preset",
+            "real-estate",
+            "--field",
+            "rent:price:required",
+            "--field",
+            "bedrooms:number",
+            "--yes",
+        ],
+    )
+    assert res_load.exit_code == 0, res_load.output
+    assert discover_calls[-1]["preset"] == ExtractionPreset.CUSTOM
+    assert [(f.name, f.field_type, f.required) for f in discover_calls[-1]["fields"]] == [
+        ("url", ExtractionFieldType.URL, True),
+        ("rent", ExtractionFieldType.PRICE, True),
+        ("location", ExtractionFieldType.STRING, False),
+        ("bedrooms", ExtractionFieldType.NUMBER, False),
+    ]
+
+    reloaded = load_app_config(cfg_path, environ={})
+    by_id = {s.source_id: s for s in reloaded.sources}
+    assert by_id["homes-2"].preset == ExtractionPreset.CUSTOM
+    assert [f.name for f in by_id["homes-2"].fields] == ["url", "rent", "location", "bedrooms"]
+    assert by_id["homes-2"].fields[1].required is True
+
+    # 3. Saving from a built-in preset + --field merges preset defaults with overrides
+    res_builtin_save = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "add",
+            "https://shop.example.com/feed.xml",
+            "--config",
+            str(cfg_path),
+            "--source-id",
+            "shop-1",
+            "--preset",
+            "product",
+            "--field",
+            "warranty:string",
+            "--save-preset",
+            "shop-catalog",
+            "--yes",
+        ],
+    )
+    assert res_builtin_save.exit_code == 0, res_builtin_save.output
+    shop_tpl = load_preset_template(presets_dir_for_config(cfg_path), "shop-catalog")
+    shop_names = [f.name for f in shop_tpl.fields]
+    assert "price" in shop_names
+    assert "url" in shop_names
+    assert "warranty" in shop_names
+
+    # 4. Unknown preset slug fails cleanly before discovery
+    calls_before = len(discover_calls)
+    res_missing = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "add",
+            "https://homes.example.com/other.xml",
+            "--config",
+            str(cfg_path),
+            "--preset",
+            "does-not-exist",
+            "--yes",
+        ],
+    )
+    assert res_missing.exit_code != 0
+    assert len(discover_calls) == calls_before
+

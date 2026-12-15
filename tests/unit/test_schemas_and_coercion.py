@@ -121,6 +121,29 @@ def test_presets_core_field_aliases_and_locked_source_config() -> None:
     assert resolved_custom.preset == ExtractionPreset.CUSTOM
     assert [f.name for f in resolved_custom.fields] == ["title", "url", "tags_list"]
 
+    # Alias-normalized override replaces built-in alias without leaving duplicates
+    article_override = SourceConfig(
+        source_id="changelog-override",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://example.com/changelog",
+        preset=ExtractionPreset.ARTICLE,
+        fields=(
+            ExtractionFieldSpec(
+                name="canonical_url", field_type=ExtractionFieldType.URL, required=True
+            ),
+            ExtractionFieldSpec(
+                name="author_handle", field_type=ExtractionFieldType.STRING, required=True
+            ),
+        ),
+    )
+    resolved_article = resolve_extraction_schema(article_override)
+    article_names = [f.name for f in resolved_article.fields]
+    assert "canonical_url" in article_names
+    assert "url" not in article_names
+    assert "author_handle" in article_names
+    assert "author" not in article_names
+    assert len(article_names) == len(PRESET_SCHEMAS[ExtractionPreset.ARTICLE].fields)
+
 
 @pytest.mark.parametrize(
     ("raw", "expected"),
