@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -148,6 +149,71 @@ def extract_next_page_url(doc: RawDocument, selector_config: SelectorConfig) -> 
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
 
 
+def _fallback_detail_url(url: str) -> str | None:
+    try:
+        validate_http_url(url)
+        parsed = urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        return None
+    stripped = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
+    try:
+        return validate_http_url(stripped)
+    except ValueError:
+        return None
+
+
+def extract_detail_urls(doc: RawDocument, selector_config: SelectorConfig) -> tuple[str, ...]:
+    """Extract, validate, filter, and deduplicate detail-page URLs from a listing document."""
+    detail_page = selector_config.detail_page
+    if detail_page is None or doc.not_modified or not doc.body.strip():
+        return ()
+    root = _build_selector(doc.body)
+    if root is None:
+        return ()
+
+    compiled_pattern: re.Pattern[str] | None = None
+    if detail_page.url_pattern is not None:
+        try:
+            compiled_pattern = re.compile(detail_page.url_pattern)
+        except re.error:
+            return ()
+
+    doc_origin = _normalized_origin(doc.url) if detail_page.same_origin_only else None
+    nodes = select_nodes(root, detail_page.link_selector)
+    urls: list[str] = []
+
+    for node in nodes:
+        if getattr(node.root, "tag", None) is not None:
+            raw_href: str | None = node.attrib.get("href")
+        else:
+            raw_href = node.get()
+        if not isinstance(raw_href, str):
+            continue
+        cleaned = raw_href.strip()
+        if not cleaned:
+            continue
+        try:
+            resolved = urljoin(doc.url, cleaned)
+            validate_http_url(resolved)
+            parsed = urlsplit(resolved)
+            _ = parsed.port
+        except ValueError:
+            continue
+        if parsed.username is not None or parsed.password is not None:
+            continue
+        if detail_page.same_origin_only:
+            target_origin = _normalized_origin(resolved)
+            if doc_origin is None or target_origin is None or doc_origin != target_origin:
+                continue
+        normalized = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
+        if compiled_pattern is not None and compiled_pattern.search(normalized) is None:
+            continue
+        urls.append(normalized)
+
+    return tuple(dict.fromkeys(urls))
+
+
 def _needs_html_strip(expr: str, raw: str) -> bool:
     parsed = _split_html_selector(expr)
     if parsed is None or parsed[0] != "css":
@@ -252,7 +318,7 @@ class StaticHtmlParser:
         selector_config: SelectorConfig,
     ) -> Sequence[RawMention]:
         """Parse static HTML into RawMention items without raising on bad markup."""
-        if doc.not_modified:
+        if doc.not_modified or doc.crawl_stage == "listing_no_links":
             return ()
         root = _build_selector(doc.body)
         if root is None:
@@ -278,6 +344,8 @@ class StaticHtmlParser:
                 canonical_url = coerced_url if isinstance(coerced_url, str) else None
             else:
                 canonical_url = as_optional_str(raw_url)
+            if canonical_url is None and selector_config.detail_page is not None:
+                canonical_url = _fallback_detail_url(doc.url)
 
             extra_fields: dict[str, Any] = {}
             for extra_name, extra_selector in selector_config.extra_fields.items():

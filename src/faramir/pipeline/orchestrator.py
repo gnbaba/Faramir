@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -19,6 +19,7 @@ from faramir.domain.html_cleaner import (
 from faramir.domain.memory import normalize_domain_key
 from faramir.domain.schemas import resolve_extraction_schema
 from faramir.domain.selectors import SelectorConfig
+from faramir.pipeline.normalizer import canonicalize_url
 from faramir.pipeline.tagger import matches_source_keywords
 from faramir.ports import processing as proc
 from faramir.ports import repositories as repos
@@ -189,6 +190,20 @@ class PipelineOrchestrator:
             )
         return finished
 
+    def _find_existing_canonical(
+        self, urls: Sequence[str]
+    ) -> Mapping[str, tuple[str, str]]:
+        if not urls:
+            return {}
+        canon_by_raw = {raw_url: canonicalize_url(raw_url) or raw_url for raw_url in urls}
+        unique_canon = list(dict.fromkeys(canon_by_raw.values()))
+        stored = self._mention_repo.find_existing_urls(unique_canon)
+        return {
+            raw_url: stored[canon]
+            for raw_url, canon in canon_by_raw.items()
+            if canon in stored
+        }
+
     def _collect(
         self, source: dm.SourceConfig, connector: Connector,
         selector_config: SelectorConfig, checkpoint: dm.SourceCheckpoint | None,
@@ -196,7 +211,19 @@ class PipelineOrchestrator:
     ) -> tuple[list[dm.RawMention], dm.RawDocument | None, int, bool, str | None, bool]:
         docs, not_mod, first_doc, cursor, used_browser = 0, 0, None, None, False
         all_raw: list[dm.RawMention] = []
-        for doc in connector.collect(source, selector_config, checkpoint):
+        collect_with_context = getattr(connector, "collect_with_context", None)
+        doc_stream: Iterator[dm.RawDocument]
+        if callable(collect_with_context):
+            crawl_context = dm.CrawlContext(
+                cancel_token=cancel_token,
+                find_existing_urls=self._find_existing_canonical,
+            )
+            doc_stream = collect_with_context(
+                source, selector_config, checkpoint, context=crawl_context
+            )
+        else:
+            doc_stream = connector.collect(source, selector_config, checkpoint)
+        for doc in doc_stream:
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
             docs += 1
