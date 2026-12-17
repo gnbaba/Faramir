@@ -3,17 +3,21 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from faramir.connectors.static_html.parser import StaticHtmlParser
 from faramir.connectors.transforms import _TRANSFORMS, apply_transform
 from faramir.domain.contracts import ContractReport, ContractViolation, FieldRule
 from faramir.domain.enums import (
+    ConnectorTier,
     ConnectorType,
     ExpectedFieldType,
     PaginationMode,
     ParserEngine,
 )
 from faramir.domain.exceptions import SelectorConfigError
+from faramir.domain.models import RawDocument, SourceConfig
 from faramir.domain.selectors import (
     ALLOWED_TRANSFORMS,
+    DetailPageSpec,
     FieldSelector,
     PaginationSpec,
     SelectorConfig,
@@ -166,4 +170,69 @@ def test_allowed_transforms_sync_and_strict_field_selector_validation() -> None:
     )
     with pytest.raises(SelectorConfigError, match="strip_price"):
         parse_selector_yaml(bad_yaml)
+
+
+def test_detail_page_spec_validation_and_parser_canonical_url_fallback() -> None:
+    from datetime import UTC, datetime
+
+    valid = DetailPageSpec(
+        link_selector="css:article h2 a::attr(href)",
+        max_detail_pages=25,
+        url_pattern=r"/products/\d+$",
+    )
+    assert valid.same_origin_only is True
+    assert valid.skip_known_urls is True
+
+    for bad_link in ("", "   ", "article a", "css:   "):
+        with pytest.raises(ValidationError):
+            DetailPageSpec(link_selector=bad_link)
+
+    for bad_cap in (0, -1, 201):
+        with pytest.raises(ValidationError):
+            DetailPageSpec(link_selector="css:a::attr(href)", max_detail_pages=bad_cap)
+
+    for bad_pattern in ("", "   ", "[unclosed", r"(a+)+", "a" * 257):
+        with pytest.raises(ValidationError):
+            DetailPageSpec(link_selector="css:a::attr(href)", url_pattern=bad_pattern)
+
+    with pytest.raises(ValidationError):
+        DetailPageSpec.model_validate(
+            {"link_selector": "css:a::attr(href)", "unknown_key": True}
+        )
+
+    source = SourceConfig(
+        source_id="detail-src",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://example.com/list",
+    )
+    doc = RawDocument(
+        url="https://example.com/products/42#reviews",
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        body="<main><h1>Product 42</h1><p>Full description</p></main>",
+        fetched_at=datetime(2026, 12, 15, 12, 0, tzinfo=UTC),
+    )
+    base_spec = SelectorConfig(
+        version="1.0.0",
+        connector_type=ConnectorType.STATIC_HTML,
+        tier=ConnectorTier.STATIC_HTML,
+        engine=ParserEngine.PARSEL_HTML,
+        item_selector="css:main",
+        fields={
+            "title": FieldSelector(expr=("css:h1::text",)),
+            "body": FieldSelector(expr=("css:p::text",)),
+        },
+    )
+    parser = StaticHtmlParser()
+
+    # Without detail_page, missing canonical_url stays None
+    no_detail = parser.parse(doc, source, base_spec)
+    assert len(no_detail) == 1
+    assert no_detail[0].canonical_url is None
+
+    # With detail_page, missing canonical_url falls back to fragment-stripped doc.url
+    with_detail = parser.parse(doc, source, base_spec.model_copy(update={"detail_page": valid}))
+    assert len(with_detail) == 1
+    assert with_detail[0].canonical_url == "https://example.com/products/42"
+
 

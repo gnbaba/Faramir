@@ -581,3 +581,74 @@ def test_fetcher_rejects_redirect_loops_and_missing_location() -> None:
     with pytest.raises(FetchError) as exc_missing:
         missing_fetcher.fetch("https://example.com/noloc")
     assert exc_missing.value.retryable is False
+
+
+@pytest.mark.parametrize(
+    "cache_control_header",
+    [
+        {"Cache-Control": "no-cache"},
+        {"cache-control": "NO-CACHE, max-age=0"},
+        {"Cache-Control": 'private, no-cache="Set-Cookie"'},
+        {"Cache-Control": "no-store"},
+    ],
+)
+def test_fetcher_cache_control_no_cache_bypasses_conditional_headers_across_redirects(
+    cache_control_header: dict[str, str],
+) -> None:
+    seen_headers: dict[str, dict[str, str]] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/robots.txt":
+            return httpx.Response(404)
+        seen_headers[req.url.path] = dict(req.headers)
+        if req.url.path == "/start":
+            return httpx.Response(302, headers={"Location": "/final"})
+        return httpx.Response(200, text="fresh-after-redirect")
+
+    cache = _InMemoryHttpCache()
+    cache.put(
+        HttpCacheEntry(
+            url="https://example.com/start",
+            etag='"start-v1"',
+            last_modified="Wed, 01 Jan 2026 00:00:00 GMT",
+            status_code=200,
+            updated_at=_fixed_dt(),
+        )
+    )
+    cache.put(
+        HttpCacheEntry(
+            url="https://example.com/final",
+            etag='"final-v1"',
+            last_modified="Thu, 02 Jan 2026 00:00:00 GMT",
+            status_code=200,
+            updated_at=_fixed_dt(),
+        )
+    )
+
+    client = _make_client(handler)
+    fetcher = CompliantHttpFetcher(
+        client,
+        ProtegoRobotsPolicy(client),
+        _RecordingRateLimiter(),
+        http_cache=cache,
+        clock=_fixed_dt,
+    )
+
+    # Normal call attaches conditional headers from HttpCache on both hops
+    seen_headers.clear()
+    normal_doc = fetcher.fetch("https://example.com/start")
+    assert normal_doc.body == "fresh-after-redirect"
+    assert seen_headers["/start"].get("if-none-match") == '"start-v1"'
+    assert seen_headers["/start"].get("if-modified-since") == "Wed, 01 Jan 2026 00:00:00 GMT"
+    assert seen_headers["/final"].get("if-none-match") == '"final-v1"'
+    assert seen_headers["/final"].get("if-modified-since") == "Thu, 02 Jan 2026 00:00:00 GMT"
+
+    # Cache-Control bypass call omits conditional headers across every redirect hop
+    seen_headers.clear()
+    fresh_doc = fetcher.fetch("https://example.com/start", headers=cache_control_header)
+    assert fresh_doc.body == "fresh-after-redirect"
+    assert "if-none-match" not in seen_headers["/start"]
+    assert "if-modified-since" not in seen_headers["/start"]
+    assert "if-none-match" not in seen_headers["/final"]
+    assert "if-modified-since" not in seen_headers["/final"]
+

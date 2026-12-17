@@ -539,9 +539,22 @@ def test_pipeline_and_harness_import_no_infra_or_pydantic() -> None:
                 if isinstance(node, ast.Import):
                     roots = {alias.name.split(".")[0] for alias in node.names}
                     assert roots.isdisjoint(forbidden), f"{py_file.name}: {roots & forbidden}"
+                    for alias in node.names:
+                        assert not alias.name.startswith("faramir.connectors"), (
+                            f"{py_file.name}: {alias.name}"
+                        )
+                        assert not alias.name.startswith("faramir.infrastructure"), (
+                            f"{py_file.name}: {alias.name}"
+                        )
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     root = node.module.split(".")[0]
                     assert root not in forbidden, f"{py_file.name}: {root}"
+                    assert not node.module.startswith("faramir.connectors"), (
+                        f"{py_file.name}: {node.module}"
+                    )
+                    assert not node.module.startswith("faramir.infrastructure"), (
+                        f"{py_file.name}: {node.module}"
+                    )
 
     script = (
         "import sys, faramir.pipeline, faramir.harness; "

@@ -42,6 +42,7 @@ from faramir.domain.models import (
 )
 from faramir.domain.schemas import ExtractionPreset, ExtractionSchema
 from faramir.domain.selectors import (
+    DetailPageSpec,
     FieldSelector,
     PaginationSpec,
     SelectorConfig,
@@ -1546,5 +1547,193 @@ def test_offline_heal_activation_preserves_requires_js_true_in_site_memory(
     assert pb_after_llm is not None
     assert pb_after_llm.requires_js is True
     assert pb_after_llm.last_status == "healed_by_llm"
+
+
+def test_validate_repair_boundaries_locks_detail_page_invariants() -> None:
+    base = parse_selector_yaml(_spec_yaml())
+    dp = DetailPageSpec(
+        link_selector="css:article a.old::attr(href)",
+        max_detail_pages=15,
+        url_pattern=r"/posts/\d+$",
+        same_origin_only=True,
+        skip_known_urls=True,
+    )
+    with_dp = base.model_copy(update={"detail_page": dp})
+
+    # Enabling or disabling detail_page is rejected
+    assert validate_repair_boundaries(base, with_dp) is not None
+    assert validate_repair_boundaries(with_dp, base) is not None
+
+    # Increasing max_detail_pages is rejected
+    assert (
+        validate_repair_boundaries(
+            with_dp,
+            with_dp.model_copy(
+                update={"detail_page": dp.model_copy(update={"max_detail_pages": 16})}
+            ),
+        )
+        is not None
+    )
+    # Changing same_origin_only, skip_known_urls, or url_pattern is rejected
+    assert (
+        validate_repair_boundaries(
+            with_dp,
+            with_dp.model_copy(
+                update={"detail_page": dp.model_copy(update={"same_origin_only": False})}
+            ),
+        )
+        is not None
+    )
+    assert (
+        validate_repair_boundaries(
+            with_dp,
+            with_dp.model_copy(
+                update={"detail_page": dp.model_copy(update={"skip_known_urls": False})}
+            ),
+        )
+        is not None
+    )
+    assert (
+        validate_repair_boundaries(
+            with_dp,
+            with_dp.model_copy(
+                update={"detail_page": dp.model_copy(update={"url_pattern": None})}
+            ),
+        )
+        is not None
+    )
+    assert (
+        validate_repair_boundaries(
+            with_dp,
+            with_dp.model_copy(
+                update={"detail_page": dp.model_copy(update={"url_pattern": r"/.*"})}
+            ),
+        )
+        is not None
+    )
+
+    # Repairing link_selector (plus item_selector/fields) and lowering max_detail_pages is allowed
+    repaired = with_dp.model_copy(
+        update={
+            "item_selector": "css:main.article-v2",
+            "detail_page": dp.model_copy(
+                update={
+                    "link_selector": "css:article a.new::attr(href)",
+                    "max_detail_pages": 10,
+                }
+            ),
+        }
+    )
+    assert validate_repair_boundaries(with_dp, repaired) is None
+
+
+def test_self_healing_engine_heals_broken_detail_page_selector_fixture(tmp_path: Path) -> None:
+    detail_html = (
+        "<html><body>"
+        '<main class="detail-v2" data-id="detail-99">'
+        "<h1>Detail Headline</h1>"
+        '<div class="detail-body">Full detail page body content.</div>'
+        "</main></body></html>"
+    )
+    detail_page_cfg: dict[str, object] = {
+        "link_selector": "css:a.old-link::attr(href)",
+        "max_detail_pages": 10,
+        "url_pattern": r"/posts/\d+$",
+        "same_origin_only": True,
+        "skip_known_urls": True,
+    }
+    broken_payload: dict[str, object] = {
+        "version": "1.0.0",
+        "connector_type": "static_html",
+        "engine": "parsel_html",
+        "tier": 2,
+        "item_selector": "css:main.detail-v1",
+        "detail_page": detail_page_cfg,
+        "fields": {
+            "external_id": {"expr": ["xpath:@data-id"], "required": True},
+            "title": {"expr": ["css:h1::text"]},
+            "body": {"expr": ["css:div.old-body::text"], "required": True},
+        },
+    }
+    fixed_payload: dict[str, object] = {
+        **broken_payload,
+        "version": "1.0.1",
+        "item_selector": "css:main.detail-v2",
+        "detail_page": {
+            **detail_page_cfg,
+            "link_selector": "css:a.new-link::attr(href)",
+        },
+        "fields": {
+            "external_id": {"expr": ["xpath:@data-id"], "required": True},
+            "title": {"expr": ["css:h1::text"]},
+            "body": {"expr": ["css:div.detail-body::text"], "required": True},
+        },
+    }
+    broken_yaml = yaml.safe_dump(broken_payload, sort_keys=False)
+    fixed_yaml = yaml.safe_dump(fixed_payload, sort_keys=False)
+    broken_spec = parse_selector_yaml(broken_yaml)
+    fixed_spec = parse_selector_yaml(fixed_yaml)
+
+    input_path = tmp_path / "detail.html"
+    expected_path = tmp_path / "detail_expected.json"
+    input_path.write_text(detail_html, encoding="utf-8")
+    expected_path.write_text(
+        json.dumps(
+            {
+                "source_url": "https://example.com/posts/99",
+                "content_type": "text/html",
+                "min_expected_items": 1,
+                "semantic_fields": ["external_id", "canonical_url", "title", "body"],
+                "expected_items": [
+                    {
+                        "external_id": "detail-99",
+                        "canonical_url": "https://example.com/posts/99",
+                        "title": "Detail Headline",
+                        "body": "Full detail page body content.",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    fixture = FixtureCaseSpec(name="detail", input_path=input_path, expected_path=expected_path)
+
+    selector_repo = FakeSelectorRepo()
+    quarantine_repo = FakeQuarantineRepo()
+    repairer = ScriptedRepairer(
+        [
+            RepairProposal(
+                source_id="docs-board",
+                origin=SelectorOrigin.SELF_HEAL_LLM,
+                proposed_spec=fixed_spec,
+                proposed_yaml=fixed_yaml,
+                rationale="updated detail container and body selector",
+            )
+        ]
+    )
+    engine = _make_engine(
+        selector_repo=selector_repo,
+        quarantine_repo=quarantine_repo,
+        repairer=repairer,
+    )
+    batch = _batch(
+        source_url="https://example.com/posts/99",
+        raw_payload=detail_html,
+        dom_snippet=detail_html,
+    )
+    outcome = engine.heal_batch(
+        batch=batch,
+        parser=StaticHtmlParser(),
+        source=_source(),
+        current_spec=broken_spec,
+        current_spec_yaml=broken_yaml,
+        contract=_contract(),
+        fixture_cases=(fixture,),
+    )
+    assert outcome.status == "healed_by_llm"
+    assert outcome.activated_record is not None
+    assert outcome.activated_record.is_active is True
+    assert quarantine_repo.resolved == [(batch.batch_id, QuarantineStatus.HEALED)]
+
 
 
