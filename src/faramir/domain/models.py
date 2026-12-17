@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue
 
+from faramir.domain.cancellation import CancellationToken
 from faramir.domain.enums import ConnectorType, RunStatus
 from faramir.domain.schemas import ExtractionFieldSpec, ExtractionPreset
 
@@ -102,6 +105,7 @@ class RawDocument(BaseModel):
     last_modified: str | None = None
     next_cursor: str | None = None
     rendered_by_browser: bool = False
+    crawl_stage: Literal["single", "detail", "listing_no_links"] = "single"
 
 
 class RawMention(BaseModel):
@@ -189,3 +193,11 @@ class ScrapeRun(BaseModel):
     contract_passed: bool | None = None
     error_message: str | None = None
     run_meta: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class CrawlContext:
+    """Optional runtime hooks passed from orchestrator to multi-level connectors."""
+
+    cancel_token: CancellationToken | None = None
+    find_existing_urls: Callable[[Sequence[str]], Mapping[str, tuple[str, str]]] | None = None

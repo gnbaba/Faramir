@@ -79,6 +79,7 @@ from faramir.domain.memory import (
     normalize_domain_key,
 )
 from faramir.domain.models import (
+    CrawlContext,
     DedupeResult,
     HttpCacheEntry,
     Mention,
@@ -113,6 +114,7 @@ from faramir.domain.schemas import (
     validate_preset_slug,
 )
 from faramir.domain.selectors import (
+    DetailPageSpec,
     FieldSelector,
     PaginationSpec,
     SelectorConfig,
@@ -141,9 +143,11 @@ __all__ = [
     "ContractReport",
     "ContractViolation",
     "ContractViolationError",
+    "CrawlContext",
     "CustomPresetTemplate",
     "DataContract",
     "DedupeResult",
+    "DetailPageSpec",
     "ExpectedFieldType",
     "ExportError",
     "ExtractionFieldSpec",

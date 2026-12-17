@@ -32,6 +32,8 @@ ALLOWED_TRANSFORMS: frozenset[str] = frozenset(
 )
 _VERSION_HASH_SUFFIX_RE = re.compile(r"\+[0-9a-fA-F]{8}$")
 _SPEC_HASH_RE = re.compile(r"[0-9a-fA-F]{8,}")
+_MAX_URL_PATTERN_LENGTH = 256
+_NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*{][^)]*\)[+*?{]")
 
 
 def validate_prefixed_selector(expression: str) -> str:
@@ -124,6 +126,36 @@ def _coerce_extra_fields(value: Any) -> Any:
     return normalized
 
 
+class DetailPageSpec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    link_selector: PrefixedSelector
+    max_detail_pages: int = Field(default=20, ge=1, le=200)
+    url_pattern: str | None = None
+    same_origin_only: bool = True
+    skip_known_urls: bool = True
+
+    @model_validator(mode="after")
+    def _validate_url_pattern(self) -> DetailPageSpec:
+        if self.url_pattern is None:
+            return self
+        if not self.url_pattern.strip():
+            raise ValueError("url_pattern must not be blank when provided")
+        if len(self.url_pattern) > _MAX_URL_PATTERN_LENGTH:
+            raise ValueError(
+                f"url_pattern length exceeds {_MAX_URL_PATTERN_LENGTH} chars"
+            )
+        if _NESTED_QUANTIFIER_RE.search(self.url_pattern) is not None:
+            raise ValueError("url_pattern contains nested quantifier (ReDoS risk)")
+        try:
+            re.compile(self.url_pattern)
+        except re.error as exc:
+            raise ValueError(
+                f"Invalid url_pattern regex {self.url_pattern!r}: {exc}"
+            ) from exc
+        return self
+
+
 class SelectorConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -136,6 +168,7 @@ class SelectorConfig(BaseModel):
         dict[str, FieldSelector], BeforeValidator(_coerce_extra_fields)
     ] = Field(default_factory=dict)
     pagination: PaginationSpec = Field(default_factory=PaginationSpec)
+    detail_page: DetailPageSpec | None = None
     tier: ConnectorTier = ConnectorTier.API_FEED
 
 
