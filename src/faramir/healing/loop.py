@@ -90,6 +90,46 @@ def validate_repair_boundaries(
         if violated:
             return message
 
+    if (candidate_spec.detail_page is None) != (current_spec.detail_page is None):
+        return "detail_page tampered: cannot enable or disable detail-page crawling"
+    if current_spec.detail_page is not None and candidate_spec.detail_page is not None:
+        cur_dp = current_spec.detail_page
+        cand_dp = candidate_spec.detail_page
+        detail_checks = (
+            (
+                cand_dp.max_detail_pages > cur_dp.max_detail_pages,
+                f"detail_page.max_detail_pages increased: {cand_dp.max_detail_pages} "
+                f"> {cur_dp.max_detail_pages}",
+            ),
+            (
+                cand_dp.same_origin_only != cur_dp.same_origin_only,
+                f"detail_page.same_origin_only tampered: {cand_dp.same_origin_only} "
+                f"!= {cur_dp.same_origin_only}",
+            ),
+            (
+                cand_dp.skip_known_urls != cur_dp.skip_known_urls,
+                f"detail_page.skip_known_urls tampered: {cand_dp.skip_known_urls} "
+                f"!= {cur_dp.skip_known_urls}",
+            ),
+            (
+                cand_dp.url_pattern != cur_dp.url_pattern,
+                f"detail_page.url_pattern tampered: {cand_dp.url_pattern!r} "
+                f"!= {cur_dp.url_pattern!r}",
+            ),
+        )
+        for violated, message in detail_checks:
+            if violated:
+                return message
+        if cand_dp.url_pattern is not None:
+            if len(cand_dp.url_pattern) > _MAX_PATTERN_LENGTH:
+                return f"detail_page.url_pattern length exceeds {_MAX_PATTERN_LENGTH} chars"
+            if _NESTED_QUANTIFIER_RE.search(cand_dp.url_pattern) is not None:
+                return "detail_page.url_pattern contains nested quantifier (ReDoS risk)"
+            try:
+                re.compile(cand_dp.url_pattern)
+            except re.error as exc:
+                return f"detail_page.url_pattern has invalid regex pattern: {exc}"
+
     all_field_selectors = (
         *((name, sel) for name, sel in candidate_spec.fields.items()),
         *((f"extra_fields.{name}", sel) for name, sel in candidate_spec.extra_fields.items()),
