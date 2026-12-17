@@ -16,6 +16,16 @@ from faramir.ports import HttpCache, RateLimiter, RobotsPolicy
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 _CROSS_ORIGIN_STRIP_HEADERS = ("authorization", "proxy-authorization", "cookie", "host")
 _CONDITIONAL_HEADERS = ("if-none-match", "if-modified-since")
+_CACHE_BYPASS_DIRECTIVES = frozenset({"no-cache", "no-store"})
+
+
+def _bypasses_http_cache(headers: httpx.Headers) -> bool:
+    directives = {
+        part.split("=", 1)[0].strip().lower()
+        for value in headers.get_list("cache-control")
+        for part in value.split(",")
+    }
+    return bool(directives & _CACHE_BYPASS_DIRECTIVES)
 
 
 @dataclass(frozen=True)
@@ -133,11 +143,12 @@ class CompliantHttpFetcher:
         if current_url != initial_url:
             for name in _CONDITIONAL_HEADERS:
                 hop.pop(name, None)
-        cached = self._http_cache.get(current_url) if self._http_cache is not None else None
-        if cached is not None and cached.etag:
-            hop["If-None-Match"] = cached.etag
-        if cached is not None and cached.last_modified:
-            hop["If-Modified-Since"] = cached.last_modified
+        if not _bypasses_http_cache(base):
+            cached = self._http_cache.get(current_url) if self._http_cache is not None else None
+            if cached is not None and cached.etag:
+                hop["If-None-Match"] = cached.etag
+            if cached is not None and cached.last_modified:
+                hop["If-Modified-Since"] = cached.last_modified
         return hop
 
     def _resolve_redirect(self, current_url: str, redirect: _Redirect, followed: int) -> str:
