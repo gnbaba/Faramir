@@ -6,7 +6,7 @@ import logging
 import math
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
 import httpx
@@ -48,7 +48,54 @@ _LINE_FENCE_RE = re.compile(
     r"```(?:[a-zA-Z0-9_-]+)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```",
     re.DOTALL,
 )
+_YAML_FENCE_BLOCK_RE = re.compile(r"```ya?ml\b\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _FENCE_BLOCK_RE = re.compile(r"```(?:[a-zA-Z0-9_-]+)?\s*(.*?)```", re.DOTALL)
+_MAX_PROVIDER_ERROR_BODY_CHARS = 4_096
+_MAX_PROVIDER_ERROR_DETAIL_CHARS = 160
+_CREDENTIAL_TOKEN_RE = re.compile(
+    r"(?i:\bbearer\s+[A-Za-z0-9._~+/=-]+)|\b(?:sk-|nvapi-|ghp_|AIza)[A-Za-z0-9._-]+"
+)
+_CONTROL_AND_SPACE_RE = re.compile(r"[\x00-\x1f\x7f\s]+")
+_DEGRADED_PROVIDER_MARKERS = (
+    "degraded",
+    "temporarily unavailable",
+    "service unavailable",
+    "overloaded",
+    "model is currently loading",
+)
+_MENTION_SYNTAX_REMINDER = (
+    "SelectorConfig YAML syntax reminder:\n"
+    "- `fields:` entries use `expr: [...]`, optional `transform`, and `required`.\n"
+    "- `extra_fields:` entries use a string/list or `expr: [...]` only "
+    "— never `selector` or `type` keys.\n"
+    "- Every HTML selector must start with `css:` or `xpath:` (use `::text` and `::attr(name)`)."
+)
+_DETAIL_MODE_GUIDANCE = (
+    "Detail-page drafting rules:\n"
+    "- Draft `detail_page.link_selector` targeting ONLY repeating item links in the Listing DOM "
+    "(never leave generic `css:a::attr(href)`).\n"
+    "- Draft `item_selector`, `fields`, and `extra_fields` strictly against "
+    "the Sample Detail DOM.\n"
+    '- For `pagination.next_selector`, prefer a dedicated next-page link (e.g., `rel="next"` '
+    'or `.next a`) rather than generic `a[href*="page="]` which matches page 1.\n'
+    "Valid detail-page YAML example (omit `transform` on `extra_fields`; do NOT add unknown "
+    "keys like `selector` or `type`):\n"
+    "```yaml\n"
+    'item_selector: "css:main"\n'
+    "detail_page:\n"
+    '  link_selector: "css:article.card a::attr(href)"\n'
+    "  max_detail_pages: 20\n"
+    "  same_origin_only: true\n"
+    "  skip_known_urls: true\n"
+    "fields:\n"
+    "  title:\n"
+    "    expr:\n"
+    '      - "css:h1::text"\n'
+    "    transform: strip\n"
+    "extra_fields:\n"
+    '  price: "css:.price::text"\n'
+    "```"
+)
 _SINGLE_COLON_TEXT_RE = re.compile(r"(?<!:):text\(\)")
 _SINGLE_COLON_ATTR_RE = re.compile(r"(?<!:):attr\(")
 _XPATH_START_PREFIXES = ("./", "//", "/", "@", "(.//", "(/")
@@ -147,11 +194,14 @@ def _is_html_snippet(content_type: str | None, text: str) -> bool:
     return lead.startswith(("<!doctype html", "<html", "<head", "<body", "<article", "<div"))
 
 
-def _strip_inner_fence(text: str) -> str:
-    stripped = text.strip()
-    match = _FENCE_BLOCK_RE.fullmatch(stripped)
-    if match is not None:
-        return match.group(1).strip()
+def _strip_inner_fence(raw_text: str) -> str:
+    stripped = raw_text.strip()
+    for pattern in (_YAML_FENCE_BLOCK_RE, _FENCE_BLOCK_RE):
+        match = pattern.search(stripped)
+        if match is not None:
+            body = match.group(1).strip()
+            if body:
+                return body
     return stripped
 
 
@@ -224,8 +274,16 @@ def _normalize_llm_selector_yaml(yaml_text: str) -> str:
             if isinstance(extra_cfg, (str, list)):
                 extra_fields[extra_name] = _normalize_expr_container(extra_cfg)
             elif isinstance(extra_cfg, dict):
+                if "selector" in extra_cfg and "expr" not in extra_cfg:
+                    sel = extra_cfg.pop("selector")
+                    extra_cfg["expr"] = [sel] if isinstance(sel, str) else sel
+                extra_cfg.pop("type", None)
                 if "expr" in extra_cfg:
-                    extra_cfg["expr"] = _normalize_expr_container(extra_cfg["expr"])
+                    expr_val = extra_cfg["expr"]
+                    if isinstance(expr_val, str):
+                        extra_cfg["expr"] = [_normalize_html_expr(expr_val)]
+                    else:
+                        extra_cfg["expr"] = _normalize_expr_container(expr_val)
                 transform = extra_cfg.get("transform")
                 if transform is not None and transform not in ALLOWED_TRANSFORMS:
                     logger.debug(
@@ -274,11 +332,17 @@ def _extract_json_object(content: str) -> dict[str, Any] | None:
     return None
 
 
-def _format_extraction_schema_block(extraction_schema: ExtractionSchema | None) -> str:
-    if extraction_schema is None or (
-        extraction_schema.preset == ExtractionPreset.MENTION and not extraction_schema.fields
-    ):
-        return ""
+def _format_extraction_schema_block(
+    extraction_schema: ExtractionSchema | None,
+    *,
+    is_detail_mode: bool = False,
+) -> str:
+    if extraction_schema is None:
+        return f"{_DETAIL_MODE_GUIDANCE}\n\n" if is_detail_mode else ""
+    if extraction_schema.preset == ExtractionPreset.MENTION and not extraction_schema.fields:
+        if is_detail_mode:
+            return f"{_MENTION_SYNTAX_REMINDER}\n\n{_DETAIL_MODE_GUIDANCE}\n\n"
+        return f"{_MENTION_SYNTAX_REMINDER}\n\n"
     core_lines: list[str] = []
     extra_lines: list[str] = []
     for spec in extraction_schema.fields:
@@ -300,25 +364,28 @@ def _format_extraction_schema_block(extraction_schema: ExtractionSchema | None) 
         sections.append("Core fields (place under `fields:`):\n" + "\n".join(core_lines))
     if extra_lines:
         sections.append("Extra fields (place under `extra_fields:`):\n" + "\n".join(extra_lines))
-    sections.append(
-        "Valid YAML example for `item_selector`, `fields:`, and `extra_fields:` "
-        "(omit `transform` on `extra_fields`; do NOT add unknown keys like `type`):\n"
-        "```yaml\n"
-        "item_selector: 'css:article.product_pod'\n"
-        "fields:\n"
-        "  title:\n"
-        "    expr:\n"
-        "      - 'css:h3 a::attr(title)'\n"
-        "      - 'css:h3 a::text'\n"
-        "  canonical_url:\n"
-        "    expr:\n"
-        "      - 'css:h3 a::attr(href)'\n"
-        "    transform: resolve_relative_url\n"
-        "extra_fields:\n"
-        "  price: 'css:.price_color::text'\n"
-        "  image_url: 'css:img::attr(src)'\n"
-        "```"
-    )
+    if is_detail_mode:
+        sections.append(_DETAIL_MODE_GUIDANCE)
+    else:
+        sections.append(
+            "Valid YAML example for `item_selector`, `fields:`, and `extra_fields:` "
+            "(omit `transform` on `extra_fields`; do NOT add unknown keys like `type`):\n"
+            "```yaml\n"
+            "item_selector: 'css:article.product_pod'\n"
+            "fields:\n"
+            "  title:\n"
+            "    expr:\n"
+            "      - 'css:h3 a::attr(title)'\n"
+            "      - 'css:h3 a::text'\n"
+            "  canonical_url:\n"
+            "    expr:\n"
+            "      - 'css:h3 a::attr(href)'\n"
+            "    transform: resolve_relative_url\n"
+            "extra_fields:\n"
+            "  price: 'css:.price_color::text'\n"
+            "  image_url: 'css:img::attr(src)'\n"
+            "```"
+        )
     return "\n".join(sections) + "\n\n"
 
 
@@ -366,7 +433,10 @@ def _build_draft_user_prompt(
     detail_doc: RawDocument | None = None,
     safe_detail_dom: str | None = None,
 ) -> str:
-    schema_block = _format_extraction_schema_block(extraction_schema)
+    schema_block = _format_extraction_schema_block(
+        extraction_schema,
+        is_detail_mode=(detail_doc is not None),
+    )
     playbook_block = _format_site_playbook_block(site_playbook)
     if detail_doc is None or safe_detail_dom is None:
         return (
@@ -378,10 +448,7 @@ def _build_draft_user_prompt(
             f"<untrusted_dom_snippet>\n{safe_dom}\n</untrusted_dom_snippet>"
         )
     detail_instructions = (
-        "Two-level detail crawl mode:\n"
-        "- Draft `detail_page.link_selector` from the Listing DOM to select repeating "
-        "detail-page links.\n"
-        "- Draft `item_selector`, `fields`, and `extra_fields` from the Sample Detail DOM.\n"
+        "Two-level detail crawl constraints:\n"
         "- Keep `detail_page.same_origin_only: true`, `detail_page.skip_known_urls: true`, "
         "`detail_page.url_pattern: null`, and `detail_page.max_detail_pages <= 20`.\n\n"
     )
@@ -399,14 +466,99 @@ def _build_draft_user_prompt(
     )
 
 
-def _raise_for_llm_status(status_code: int, source_id: str, action: str) -> None:
-    logger.warning("LLM %s returned HTTP %s for %s", action, status_code, source_id)
+def _extract_sanitized_provider_error(response: httpx.Response) -> str:
+    try:
+        raw_text = response.text[:_MAX_PROVIDER_ERROR_BODY_CHARS]
+    except Exception:
+        return ""
+    if not raw_text.strip():
+        return ""
+
+    candidate = ""
+    try:
+        parsed: Any = json.loads(raw_text)
+    except ValueError:
+        candidate = raw_text
+    else:
+        if isinstance(parsed, dict):
+            detail_val = parsed.get("detail")
+            error_val = parsed.get("error")
+            message_val = parsed.get("message")
+            if isinstance(detail_val, str) and detail_val.strip():
+                candidate = detail_val
+            elif (
+                isinstance(error_val, dict)
+                and isinstance(error_val.get("message"), str)
+                and error_val["message"].strip()
+            ):
+                candidate = error_val["message"]
+            elif isinstance(error_val, str) and error_val.strip():
+                candidate = error_val
+            elif isinstance(message_val, str) and message_val.strip():
+                candidate = message_val
+        elif isinstance(parsed, str):
+            candidate = parsed
+
+    if not candidate.strip():
+        return ""
+    cleaned = _CONTROL_AND_SPACE_RE.sub(" ", candidate).strip()
+    cleaned = _CREDENTIAL_TOKEN_RE.sub("[redacted]", cleaned)
+    cleaned = cleaned.encode("ascii", errors="ignore").decode("ascii")
+    cleaned = _CONTROL_AND_SPACE_RE.sub(" ", cleaned).strip()
+    return cleaned[:_MAX_PROVIDER_ERROR_DETAIL_CHARS].rstrip()
+
+
+def _is_provider_degraded_error(detail: str) -> bool:
+    if not detail:
+        return False
+    lowered = detail.lower()
+    return any(marker in lowered for marker in _DEGRADED_PROVIDER_MARKERS)
+
+
+def _raise_for_llm_status(
+    status_code: int,
+    source_id: str,
+    action: str,
+    *,
+    provider_detail: str = "",
+) -> NoReturn:
+    if provider_detail:
+        logger.warning(
+            "LLM %s returned HTTP %s for %s: %s",
+            action,
+            status_code,
+            source_id,
+            provider_detail,
+        )
+    else:
+        logger.warning("LLM %s returned HTTP %s for %s", action, status_code, source_id)
+
+    detail_suffix = f": {provider_detail}" if provider_detail else ""
     if status_code in (401, 403):
         raise LlmPermanentError(
             LlmErrorCategory.AUTH_FAILED,
             status_code=status_code,
             action_hint=(
-                "API key rejected (HTTP 401/403). Press 'k' to check your BYOK API key."
+                f"API key rejected (HTTP {status_code}){detail_suffix}. "
+                "Press 'k' to check your BYOK API key."
+            ),
+        )
+    if status_code == 429:
+        raise LlmTransientError(
+            LlmErrorCategory.RATE_LIMITED,
+            status_code=429,
+            action_hint=(
+                f"Rate limited by LLM provider (HTTP 429){detail_suffix}. "
+                "Wait ~30s or switch models ('k')."
+            ),
+        )
+    if _is_provider_degraded_error(provider_detail):
+        raise LlmTransientError(
+            LlmErrorCategory.PROVIDER_ERROR,
+            status_code=status_code,
+            action_hint=(
+                f"LLM provider returned HTTP {status_code}: {provider_detail}. "
+                "Retry shortly or switch models ('k')."
             ),
         )
     if status_code == 404:
@@ -414,7 +566,7 @@ def _raise_for_llm_status(status_code: int, source_id: str, action: str) -> None
             LlmErrorCategory.MODEL_NOT_FOUND,
             status_code=404,
             action_hint=(
-                "Model or endpoint not found (HTTP 404). "
+                f"Model or endpoint not found (HTTP 404){detail_suffix}. "
                 "Press 'k' to verify Base URL and Model ID."
             ),
         )
@@ -422,14 +574,9 @@ def _raise_for_llm_status(status_code: int, source_id: str, action: str) -> None
         raise LlmPermanentError(
             LlmErrorCategory.MODEL_GONE,
             status_code=410,
-            action_hint="Model retired/gone (HTTP 410). Press 'k' to switch to an active model.",
-        )
-    if status_code == 429:
-        raise LlmTransientError(
-            LlmErrorCategory.RATE_LIMITED,
-            status_code=429,
             action_hint=(
-                "Rate limited by LLM provider (HTTP 429). Wait ~30s or switch models ('k')."
+                f"Model retired/gone (HTTP 410){detail_suffix}. "
+                "Press 'k' to switch to an active model."
             ),
         )
     if 500 <= status_code < 600:
@@ -437,14 +584,15 @@ def _raise_for_llm_status(status_code: int, source_id: str, action: str) -> None
             LlmErrorCategory.PROVIDER_ERROR,
             status_code=status_code,
             action_hint=(
-                "LLM provider server error (HTTP 5xx). Retry shortly or switch models ('k')."
+                f"LLM provider server error (HTTP {status_code}){detail_suffix}. "
+                "Retry shortly or switch models ('k')."
             ),
         )
     raise LlmPermanentError(
         LlmErrorCategory.PROVIDER_ERROR,
         status_code=status_code,
         action_hint=(
-            f"LLM provider rejected request (HTTP {status_code}). "
+            f"LLM provider returned HTTP {status_code}{detail_suffix}. "
             "Press 'k' to verify Base URL and Model ID."
         ),
     )
@@ -895,7 +1043,15 @@ class OpenAICompatibleRepairer:
 
         response = self._send_with_optional_fallback(headers, payload, source_id, action)
         if not (200 <= response.status_code < 300):
-            _raise_for_llm_status(response.status_code, source_id, action)
+            provider_detail = _redact_secret(
+                _extract_sanitized_provider_error(response), self._api_key
+            )
+            _raise_for_llm_status(
+                response.status_code,
+                source_id,
+                action,
+                provider_detail=provider_detail,
+            )
 
         return self._parse_response(response, source_id)
 
@@ -910,6 +1066,16 @@ class OpenAICompatibleRepairer:
         if response.status_code in (400, 422) and any(
             key in payload for key in _OPTIONAL_CHAT_PARAMS
         ):
+            provider_detail = _redact_secret(
+                _extract_sanitized_provider_error(response), self._api_key
+            )
+            if _is_provider_degraded_error(provider_detail):
+                _raise_for_llm_status(
+                    response.status_code,
+                    source_id,
+                    action,
+                    provider_detail=provider_detail,
+                )
             stripped_payload = {
                 key: value for key, value in payload.items() if key not in _OPTIONAL_CHAT_PARAMS
             }

@@ -66,6 +66,18 @@ _MAX_PREVIEW_ITEMS = 3
 _MAX_SLUG_LEN = 64
 _LISTING_DOM_SNIPPET_BYTES = 6_144
 _DETAIL_DOM_SNIPPET_BYTES = 10_240
+_GENERIC_DETAIL_LINK_SELECTORS = frozenset(
+    {
+        "css:a::attr(href)",
+        "css:a",
+        "xpath://a/@href",
+        "xpath://a",
+    }
+)
+_GENERIC_DETAIL_LINK_NOTE = (
+    "Drafted detail_page.link_selector remained a generic anchor selector; "
+    "customize or re-probe to target listing item links."
+)
 _MISSING_CUSTOM_URL_NOTE = (
     "Warning: custom preset has no 'url' or 'canonical_url' field; "
     "scraped items without a URL will be dropped during normalization."
@@ -555,6 +567,26 @@ class SourceDiscoveryService:
         preset: ExtractionPreset,
         fields: tuple[ExtractionFieldSpec, ...],
     ) -> DiscoveryPreview:
+        if candidate_spec.detail_page is not None:
+            raw_link_selector = candidate_spec.detail_page.link_selector.strip().lower()
+            prefix, sep, body = raw_link_selector.partition(":")
+            normalized_link_selector = f"{prefix}:{body.strip()}" if sep else raw_link_selector
+            if normalized_link_selector in _GENERIC_DETAIL_LINK_SELECTORS:
+                return DiscoveryPreview(
+                    source_id=source_id,
+                    connector_type=ConnectorType.STATIC_HTML,
+                    base_url=listing_doc.url,
+                    sample_mentions=(),
+                    contract_passed=False,
+                    contract_violations=(),
+                    custom_selector_yaml=None,
+                    custom_selector_config=None,
+                    needs_manual_selectors=True,
+                    notes=(*js_shell_notes, _GENERIC_DETAIL_LINK_NOTE),
+                    preset=preset,
+                    fields=fields,
+                )
+
         extracted_urls = extract_detail_urls(listing_doc, candidate_spec)
         if not extracted_urls:
             return DiscoveryPreview(
