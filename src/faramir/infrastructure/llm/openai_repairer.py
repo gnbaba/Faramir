@@ -37,6 +37,8 @@ logger = logging.getLogger(__name__)
 _MIN_MAX_TOKENS = 512
 _MAX_MAX_TOKENS = 32768
 _MAX_MODELS_RESPONSE_BYTES = 4 * 1024 * 1024
+_LISTING_DOM_SNIPPET_BYTES = 6_144
+_DETAIL_DOM_SNIPPET_BYTES = 10_240
 _NVIDIA_API_HOST = "integrate.api.nvidia.com"
 _GEMINI_API_HOST = "generativelanguage.googleapis.com"
 _OPTIONAL_CHAT_PARAMS = ("chat_template_kwargs", "response_format", "temperature")
@@ -361,16 +363,39 @@ def _build_draft_user_prompt(
     *,
     extraction_schema: ExtractionSchema | None = None,
     site_playbook: str | None = None,
+    detail_doc: RawDocument | None = None,
+    safe_detail_dom: str | None = None,
 ) -> str:
     schema_block = _format_extraction_schema_block(extraction_schema)
     playbook_block = _format_site_playbook_block(site_playbook)
+    if detail_doc is None or safe_detail_dom is None:
+        return (
+            f"Source URL: {doc.url}\n"
+            f"Content-Type: {doc.content_type or 'unknown'}\n\n"
+            f"{schema_block}"
+            f"{playbook_block}"
+            f"Template Selector YAML:\n```yaml\n{template_yaml}```\n\n"
+            f"<untrusted_dom_snippet>\n{safe_dom}\n</untrusted_dom_snippet>"
+        )
+    detail_instructions = (
+        "Two-level detail crawl mode:\n"
+        "- Draft `detail_page.link_selector` from the Listing DOM to select repeating "
+        "detail-page links.\n"
+        "- Draft `item_selector`, `fields`, and `extra_fields` from the Sample Detail DOM.\n"
+        "- Keep `detail_page.same_origin_only: true`, `detail_page.skip_known_urls: true`, "
+        "`detail_page.url_pattern: null`, and `detail_page.max_detail_pages <= 20`.\n\n"
+    )
     return (
-        f"Source URL: {doc.url}\n"
-        f"Content-Type: {doc.content_type or 'unknown'}\n\n"
+        f"Listing Page URL: {doc.url}\n"
+        f"Listing Content-Type: {doc.content_type or 'unknown'}\n"
+        f"Sample Detail Page URL: {detail_doc.url}\n"
+        f"Sample Detail Content-Type: {detail_doc.content_type or 'unknown'}\n\n"
         f"{schema_block}"
         f"{playbook_block}"
+        f"{detail_instructions}"
         f"Template Selector YAML:\n```yaml\n{template_yaml}```\n\n"
-        f"<untrusted_dom_snippet>\n{safe_dom}\n</untrusted_dom_snippet>"
+        f"Listing DOM:\n<untrusted_dom_snippet>\n{safe_dom}\n</untrusted_dom_snippet>\n\n"
+        f"Sample Detail DOM:\n<untrusted_dom_snippet>\n{safe_detail_dom}\n</untrusted_dom_snippet>"
     )
 
 
@@ -811,13 +836,21 @@ class OpenAICompatibleRepairer:
         *,
         extraction_schema: ExtractionSchema | None = None,
         site_playbook: str | None = None,
+        detail_doc: RawDocument | None = None,
     ) -> RepairProposal | None:
         """Draft initial static_html selectors for doc using cleaned DOM markup."""
         template_yaml = yaml.safe_dump(
             template_spec.model_dump(mode="json"),
             sort_keys=False,
         )
-        safe_dom = extract_llm_dom_snippet(doc.body, max_bytes=MAX_DOM_SNIPPET_BYTES)
+        if detail_doc is None:
+            safe_dom = extract_llm_dom_snippet(doc.body, max_bytes=MAX_DOM_SNIPPET_BYTES)
+            safe_detail_dom: str | None = None
+        else:
+            safe_dom = extract_llm_dom_snippet(doc.body, max_bytes=_LISTING_DOM_SNIPPET_BYTES)
+            safe_detail_dom = extract_llm_dom_snippet(
+                detail_doc.body, max_bytes=_DETAIL_DOM_SNIPPET_BYTES
+            )
         return self._request_proposal(
             system_prompt=_DRAFT_SYSTEM_PROMPT,
             user_prompt=_build_draft_user_prompt(
@@ -826,6 +859,8 @@ class OpenAICompatibleRepairer:
                 safe_dom,
                 extraction_schema=extraction_schema,
                 site_playbook=site_playbook,
+                detail_doc=detail_doc,
+                safe_detail_dom=safe_detail_dom,
             ),
             source_id="static-html-draft",
             action="draft",

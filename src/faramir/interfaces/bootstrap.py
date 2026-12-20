@@ -1094,12 +1094,15 @@ def build_discovery_service(
                     template_spec: SelectorConfig,
                     extraction_schema: ExtractionSchema | None = None,
                     site_playbook: str | None = None,
+                    *,
+                    detail_doc: RawDocument | None = None,
                 ) -> tuple[SelectorConfig, str] | None:
                     proposal = repairer.draft_static_html_selectors(
                         doc,
                         template_spec,
                         extraction_schema=extraction_schema,
                         site_playbook=site_playbook,
+                        detail_doc=detail_doc,
                     )
                     if proposal is None:
                         return None
