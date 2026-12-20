@@ -78,9 +78,18 @@ def test_packaging_metadata_license_readme_and_packaged_fixtures(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import re
+
     pyproject = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.2.0"
-    assert pyproject["project"]["license"] == "MIT"
+    project = pyproject["project"]
+    assert project["version"] == "0.2.0"
+    assert project["license"] == "MIT"
+    assert any(dep.startswith("textual") for dep in project["dependencies"])
+    assert "tui" in project["optional-dependencies"]
+    assert project["authors"] == [{"name": "Gian Baba"}]
+    assert project["urls"]["Homepage"] == "https://github.com/gnbaba/Faramir"
+    assert project["urls"]["Repository"] == "https://github.com/gnbaba/Faramir"
+    assert project["urls"]["Issues"] == "https://github.com/gnbaba/Faramir/issues"
     force_include = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
     assert force_include["migrations"] == "faramir/migrations"
     assert force_include["tests/fixtures"] == "faramir/fixtures"
@@ -95,6 +104,12 @@ def test_packaging_metadata_license_readme_and_packaged_fixtures(
     assert "v0.2.0" in readme_text
     assert "faramir doctor" in readme_text
     assert "faramir init --global" in readme_text
+    assert 'src="docs/' not in readme_text
+    img_srcs = re.findall(r'<img\b[^>]*\bsrc="([^"]+)"', readme_text)
+    assert img_srcs
+    assert all(src.startswith("https://") for src in img_srcs)
+    assert "## Creator" in readme_text
+    assert "[MIT](https://github.com/gnbaba/Faramir/blob/main/LICENSE)" in readme_text
 
     # Simulate an isolated wheel install run from an empty directory without tests/fixtures/.
     fake_pkg = tmp_path / "site_pkg" / "faramir"

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/banner.svg" alt="FARAMIR" width="560">
+<img src="https://raw.githubusercontent.com/gnbaba/Faramir/main/docs/assets/banner.svg" alt="FARAMIR" width="560">
 
 <br>
 
@@ -18,9 +18,6 @@ Scrape deterministically at **$0 LLM cost**, catch breakage before it pollutes y
   <img src="https://img.shields.io/badge/version-v0.2.0-565f89?style=flat-square" alt="Version v0.2.0">
 </p>
 
-<!-- Save a screenshot of the TUI to docs/assets/tui-preview.png to display it here -->
-<!-- <img src="docs/assets/tui-preview.png" alt="Faramir Interactive TUI" width="900"> -->
-
 </div>
 
 ---
@@ -28,38 +25,66 @@ Scrape deterministically at **$0 LLM cost**, catch breakage before it pollutes y
 ## Highlights
 
 - **Zero-Config Local-First** — Defaults to local SQLite (WAL mode) with zero Docker or database setup; store your global workspace in `~/.faramir/` (`faramir init --global`) or per-project `./config.yaml`, and switch to PostgreSQL when deploying unattended.
-- **Interactive Terminal UI** — Launch directly with bare `faramir` for a 4-panel workspace (Status, Sources, Mentions, Quarantine), live activity log, command palette (`Ctrl+P`), and in-app BYOK LLM modal (`k`).
+- **Built-In Interactive Terminal UI** — Launch directly with bare `faramir` for a 4-panel workspace (Status, Sources, Mentions, Quarantine), live activity log, command palette (`Ctrl+P`), and in-app BYOK LLM modal (`k`).
 - **Auto-Discovery & 2-Level Spidering (`faramir add`)** — Point Faramir at a public URL to auto-detect Discourse, Hacker News, RSS/Atom, or static HTML (with optional `--crawl-details` / TUI `Follow detail links` 2-level detail-page extraction) and preview parsed items before saving.
 - **Zero-LLM Default Path** — Routine runs execute deterministically through a 6-stage pipeline with `robots.txt` compliance, rate limiting, conditional `ETag`/`Last-Modified`, and SimHash deduplication.
-- **Contract-Gated Self-Healing** — Broken batches are quarantined *before* advancing checkpoints. `faramir heal` replays historical selector memory first ($0), then optionally calls any OpenAI-compatible BYOK model gated by golden fixtures.
+- **Self-Superseding Per-Domain Memory & Scheduled Auto-Heal** — Tracks verified strategies and retired selectors in human-editable `memory/<domain>.md` playbooks (`faramir memory list` / `show`), replays historical selector memory first ($0), supports opt-in unattended recovery (`faramir schedule --auto-heal`) with runaway-token guards, and verifies environment health offline (`faramir doctor`).
 - **AI-Native via MCP** — Built-in read-only stdio MCP server (`faramir mcp`) so Claude, Cursor, or OpenCode can query your scraped mentions directly.
 
 ---
 
-## Quickstart (Local-First + Interactive TUI)
+## Quickstart
 
-Install as an isolated global CLI tool with [`uv`](https://docs.astral.sh/uv/) or [`pipx`](https://pipx.pypa.io/) (or editable from a local clone):
+1. **Install Faramir** (`uv` handles Python automatically):
+
+   ```bash
+   uv tool install faramir
+   ```
+
+2. **Launch Faramir from any folder:**
+
+   ```bash
+   faramir
+   ```
+
+   On first run, Faramir offers to create a starter SQLite workspace in `~/.faramir/` and launches the interactive terminal UI.
+
+<details>
+<summary>Other install options (install uv, JS browser support, pipx, or local development)</summary>
+
+**Install `uv` (one-line installer):**
+
+- **Windows (PowerShell):**
+  ```powershell
+  powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+  ```
+- **macOS / Linux:**
+  ```bash
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  ```
+
+**Optional JS browser support (Playwright):**
 
 ```bash
-# Isolated install via uv (recommended)
-uv tool install "faramir[tui]"
-# Or via pipx
-pipx install "faramir[tui]"
-# Or from a local checkout
-git clone https://github.com/gnbaba/Faramir.git
-cd Faramir
-uv tool install --editable ".[tui]"
+uv tool install --with playwright faramir
+uv tool run --from playwright playwright install chromium
 ```
 
-Initialize a global workspace in `~/.faramir/` and check environment health from any directory:
+**Install via `pipx`:**
 
 ```bash
-faramir init --global
-faramir doctor --offline
-faramir
+pipx install faramir
 ```
 
-Faramir resolves configuration in order: `--config` -> `FARAMIR_CONFIG` / `FARAMIR_CONFIG_PATH` -> `./config.yaml` -> `~/.faramir/config.yaml` (overridable via `FARAMIR_HOME`). If no `config.yaml` exists, bare `faramir` prompts to create a starter SQLite workspace and opens the TUI.
+**Local clone / contributing:**
+
+```bash
+git clone https://github.com/gnbaba/Faramir.git && cd Faramir && uv tool install --editable ".[dev]"
+```
+
+</details>
+
+Faramir resolves configuration in order: `--config` -> `FARAMIR_CONFIG` / `FARAMIR_CONFIG_PATH` -> `./config.yaml` -> `~/.faramir/config.yaml` (overridable via `FARAMIR_HOME`). For scripted setups, run `faramir init --global` followed by `faramir doctor --offline`.
 
 ### Interactive TUI Keybindings
 
@@ -89,7 +114,7 @@ Faramir enforces strict Clean / Layered Architecture (domain, ports, pipeline, c
 3. **Contract Validate (Before Checkpoint)** — `DataContractValidator` checks field types, null rates, bounds, and 7-day healthy volume baselines *before* advancing source checkpoints. Failed batches are saved to `quarantined_batches` and trigger alerts.
 4. **Normalize** — Canonicalizes URLs (stripping tracking parameters), normalizes text, computes SHA-256 `content_hash` and unsigned 64-bit `simhash`, and enforces strict `Mention` invariants.
 5. **Deduplicate & Tag** — Drops exact `(source_id, external_id)` and `canonical_url` duplicates, clusters near-duplicates via SimHash Hamming distance, and applies deterministic keyword/regex `tag_rules`.
-6. **Persist & Heal Safely** — Upserts idempotently into SQLite or PostgreSQL. On-demand `faramir heal` replays historical selector versions first ($0) and optionally invokes an OpenAI-compatible BYOK LLM strictly gated by offline golden fixtures.
+6. **Persist & Heal Safely** — Upserts idempotently into SQLite or PostgreSQL. On-demand `faramir heal` (or opt-in `faramir schedule --auto-heal`) replays historical selector versions first ($0) and optionally invokes an OpenAI-compatible BYOK LLM strictly gated by offline golden fixtures.
 
 ---
 
@@ -97,7 +122,7 @@ Faramir enforces strict Clean / Layered Architecture (domain, ports, pipeline, c
 
 | Command | Description |
 | --- | --- |
-| `faramir` | Launch the interactive TUI in a TTY (falls back to `--help` in pipes/CI or when `faramir[tui]` is not installed). |
+| `faramir` | Launch the built-in interactive TUI in a TTY (prints `--help` in pipes/CI or with `--plain`). |
 | `faramir --version` / `-V` | Print the installed Faramir version and exit. |
 | `faramir ui [--config FILE]` | Explicitly launch the interactive Textual TUI. |
 | `faramir init [--global] [--output FILE]` | Generate a zero-config SQLite starter `config.yaml` (in `~/.faramir/` with `--global`). |
@@ -108,9 +133,10 @@ Faramir enforces strict Clean / Layered Architecture (domain, ports, pipeline, c
 | `faramir run [--config FILE] [--source SOURCE_ID]` | Execute configured sources once (zero-LLM default path). |
 | `faramir heal [--config FILE] [--source SOURCE_ID] [--fixtures-dir DIR] [--use-llm/--no-llm] [--replay] [--allow-truncated]` | Attempt $0 selector memory recovery, then optional bounded BYOK LLM repair gated by golden fixtures. |
 | `faramir replay [--config FILE] [--source SOURCE_ID] [--status healed\|pending_review] [--allow-truncated]` | Replay quarantined payloads offline against the active selector version. |
+| `faramir memory list\|show [DOMAIN] [--config FILE]` | Inspect offline per-domain scraping memory playbooks (`memory/<domain>.md`), strategy health, and retired selectors. |
 | `faramir export --output PATH [--format jsonl\|csv] [--config FILE] [--source SOURCE_ID] [--since ISO8601] [--limit N]` | Export persisted mentions to JSONL or formula-safe CSV. |
 | `faramir migrate [--config FILE] [--database-url URL] [--migrations-dir DIR]` | Apply pending SQL migrations idempotently (SQLite or PostgreSQL). |
-| `faramir schedule [--config FILE] [--health-host HOST] [--health-port PORT] [--run-on-start]` | Run the unattended synchronous APScheduler loop alongside `/health`. |
+| `faramir schedule [--config FILE] [--health-host HOST] [--health-port PORT] [--run-on-start] [--auto-heal]` | Run the unattended synchronous APScheduler loop alongside `/health` (with optional `--auto-heal`). |
 | `faramir mcp [--config FILE]` | Start the read-only stdio MCP server for AI assistants. |
 | `faramir verify [--fixtures-dir DIR]` | Run 100% offline golden-fixture verification across all registered connectors (zero DB/network). |
 
@@ -145,7 +171,7 @@ docker compose up --build
 Verify container health:
 
 ```bash
-curl [http://127.0.0.1:8080/health](http://127.0.0.1:8080/health)
+curl http://127.0.0.1:8080/health
 ```
 
 Or run directly against a local PostgreSQL instance:
@@ -186,7 +212,7 @@ python -m venv .venv
 # Git Bash:           source .venv/Scripts/activate
 # Linux / macOS:      source .venv/bin/activate
 
-pip install -e ".[dev,tui]"
+pip install -e ".[dev]"
 ruff check .
 mypy src tests
 pytest -v
@@ -205,6 +231,23 @@ Adding a new connector requires zero changes to `pipeline/`, `harness/`, `healin
 
 ---
 
-## Compliance & License
+## Public Compliance
 
-Faramir is strictly a public-signal collector. It honors `robots.txt` directives, enforces per-domain rate limits, uses conditional HTTP headers (`ETag`/`Last-Modified`), and does not bypass authentication walls, paywalls, or anti-bot protections. See `LICENSE` for license terms.
+Faramir is strictly a public-signal collector. It honors `robots.txt` directives, enforces per-domain rate limits, uses conditional HTTP headers (`ETag`/`Last-Modified`), and does not bypass authentication walls, paywalls, or anti-bot protections.
+
+## Creator
+
+<p>
+  <a href="https://github.com/gnbaba">
+    <img src="https://github.com/gnbaba.png?size=160" width="76" align="left" alt="Gian Baba (@gnbaba)" />
+  </a>
+  Faramir is built by <a href="https://github.com/gnbaba">@gnbaba</a>: local-first scraping, AI, and developer tools, built in the open so anyone can follow along.
+</p>
+
+<br clear="left" />
+
+If Faramir is useful to you, a ⭐ on this repo helps others find it.
+
+## License
+
+[MIT](https://github.com/gnbaba/Faramir/blob/main/LICENSE) © Gian Baba
