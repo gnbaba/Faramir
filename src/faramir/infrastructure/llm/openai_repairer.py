@@ -389,10 +389,42 @@ def _format_extraction_schema_block(
     return "\n".join(sections) + "\n\n"
 
 
-def _format_site_playbook_block(site_playbook: str | None) -> str:
+_MAX_PLAYBOOK_PROMPT_BYTES = 2_048
+_PLAYBOOK_TRUNCATION_MARKER = "\n...[truncated]"
+_PLAYBOOK_WRAPPER_OVERHEAD_BYTES = len(b"<site_playbook>\n\n</site_playbook>\n\n")
+_DOM_PROMPT_DELIMITER_TAG_RE = re.compile(
+    r"<\s*(/?)\s*(untrusted_dom_snippet|site_playbook|"
+    r"system|developer|assistant|instructions)\b([^>]*)>",
+    re.IGNORECASE,
+)
+_DOM_PROMPT_DELIMITER_PREFIX_RE = re.compile(
+    r"<\s*(/?)\s*(untrusted_dom_snippet|site_playbook)\b",
+    re.IGNORECASE,
+)
+
+
+def _neutralize_dom_prompt_delimiters(dom_snippet: str) -> str:
+    """Escape prompt-fence delimiter tags inside untrusted DOM/JSON/XML snippets."""
+    escaped = _DOM_PROMPT_DELIMITER_TAG_RE.sub(r"&lt;\1\2\3&gt;", dom_snippet)
+    return _DOM_PROMPT_DELIMITER_PREFIX_RE.sub(r"&lt;\1\2", escaped)
+
+
+def _format_site_playbook_block(
+    site_playbook: str | None,
+    *,
+    max_bytes: int = _MAX_PLAYBOOK_PROMPT_BYTES,
+) -> str:
     if not site_playbook or not site_playbook.strip():
         return ""
-    return f"<site_playbook>\n{site_playbook.strip()}\n</site_playbook>\n\n"
+    escaped = site_playbook.strip().replace("<", "&lt;").replace(">", "&gt;")
+    inner_limit = max(0, max_bytes - _PLAYBOOK_WRAPPER_OVERHEAD_BYTES)
+    bounded, was_truncated = truncate_utf8(escaped, inner_limit)
+    if was_truncated:
+        marker_bytes = len(_PLAYBOOK_TRUNCATION_MARKER.encode("utf-8"))
+        budget = max(0, inner_limit - marker_bytes)
+        clipped, _ = truncate_utf8(escaped, budget)
+        bounded = f"{clipped}{_PLAYBOOK_TRUNCATION_MARKER}"
+    return f"<site_playbook>\n{bounded}\n</site_playbook>\n\n"
 
 
 def _build_user_prompt(
@@ -409,6 +441,7 @@ def _build_user_prompt(
     )
     schema_block = _format_extraction_schema_block(extraction_schema)
     playbook_block = _format_site_playbook_block(site_playbook)
+    neutralized_dom = _neutralize_dom_prompt_delimiters(safe_dom)
     return (
         f"Source ID: {report.source_id}\n"
         f"Attempt: {report.attempt_number}\n"
@@ -419,7 +452,7 @@ def _build_user_prompt(
         f"{schema_block}"
         f"{playbook_block}"
         f"Current Selector YAML:\n```yaml\n{current_yaml}```\n\n"
-        f"<untrusted_dom_snippet>\n{safe_dom}\n</untrusted_dom_snippet>"
+        f"<untrusted_dom_snippet>\n{neutralized_dom}\n</untrusted_dom_snippet>"
     )
 
 
@@ -438,6 +471,7 @@ def _build_draft_user_prompt(
         is_detail_mode=(detail_doc is not None),
     )
     playbook_block = _format_site_playbook_block(site_playbook)
+    neutralized_dom = _neutralize_dom_prompt_delimiters(safe_dom)
     if detail_doc is None or safe_detail_dom is None:
         return (
             f"Source URL: {doc.url}\n"
@@ -445,8 +479,9 @@ def _build_draft_user_prompt(
             f"{schema_block}"
             f"{playbook_block}"
             f"Template Selector YAML:\n```yaml\n{template_yaml}```\n\n"
-            f"<untrusted_dom_snippet>\n{safe_dom}\n</untrusted_dom_snippet>"
+            f"<untrusted_dom_snippet>\n{neutralized_dom}\n</untrusted_dom_snippet>"
         )
+    neutralized_detail_dom = _neutralize_dom_prompt_delimiters(safe_detail_dom)
     detail_instructions = (
         "Two-level detail crawl constraints:\n"
         "- Keep `detail_page.same_origin_only: true`, `detail_page.skip_known_urls: true`, "
@@ -461,8 +496,9 @@ def _build_draft_user_prompt(
         f"{playbook_block}"
         f"{detail_instructions}"
         f"Template Selector YAML:\n```yaml\n{template_yaml}```\n\n"
-        f"Listing DOM:\n<untrusted_dom_snippet>\n{safe_dom}\n</untrusted_dom_snippet>\n\n"
-        f"Sample Detail DOM:\n<untrusted_dom_snippet>\n{safe_detail_dom}\n</untrusted_dom_snippet>"
+        f"Listing DOM:\n<untrusted_dom_snippet>\n{neutralized_dom}\n</untrusted_dom_snippet>\n\n"
+        f"Sample Detail DOM:\n<untrusted_dom_snippet>\n{neutralized_detail_dom}\n"
+        "</untrusted_dom_snippet>"
     )
 
 
