@@ -267,6 +267,8 @@ def _make_fake_container(
     mention_repo: _FakeMentionRepo | None = None,
     healing_engine: Any = None,
     replayer: Any = None,
+    orchestrator: Any = None,
+    config_dir: Path | None = None,
 ) -> AppContainer:
     pool = _FakePool()
     http_client = httpx.Client()
@@ -277,16 +279,20 @@ def _make_fake_container(
     validator = DataContractValidator()
     fixture_runner = GoldenFixtureRunner(validator=validator)
     alert_sink = _NoopAlertSink()
-    orchestrator = PipelineOrchestrator(
-        run_repo=r_repo,
-        mention_repo=m_repo,
-        checkpoint_repo=c_repo,
-        quarantine_repo=q_repo,
-        contract_validator=validator,
-        normalizer=MentionNormalizer(),
-        deduplicator=TwoStageDeduplicator(m_repo),
-        tagger=RuleBasedTagger(),
-        alert_sink=alert_sink,
+    effective_orchestrator = (
+        orchestrator
+        if orchestrator is not None
+        else PipelineOrchestrator(
+            run_repo=r_repo,
+            mention_repo=m_repo,
+            checkpoint_repo=c_repo,
+            quarantine_repo=q_repo,
+            contract_validator=validator,
+            normalizer=MentionNormalizer(),
+            deduplicator=TwoStageDeduplicator(m_repo),
+            tagger=RuleBasedTagger(),
+            alert_sink=alert_sink,
+        )
     )
     return AppContainer(
         config=config,
@@ -305,10 +311,11 @@ def _make_fake_container(
         alert_sink=alert_sink,
         validator=validator,
         fixture_runner=fixture_runner,
-        orchestrator=orchestrator,
+        orchestrator=effective_orchestrator,
         healing_engine=healing_engine,
         replayer=replayer,
         llm_enabled=False,
+        config_dir=config_dir,
     )
 
 
@@ -344,7 +351,7 @@ def _make_batch(
     )
 
 
-def test_config_example_yaml_validates_all_four_connectors() -> None:
+def test_config_example_yaml_validates_all_four_connectors(tmp_path: Path) -> None:
     cfg = load_app_config(
         _REPO_ROOT / "config.example.yaml",
         environ={"DATABASE_URL": "postgresql://user:pass@localhost:5432/faramir"},
@@ -358,6 +365,18 @@ def test_config_example_yaml_validates_all_four_connectors() -> None:
     }
     assert cfg.schedule_interval_minutes == 360
     assert {rule.tag for rule in cfg.tag_rules} >= {"bug_report", "pricing", "competitor"}
+
+    hn_example = next(s for s in cfg.sources if s.connector_type == ConnectorType.HACKER_NEWS)
+    assert hn_example.extra_params.get("tags") == "(story,comment)"
+
+    starter_yaml = bootstrap_mod.build_initial_config_yaml(
+        connector_types=(ConnectorType.HACKER_NEWS,),
+        keywords=("postgres",),
+    )
+    starter_cfg_path = tmp_path / "starter.yaml"
+    starter_cfg_path.write_text(starter_yaml, encoding="utf-8")
+    starter_cfg = load_app_config(starter_cfg_path, environ={})
+    assert starter_cfg.sources[0].extra_params.get("tags") == "(story,comment)"
 
 
 def test_bootstrap_container_lifecycle_zero_llm_default_and_opt_in_llm(
@@ -1475,5 +1494,270 @@ def test_cross_cwd_global_workspace_relative_selector_path_replay_and_memory(
     mem_res = _RUNNER.invoke(cli_mod.app, ["--plain", "memory", "list"])
     assert mem_res.exit_code == 0, mem_res.output
     assert "sample.example.com" in mem_res.output
+
+
+def test_run_single_source_is_db_first_without_seeding_even_when_selector_path_missing(
+    tmp_path: Path,
+) -> None:
+    from faramir.interfaces.bootstrap import run_single_source
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        'database_url: "sqlite:///faramir.db"\n'
+        "sources:\n"
+        "  - source_id: demo-site\n"
+        "    connector_type: static_html\n"
+        '    base_url: "https://demo.example.com/changelog"\n'
+        "    selector_path: selectors/demo-site.yaml\n",
+        encoding="utf-8",
+    )
+    app_cfg = load_app_config(cfg_path, environ={})
+    source = app_cfg.sources[0]
+    human_rec = _static_selector_record("demo-site").model_copy(
+        update={"created_by": SelectorOrigin.HUMAN, "is_active": True}
+    )
+    selector_repo = _FakeSelectorRepo({"demo-site": human_rec})
+
+    captured: list[tuple[str, str]] = []
+
+    class _StubOrchestrator:
+        def run_source(
+            self,
+            *,
+            source: Any,
+            selector_version: str,
+            contract: Any,
+            **kwargs: Any,
+        ) -> ScrapeRun:
+            captured.append((source.source_id, selector_version))
+            assert contract.source_id == "demo-site"
+            return ScrapeRun(
+                run_id=uuid4(),
+                source_id=source.source_id,
+                connector_type=source.connector_type,
+                selector_version=selector_version,
+                started_at=_NOW,
+                finished_at=_NOW,
+                status=RunStatus.SUCCEEDED,
+                items_fetched=1,
+                items_upserted=1,
+            )
+
+    container = _make_fake_container(
+        app_cfg,
+        selector_repo=selector_repo,
+        orchestrator=_StubOrchestrator(),
+        config_dir=tmp_path,
+    )
+    run = run_single_source(container, source)
+    assert run.status == RunStatus.SUCCEEDED
+    assert selector_repo.seed_calls == []
+    assert captured == [("demo-site", format_selector_version(human_rec))]
+
+
+def test_resolve_or_seed_source_selector_fallback_warning_and_guardrails(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from faramir.domain.exceptions import SelectorConfigError
+    from faramir.interfaces.bootstrap import (
+        resolve_or_seed_source_selector,
+        run_single_source,
+        seed_source_selectors,
+    )
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        'database_url: "sqlite:///faramir.db"\n'
+        "sources:\n"
+        "  - source_id: demo-site\n"
+        "    connector_type: static_html\n"
+        '    base_url: "https://demo.example.com/changelog"\n'
+        "    selector_path: selectors/demo-site.yaml\n",
+        encoding="utf-8",
+    )
+    app_cfg = load_app_config(cfg_path, environ={})
+    source = app_cfg.sources[0]
+    active_rec = _static_selector_record("demo-site")
+
+    # 1. Missing disk file + active DB record -> warns with source_id, path, version and returns DB.
+    container_with_db = _make_fake_container(
+        app_cfg,
+        selector_repo=_FakeSelectorRepo({"demo-site": active_rec}),
+        config_dir=tmp_path,
+    )
+    with caplog.at_level("WARNING"):
+        resolved = resolve_or_seed_source_selector(container_with_db, source)
+    assert resolved == active_rec
+    assert "demo-site" in caplog.text
+    assert "demo-site.yaml" in caplog.text
+    assert format_selector_version(active_rec) in caplog.text
+
+    # 2. Missing disk file + NO active DB record -> raises SelectorConfigError.
+    container_empty = _make_fake_container(
+        app_cfg,
+        selector_repo=_FakeSelectorRepo({}),
+        config_dir=tmp_path,
+    )
+    with pytest.raises(SelectorConfigError):
+        seed_source_selectors(container_empty)
+    with pytest.raises(SelectorConfigError):
+        run_single_source(container_empty, source)
+
+    # 3. Directory path (selector_path: selectors/) -> raises SelectorConfigError even with DB row.
+    (tmp_path / "selectors").mkdir(parents=True, exist_ok=True)
+    dir_cfg_path = tmp_path / "dir_config.yaml"
+    dir_cfg_path.write_text(
+        'database_url: "sqlite:///faramir.db"\n'
+        "sources:\n"
+        "  - source_id: demo-site\n"
+        "    connector_type: static_html\n"
+        '    base_url: "https://demo.example.com/changelog"\n'
+        "    selector_path: selectors/\n",
+        encoding="utf-8",
+    )
+    dir_cfg = load_app_config(dir_cfg_path, environ={})
+    container_dir = _make_fake_container(
+        dir_cfg,
+        selector_repo=_FakeSelectorRepo({"demo-site": active_rec}),
+        config_dir=tmp_path,
+    )
+    with pytest.raises(SelectorConfigError):
+        resolve_or_seed_source_selector(container_dir, dir_cfg.sources[0])
+
+    # 4. Existing corrupt YAML on disk -> raises SelectorConfigError even with DB row.
+    (tmp_path / "selectors" / "demo-site.yaml").write_text(
+        ":::not_valid_yaml:\n  [",
+        encoding="utf-8",
+    )
+    with pytest.raises(SelectorConfigError):
+        resolve_or_seed_source_selector(container_with_db, source)
+
+
+def test_cli_heal_and_replay_missing_selector_path_scoped_seeding_and_clean_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        'database_url: "sqlite:///faramir.db"\n'
+        "sources:\n"
+        "  - source_id: demo-site\n"
+        "    connector_type: static_html\n"
+        '    base_url: "https://demo.example.com/changelog"\n'
+        "    selector_path: selectors/demo-site.yaml\n"
+        "  - source_id: broken-sibling\n"
+        "    connector_type: static_html\n"
+        '    base_url: "https://broken.example.com/news"\n'
+        "    selector_path: selectors/never-created.yaml\n",
+        encoding="utf-8",
+    )
+    active_rec = _static_selector_record("demo-site")
+    repaired_rec = active_rec.model_copy(update={"created_by": SelectorOrigin.SELF_HEAL_MEMORY})
+    pending_batch = _make_batch(source_id="demo-site", status=QuarantineStatus.PENDING_REVIEW)
+    healed_batch = _make_batch(source_id="demo-site", status=QuarantineStatus.HEALED)
+
+    class _StubHealingEngine:
+        def heal_batch(self, **kwargs: Any) -> HealOutcome:
+            return HealOutcome(status="healed_from_memory", activated_record=repaired_rec)
+
+    class _StubReplayer:
+        def replay_batch(self, **kwargs: Any) -> ReplayOutcome:
+            return ReplayOutcome(
+                replayed=True,
+                items_parsed=2,
+                items_upserted=2,
+                items_deduped=0,
+                items_dropped=0,
+            )
+
+    # 1. `faramir heal --source demo-site` succeeds despite missing file and broken sibling.
+    monkeypatch.setattr(
+        cli_mod,
+        "build_container",
+        lambda app_cfg, **kwargs: _make_fake_container(
+            app_cfg,
+            selector_repo=_FakeSelectorRepo({"demo-site": active_rec}),
+            quarantine_repo=_FakeQuarantineRepo([pending_batch]),
+            healing_engine=_StubHealingEngine(),
+            replayer=_StubReplayer(),
+            config_dir=tmp_path,
+        ),
+    )
+    heal_res = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "heal",
+            "--config",
+            str(cfg_path),
+            "--source",
+            "demo-site",
+            "--fixtures-dir",
+            str(_REPO_ROOT / "tests" / "fixtures"),
+            "--replay",
+        ],
+    )
+    assert heal_res.exit_code == 0, heal_res.output
+    assert "healed_from_memory" in heal_res.output
+
+    # 2. Unfiltered `faramir heal` with 0 pending batches exits 0 even with a broken sibling.
+    monkeypatch.setattr(
+        cli_mod,
+        "build_container",
+        lambda app_cfg, **kwargs: _make_fake_container(
+            app_cfg,
+            selector_repo=_FakeSelectorRepo({}),
+            quarantine_repo=_FakeQuarantineRepo([]),
+            healing_engine=_StubHealingEngine(),
+            replayer=_StubReplayer(),
+            config_dir=tmp_path,
+        ),
+    )
+    empty_res = _RUNNER.invoke(cli_mod.app, ["heal", "--config", str(cfg_path)])
+    assert empty_res.exit_code == 0, empty_res.output
+    assert "No pending quarantined batches found." in empty_res.output
+
+    # 3. Pending batch for brand-new source with missing selector_path & no DB row -> clean exit 1.
+    broken_batch = _make_batch(source_id="broken-sibling", status=QuarantineStatus.PENDING_REVIEW)
+    monkeypatch.setattr(
+        cli_mod,
+        "build_container",
+        lambda app_cfg, **kwargs: _make_fake_container(
+            app_cfg,
+            selector_repo=_FakeSelectorRepo({}),
+            quarantine_repo=_FakeQuarantineRepo([broken_batch]),
+            healing_engine=_StubHealingEngine(),
+            replayer=_StubReplayer(),
+            config_dir=tmp_path,
+        ),
+    )
+    fail_heal = _RUNNER.invoke(
+        cli_mod.app,
+        ["heal", "--config", str(cfg_path), "--source", "broken-sibling"],
+    )
+    assert fail_heal.exit_code == 1
+    assert fail_heal.exception is None or isinstance(fail_heal.exception, SystemExit)
+    assert "Heal failed:" in fail_heal.output
+    assert "Traceback" not in fail_heal.output
+
+    # 4. `faramir replay` succeeds with missing selector_path + active DB selector.
+    monkeypatch.setattr(
+        cli_mod,
+        "build_container",
+        lambda app_cfg, **kwargs: _make_fake_container(
+            app_cfg,
+            selector_repo=_FakeSelectorRepo({"demo-site": active_rec}),
+            quarantine_repo=_FakeQuarantineRepo([healed_batch]),
+            replayer=_StubReplayer(),
+            config_dir=tmp_path,
+        ),
+    )
+    replay_res = _RUNNER.invoke(
+        cli_mod.app,
+        ["replay", "--config", str(cfg_path), "--source", "demo-site"],
+    )
+    assert replay_res.exit_code == 0, replay_res.output
+    assert "replayed=True" in replay_res.output
+
 
 

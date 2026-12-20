@@ -9,6 +9,7 @@ import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -709,4 +710,80 @@ def test_scheduler_default_auto_heal_invokes_healing_engine_and_replays_batch() 
     assert replay_kwargs[0]["batch"].status == QuarantineStatus.HEALED
     assert replay_kwargs[0]["source"] == src
     assert replay_kwargs[0]["selector_version"] == rec_v2.version
+
+
+def test_scheduler_default_auto_heal_succeeds_when_selector_path_missing_on_disk(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    from faramir.healing.loop import HealOutcome
+    from faramir.healing.replay import ReplayOutcome
+    from faramir.interfaces.scheduler import _default_auto_heal_source
+
+    src = SourceConfig(
+        source_id="demo-site",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://reviews.example.com/directory",
+        selector_path="selectors/demo-site.yaml",
+    )
+    registry = build_default_registry()
+    spec_v1, yaml_v1 = load_selector_config(
+        registry.get_default_selector_path(ConnectorType.STATIC_HTML)
+    )
+    rec_v1 = SelectorVersionRecord.from_spec(
+        source_id=src.source_id,
+        spec=spec_v1,
+        spec_yaml=yaml_v1,
+        created_by=SelectorOrigin.GIT_SEED,
+        is_active=True,
+    )
+    batch = QuarantinedBatch(
+        batch_id=uuid4(),
+        run_id=uuid4(),
+        source_id=src.source_id,
+        selector_version=rec_v1.version,
+        item_count=0,
+        source_url="https://reviews.example.com/directory",
+        content_type="text/html",
+        raw_payload="<html><body></body></html>",
+        created_at=_NOW,
+    )
+
+    class _PendingQuarantineRepo(_NoopQuarantineRepo):
+        def list_pending(self, source_id: str | None = None) -> Sequence[QuarantinedBatch]:
+            return (batch,) if source_id in {None, src.source_id} else ()
+
+    class _FakeHealingEngine:
+        def heal_batch(self, **kwargs: Any) -> HealOutcome:
+            return HealOutcome(status="healed_from_memory", activated_record=rec_v1)
+
+    class _FakeReplayer:
+        def replay_batch(self, **kwargs: Any) -> ReplayOutcome:
+            return ReplayOutcome(
+                replayed=True,
+                items_parsed=1,
+                items_upserted=1,
+                items_deduped=0,
+                items_dropped=0,
+            )
+
+    selector_repo = _MutableSelectorRepo()
+    selector_repo.active[src.source_id] = rec_v1
+    base_container = _make_scheduler_container((src,), selector_repo=selector_repo)
+    container = replace(
+        base_container,
+        quarantine_repo=_PendingQuarantineRepo(),
+        healing_engine=_FakeHealingEngine(),  # type: ignore[arg-type]
+        replayer=_FakeReplayer(),  # type: ignore[arg-type]
+        config_dir=tmp_path,
+    )
+    try:
+        outcome = _default_auto_heal_source(container, src)
+    finally:
+        container.close()
+
+    assert outcome is not None
+    assert outcome.status == "healed_from_memory"
+
 

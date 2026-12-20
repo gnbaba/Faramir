@@ -2640,6 +2640,102 @@ def test_tui_add_source_modal_crawl_details_forwarding_staleness_and_80x24(tmp_p
     asyncio.run(_run())
 
 
+def test_tui_heal_worker_succeeds_with_missing_selector_path_and_broken_sibling(
+    tmp_path: Path,
+) -> None:
+    from faramir.connectors.registry import build_default_registry
+    from faramir.domain.enums import SelectorOrigin
+    from faramir.domain.selectors import SelectorVersionRecord
+    from faramir.infrastructure.config import load_selector_config
+    from faramir.infrastructure.db.sqlite import SqliteSelectorRepository
+
+    db_path = tmp_path / "faramir.db"
+    db_url = f"sqlite:///{db_path.as_posix()}"
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        f'database_url: "{db_url}"\n'
+        "schedule_interval_minutes: 360\n"
+        'user_agent: "FaramirTest/0.1"\n'
+        "sources:\n"
+        "  - source_id: demo-site\n"
+        "    connector_type: static_html\n"
+        '    base_url: "https://demo.example.com/changelog"\n'
+        "    selector_path: selectors/demo-site.yaml\n"
+        "  - source_id: broken-sibling\n"
+        "    connector_type: static_html\n"
+        '    base_url: "https://broken.example.com/news"\n'
+        "    selector_path: selectors/never-created.yaml\n",
+        encoding="utf-8",
+    )
+    app_config = load_app_config(config_path, environ={})
+    registry = build_default_registry()
+    spec, spec_yaml = load_selector_config(
+        registry.get_default_selector_path(ConnectorType.STATIC_HTML)
+    )
+
+    with SqliteDatabase(db_url) as db:
+        ensure_migrations_applied(db)
+        sel_repo = SqliteSelectorRepository(db)
+        saved_sel = sel_repo.seed_from_yaml(
+            SelectorVersionRecord.from_spec(
+                source_id="demo-site",
+                spec=spec,
+                spec_yaml=spec_yaml,
+                created_by=SelectorOrigin.GIT_SEED,
+            )
+        )
+        run_id = uuid4()
+        SqliteRunRepository(db).create_run(
+            ScrapeRun(
+                run_id=run_id,
+                source_id="demo-site",
+                connector_type=ConnectorType.STATIC_HTML,
+                selector_version=saved_sel.version,
+                started_at=_NOW,
+                finished_at=_NOW,
+                status=RunStatus.QUARANTINED,
+                items_fetched=0,
+                items_upserted=0,
+            )
+        )
+        SqliteQuarantineRepository(db).save_batch(
+            QuarantinedBatch(
+                batch_id=uuid4(),
+                run_id=run_id,
+                source_id="demo-site",
+                selector_version=saved_sel.version,
+                status=QuarantineStatus.PENDING_REVIEW,
+                item_count=0,
+                source_url="https://demo.example.com/changelog",
+                content_type="text/html; charset=utf-8",
+                raw_payload="<html><body><article>Demo</article></body></html>",
+                dom_snippet="<html><body><article>Demo</article></body></html>",
+                created_at=_NOW,
+            )
+        )
+
+    async def _run() -> None:
+        tui_app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            environ={},
+        )
+        async with tui_app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("4")
+            await pilot.pause()
+            await pilot.press("h")
+            await tui_app.workers.wait_for_complete()
+            await pilot.pause()
+
+            joined = " ".join(tui_app.recent_notifications)
+            assert "SelectorConfigError" not in joined
+            assert "FARAMIR_LLM_BASE_URL" in joined
+
+    asyncio.run(_run())
+
+
+
 
 
 

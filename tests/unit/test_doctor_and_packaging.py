@@ -401,3 +401,171 @@ def test_doctor_cp1252_rendering_and_cli_json_output(tmp_path: Path) -> None:
     assert data["version"] == "0.2.0"
     assert data["ok"] is True
     assert len(data["checks"]) == 6
+
+
+def test_doctor_missing_selector_path_db_fallback_warn_and_space_path_readonly(
+    tmp_path: Path,
+) -> None:
+    from faramir.connectors.registry import build_default_registry
+    from faramir.domain.enums import ConnectorType, SelectorOrigin
+    from faramir.domain.selectors import SelectorVersionRecord
+    from faramir.infrastructure.config import load_selector_config
+    from faramir.infrastructure.db.sqlite import SqliteSelectorRepository
+
+    ws = tmp_path / "my workspace"
+    ws.mkdir(parents=True)
+    cfg = _write_minimal_config(
+        ws / "config.yaml",
+        extra_source_yaml=(
+            "  - source_id: demo-site\n"
+            "    connector_type: static_html\n"
+            "    base_url: https://demo.example.com/changelog\n"
+            "    selector_path: selectors/demo-site.yaml\n"
+        ),
+    )
+    db_path = ws / "faramir.db"
+    registry = build_default_registry()
+    spec, spec_yaml = load_selector_config(
+        registry.get_default_selector_path(ConnectorType.STATIC_HTML)
+    )
+    with SqliteDatabase(f"sqlite:///{db_path.as_posix()}") as db:
+        run_sqlite_migrations(db, _SQLITE_MIGRATIONS)
+        SqliteSelectorRepository(db).seed_from_yaml(
+            SelectorVersionRecord.from_spec(
+                source_id="demo-site",
+                spec=spec,
+                spec_yaml=spec_yaml,
+                created_by=SelectorOrigin.GIT_SEED,
+            )
+        )
+
+    before_bytes = db_path.read_bytes()
+    before_mtime_ns = db_path.stat().st_mtime_ns
+    env = {"FARAMIR_MIGRATIONS_DIR": str(_SQLITE_MIGRATIONS), "FARAMIR_NO_DOTENV": "1"}
+
+    report = run_doctor(config=cfg, offline=True, environ=env)
+    assert not report.has_failures
+    spec_check = _check_by_name(report, "source_specs")
+    assert spec_check.status == "warn"
+    assert "demo-site" in spec_check.summary
+    assert spec_check.remediation is not None
+    assert "active DB selector" in spec_check.remediation
+    assert db_path.read_bytes() == before_bytes
+    assert db_path.stat().st_mtime_ns == before_mtime_ns
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        ["doctor", "--config", str(cfg), "--offline", "--json"],
+        env=env,
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.stdout)
+    assert payload["ok"] is True
+    cli_spec = next(c for c in payload["checks"] if c["name"] == "source_specs")
+    assert cli_spec["status"] == "warn"
+
+
+def test_doctor_selector_path_guardrails_missing_no_db_dir_corrupt_and_pg_offline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import psycopg
+
+    from faramir.connectors.registry import build_default_registry
+    from faramir.domain.enums import ConnectorType, SelectorOrigin
+    from faramir.domain.selectors import SelectorVersionRecord
+    from faramir.infrastructure.config import load_app_config, load_selector_config
+    from faramir.infrastructure.db.sqlite import SqliteSelectorRepository
+
+    env = {"FARAMIR_MIGRATIONS_DIR": str(_SQLITE_MIGRATIONS), "FARAMIR_NO_DOTENV": "1"}
+
+    # 1. Missing selector_path + no DB file -> fail & creates zero .db files.
+    ws_new = tmp_path / "brand_new"
+    ws_new.mkdir()
+    new_cfg = _write_minimal_config(
+        ws_new / "config.yaml",
+        extra_source_yaml=(
+            "  - source_id: typo-site\n"
+            "    connector_type: static_html\n"
+            "    base_url: https://typo.example.com/\n"
+            "    selector_path: selectors/typo.yaml\n"
+        ),
+    )
+    report_new = run_doctor(config=new_cfg, offline=True, environ=env)
+    assert report_new.has_failures
+    assert _check_by_name(report_new, "source_specs").status == "fail"
+    assert not (ws_new / "faramir.db").exists()
+
+    # 2. Seed DB active selector, then test directory selector_path & corrupt YAML -> both fail.
+    ws_guard = tmp_path / "guardrails"
+    ws_guard.mkdir()
+    sel_dir = ws_guard / "selectors"
+    sel_dir.mkdir()
+    db_path = ws_guard / "faramir.db"
+    registry = build_default_registry()
+    spec, spec_yaml = load_selector_config(
+        registry.get_default_selector_path(ConnectorType.STATIC_HTML)
+    )
+    with SqliteDatabase(f"sqlite:///{db_path.as_posix()}") as db:
+        run_sqlite_migrations(db, _SQLITE_MIGRATIONS)
+        SqliteSelectorRepository(db).seed_from_yaml(
+            SelectorVersionRecord.from_spec(
+                source_id="demo-site",
+                spec=spec,
+                spec_yaml=spec_yaml,
+                created_by=SelectorOrigin.GIT_SEED,
+            )
+        )
+
+    dir_cfg = _write_minimal_config(
+        ws_guard / "dir_config.yaml",
+        extra_source_yaml=(
+            "  - source_id: demo-site\n"
+            "    connector_type: static_html\n"
+            "    base_url: https://demo.example.com/\n"
+            "    selector_path: selectors/\n"
+        ),
+    )
+    report_dir = run_doctor(config=dir_cfg, offline=True, environ=env)
+    assert _check_by_name(report_dir, "source_specs").status == "fail"
+
+    (sel_dir / "corrupt.yaml").write_text(":::bad_yaml:\n  [", encoding="utf-8")
+    corrupt_cfg = _write_minimal_config(
+        ws_guard / "corrupt_config.yaml",
+        extra_source_yaml=(
+            "  - source_id: demo-site\n"
+            "    connector_type: static_html\n"
+            "    base_url: https://demo.example.com/\n"
+            "    selector_path: selectors/corrupt.yaml\n"
+        ),
+    )
+    report_corrupt = run_doctor(config=corrupt_cfg, offline=True, environ=env)
+    assert _check_by_name(report_corrupt, "source_specs").status == "fail"
+
+    # 3. PostgreSQL + offline=True -> zero psycopg.connect call attempted.
+    pg_cfg_path = _write_minimal_config(
+        tmp_path / "pg_config.yaml",
+        database_url="postgresql://user:pass@db.example.invalid:5432/faramir",
+        extra_source_yaml=(
+            "  - source_id: pg-site\n"
+            "    connector_type: static_html\n"
+            "    base_url: https://pg.example.com/\n"
+            "    selector_path: selectors/missing.yaml\n"
+        ),
+    )
+
+    def _forbid_pg_connect(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("psycopg.connect must not be called when offline=True")
+
+    monkeypatch.setattr(psycopg, "connect", _forbid_pg_connect)
+    pg_app_cfg = load_app_config(pg_cfg_path, environ={})
+    assert doctor_mod._load_active_db_selector_source_ids(pg_app_cfg, offline=True) == set()
+    pg_check = doctor_mod._check_source_specs(
+        pg_app_cfg,
+        pg_cfg_path,
+        registry,
+        offline=True,
+    )
+    assert pg_check.status == "fail"
+
