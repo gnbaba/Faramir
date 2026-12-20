@@ -196,3 +196,15 @@ def test_opengraph_strictly_gated_as_fallback_when_structured_data_matches() -> 
         (ExtractionPreset.ARTICLE, "Article")
     ]
 
+
+def test_include_opengraph_false_skips_opengraph_fallback() -> None:
+    og_only_html = (
+        '<html><head><meta property="og:type" content="article"></head><body></body></html>'
+    )
+    assert detect_page_presets(og_only_html, include_opengraph=False) == ()
+    res_default = detect_page_presets(og_only_html, include_opengraph=True)
+    assert len(res_default) == 1
+    assert res_default[0].label == "Article / Changelog"
+    assert res_default[0].preset == ExtractionPreset.ARTICLE
+
+

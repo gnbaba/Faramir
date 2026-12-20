@@ -73,6 +73,7 @@ from faramir.interfaces.tui.compile_modal import CompileStudioModal
 from faramir.interfaces.tui.modals import (
     AddSourceModal,
     ConfirmRemoveModal,
+    DiscoveryServiceLike,
     ExportMentionsModal,
     LlmSettingsModal,
     ModelPickerModal,
@@ -202,6 +203,7 @@ class _FakeDiscoveryService:
         preset: ExtractionPreset = ExtractionPreset.MENTION,
         fields: Sequence[ExtractionFieldSpec] = (),
         allow_browser_fallback: bool = False,
+        crawl_details: bool = False,
     ) -> DiscoveryPreview:
         self.calls.append(
             {
@@ -212,13 +214,14 @@ class _FakeDiscoveryService:
                 "preset": preset,
                 "fields": tuple(fields),
                 "allow_browser_fallback": allow_browser_fallback,
+                "crawl_details": crawl_details,
             }
         )
         return self._preview
 
 
 class _FakeDiscoveryContext:
-    def __init__(self, service: _FakeDiscoveryService) -> None:
+    def __init__(self, service: DiscoveryServiceLike) -> None:
         self.service = service
         self.closed = False
 
@@ -2077,8 +2080,16 @@ def test_tui_add_source_modal_ephemeral_preset_suggestions_reset_and_80x24(tmp_p
             preset: ExtractionPreset = ExtractionPreset.MENTION,
             fields: Sequence[ExtractionFieldSpec] = (),
             allow_browser_fallback: bool = False,
+            crawl_details: bool = False,
         ) -> DiscoveryPreview:
-            self.calls.append({"url": url, "preset": preset, "fields": tuple(fields)})
+            self.calls.append(
+                {
+                    "url": url,
+                    "preset": preset,
+                    "fields": tuple(fields),
+                    "crawl_details": crawl_details,
+                }
+            )
             outcome = self._items.pop(0)
             if isinstance(outcome, Exception):
                 raise outcome
@@ -2087,7 +2098,7 @@ def test_tui_add_source_modal_ephemeral_preset_suggestions_reset_and_80x24(tmp_p
     seq_service = _SequenceDiscoveryService(outcomes)
 
     def _seq_factory(**kwargs: Any) -> _FakeDiscoveryContext:
-        return _FakeDiscoveryContext(seq_service)  # type: ignore[arg-type]
+        return _FakeDiscoveryContext(seq_service)
 
     async def _run() -> None:
         app = FaramirTuiApp(
@@ -2326,6 +2337,7 @@ def test_tui_add_source_modal_blocks_stale_drafted_selector_drift(tmp_path: Path
             preset: ExtractionPreset = ExtractionPreset.MENTION,
             fields: Sequence[ExtractionFieldSpec] = (),
             allow_browser_fallback: bool = False,
+            crawl_details: bool = False,
         ) -> DiscoveryPreview:
             return outcomes.pop(0)
 
@@ -2335,9 +2347,7 @@ def test_tui_add_source_modal_blocks_stale_drafted_selector_drift(tmp_path: Path
         app = FaramirTuiApp(
             config_path=config_path,
             config=app_config,
-            discovery_factory=lambda **kw: _FakeDiscoveryContext(
-                drift_service  # type: ignore[arg-type]
-            ),
+            discovery_factory=lambda **kw: _FakeDiscoveryContext(drift_service),
             environ={},
         )
         async with app.run_test(size=(130, 40), notifications=True) as pilot:
@@ -2414,6 +2424,175 @@ def test_tui_add_source_modal_blocks_stale_drafted_selector_drift(tmp_path: Path
             assert "Press Probe to re-preview or Save." in str(status.content)
 
     asyncio.run(_run())
+
+
+def test_tui_add_source_modal_crawl_details_forwarding_staleness_and_80x24(tmp_path: Path) -> None:
+    config_path, app_config, _ = _write_sqlite_config(tmp_path)
+    product_suggestion = PresetSuggestion(
+        label="Product Catalog",
+        preset=ExtractionPreset.PRODUCT,
+        detected_type="Product",
+    )
+    drafted_yaml = (
+        'version: "1.0.0"\nconnector_type: static_html\ntier: 2\nengine: parsel_html\n'
+        'item_selector: "css:div.product"\nfields:\n  canonical_url:\n'
+        '    expr: ["css:a::attr(href)"]\n    required: true\n'
+    )
+    detail_drafted_yaml = (
+        'version: "1.0.0"\nconnector_type: static_html\ntier: 2\nengine: parsel_html\n'
+        'item_selector: "css:div.product_main"\n'
+        'detail_page:\n  link_selector: "css:article.pod a::attr(href)"\n'
+        'fields:\n  title:\n    expr: ["css:h1::text"]\n'
+    )
+    preview_single = DiscoveryPreview(
+        source_id="books-shop",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://books.example.com/",
+        sample_mentions=(),
+        contract_passed=True,
+        contract_violations=(),
+        custom_selector_yaml=drafted_yaml,
+        needs_manual_selectors=False,
+        preset=ExtractionPreset.PRODUCT,
+        suggested_presets=(product_suggestion,),
+    )
+    preview_detail = DiscoveryPreview(
+        source_id="books-shop",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://books.example.com/",
+        sample_mentions=(),
+        contract_passed=True,
+        contract_violations=(),
+        custom_selector_yaml=detail_drafted_yaml,
+        needs_manual_selectors=False,
+        preset=ExtractionPreset.PRODUCT,
+        suggested_presets=(product_suggestion,),
+    )
+
+    class _DetailToggleService:
+        def __init__(self, items: list[DiscoveryPreview]) -> None:
+            self._items = items
+            self.calls: list[dict[str, Any]] = []
+
+        def discover(
+            self,
+            url: str,
+            *,
+            source_id: str | None = None,
+            existing_source_ids: Collection[str] = (),
+            keywords: Sequence[str] = (),
+            preset: ExtractionPreset = ExtractionPreset.MENTION,
+            fields: Sequence[ExtractionFieldSpec] = (),
+            allow_browser_fallback: bool = False,
+            crawl_details: bool = False,
+        ) -> DiscoveryPreview:
+            self.calls.append({"url": url, "crawl_details": crawl_details})
+            return self._items.pop(0)
+
+    toggle_service = _DetailToggleService([preview_single, preview_detail])
+
+    async def _run() -> None:
+        # 1) Forwarding crawl_details=False -> toggle -> staleness -> re-probe crawl_details=True
+        app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            discovery_factory=lambda **kw: _FakeDiscoveryContext(toggle_service),
+            environ={},
+        )
+        async with app.run_test(size=(130, 40), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("a")
+            await pilot.pause()
+            assert isinstance(app.screen, AddSourceModal)
+
+            crawl_cb = app.screen.query_one("#add-crawl-details", Checkbox)
+            save_btn = app.screen.query_one("#btn-save", Button)
+            status = app.screen.query_one("#add-status", Static)
+            assert crawl_cb.value is False
+
+            app.screen.query_one("#add-url-input", Input).value = "https://books.example.com/"
+            await pilot.click("#btn-probe")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert len(toggle_service.calls) == 1
+            assert toggle_service.calls[0]["crawl_details"] is False
+            assert save_btn.disabled is False
+
+            # Toggling #add-crawl-details marks drafted selector stale and disables Save
+            crawl_cb.value = True
+            await pilot.pause()
+            assert save_btn.disabled is True
+            assert (
+                "Detail crawl option changed after selector drafting." in str(status.content)
+            )
+
+            # Toggling back restores Save
+            crawl_cb.value = False
+            await pilot.pause()
+            assert save_btn.disabled is False
+
+            # Toggle back to True and re-Probe -> forwards crawl_details=True and enables Save
+            crawl_cb.value = True
+            await pilot.pause(0.25)
+            await pilot.click("#btn-probe")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert len(toggle_service.calls) == 2
+            assert toggle_service.calls[1]["crawl_details"] is True
+            assert save_btn.disabled is False
+
+        # 2) 80x24 layout regression test with #add-options-row, custom fields, and suggestions
+        compact_service = _FakeDiscoveryService(preview_detail)
+        compact_app = FaramirTuiApp(
+            config_path=config_path,
+            config=app_config,
+            discovery_factory=lambda **kw: _FakeDiscoveryContext(compact_service),
+            environ={},
+        )
+        async with compact_app.run_test(size=(80, 24), notifications=True) as pilot:
+            await pilot.pause()
+            await pilot.press("a")
+            await pilot.pause()
+            assert isinstance(compact_app.screen, AddSourceModal)
+
+            compact_app.screen.query_one("#add-url-input", Input).value = (
+                "https://books.example.com/"
+            )
+            await pilot.click("#btn-probe")
+            await compact_app.workers.wait_for_complete()
+            await pilot.pause()
+
+            compact_preset: Select[str] = compact_app.screen.query_one(
+                "#add-preset-select", Select
+            )
+            compact_preset.value = ExtractionPreset.CUSTOM.value
+            await pilot.pause()
+
+            assert compact_app.screen.query_one("#add-custom-fields-input", Input).display is True
+            assert compact_app.screen.query_one("#add-save-preset-input", Input).display is True
+            assert compact_app.screen.query_one("#add-suggestion-select", Select).display is True
+
+            for btn_id in ("#btn-probe", "#btn-save", "#btn-cancel"):
+                btn = compact_app.screen.query_one(btn_id, Button)
+                assert btn.region.width > 0
+                assert btn.region.height > 0
+                assert btn.region.y >= 0
+                assert btn.region.bottom <= 24
+
+            options_row = compact_app.screen.query_one("#add-options-row")
+            browser_cb = compact_app.screen.query_one("#add-allow-browser", Checkbox)
+            crawl_cb_compact = compact_app.screen.query_one("#add-crawl-details", Checkbox)
+            assert options_row.region.height == 1
+            assert browser_cb.region.height == 1
+            assert crawl_cb_compact.region.height == 1
+            assert browser_cb.region.y == crawl_cb_compact.region.y
+            assert browser_cb.region.right <= crawl_cb_compact.region.x
+            assert crawl_cb_compact.region.right <= options_row.region.right
+
+    asyncio.run(_run())
+
 
 
 

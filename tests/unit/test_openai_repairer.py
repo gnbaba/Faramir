@@ -1028,3 +1028,122 @@ def test_list_llm_models_shapes_gemini_prefix_cap_and_error_redaction() -> None:
         assert "raw secret echo" not in res_err.message
 
 
+def test_draft_static_html_selectors_dual_dom_budget_and_detail_page_normalization() -> None:
+    from datetime import UTC, datetime
+
+    from faramir.domain.selectors import DetailPageSpec
+    from faramir.healing.loop import validate_repair_boundaries
+
+    now = datetime(2026, 12, 20, 4, 0, tzinfo=UTC)
+    captured_prompts: list[str] = []
+
+    messy_detail_yaml = (
+        "version: '1.0.0'\n"
+        "connector_type: static_html\n"
+        "engine: parsel_html\n"
+        "tier: 2\n"
+        "item_selector: 'div.product_main'\n"
+        "detail_page:\n"
+        "  link_selector: 'article.pod h3 a:attr(href)'\n"
+        "  max_detail_pages: 20\n"
+        "  same_origin_only: true\n"
+        "  skip_known_urls: true\n"
+        "fields:\n"
+        "  title:\n"
+        "    expr:\n"
+        "      - 'h1:text()'\n"
+        "extra_fields:\n"
+        "  price: '.price_color:text()'\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_prompts.append(body["messages"][1]["content"])
+        return _chat_response(
+            json.dumps({"proposed_yaml": messy_detail_yaml, "rationale": "Drafted 2-level"})
+        )
+
+    listing_html = (
+        "<html><body><main>"
+        + "".join(
+            f"<article class='pod'><h3><a href='/item/{i}'>Item {i} "
+            + ("x" * 200)
+            + "</a></h3></article>"
+            for i in range(60)
+        )
+        + "</main></body></html>"
+    )
+    detail_html = (
+        "<html><body><div class='product_main'><h1>Book</h1><p class='price_color'>$10</p>"
+        + "".join(f"<p>Detail paragraph {i} " + ("y" * 200) + "</p>" for i in range(80))
+        + "</div></body></html>"
+    )
+    listing_doc = RawDocument(
+        url="https://shop.example.com/",
+        status_code=200,
+        content_type="text/html",
+        body=listing_html,
+        fetched_at=now,
+    )
+    detail_doc = RawDocument(
+        url="https://shop.example.com/item/1",
+        status_code=200,
+        content_type="text/html",
+        body=detail_html,
+        fetched_at=now,
+    )
+    template_spec = _current_spec().model_copy(
+        update={
+            "detail_page": DetailPageSpec(
+                link_selector="css:a::attr(href)",
+                max_detail_pages=20,
+                same_origin_only=True,
+                skip_known_urls=True,
+            )
+        }
+    )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        repairer = OpenAICompatibleRepairer(
+            base_url="https://api.example.com/v1",
+            model="gpt-4o-mini",
+            client=client,
+        )
+        proposal = repairer.draft_static_html_selectors(
+            listing_doc,
+            template_spec,
+            extraction_schema=PRESET_SCHEMAS[ExtractionPreset.PRODUCT],
+            detail_doc=detail_doc,
+        )
+
+    assert proposal is not None
+    prompt = captured_prompts[0]
+    assert "Listing Page URL: https://shop.example.com/" in prompt
+    assert "Sample Detail Page URL: https://shop.example.com/item/1" in prompt
+
+    snippets: list[str] = []
+    pos = 0
+    open_tag = "<untrusted_dom_snippet>\n"
+    close_tag = "\n</untrusted_dom_snippet>"
+    while True:
+        start = prompt.find(open_tag, pos)
+        if start == -1:
+            break
+        start += len(open_tag)
+        end = prompt.index(close_tag, start)
+        snippets.append(prompt[start:end])
+        pos = end + len(close_tag)
+
+    assert len(snippets) == 2
+    listing_bytes = len(snippets[0].encode("utf-8"))
+    detail_bytes = len(snippets[1].encode("utf-8"))
+    assert listing_bytes <= 6_144
+    assert detail_bytes <= 10_240
+    assert listing_bytes + detail_bytes <= 16_384
+
+    assert proposal.proposed_spec.detail_page is not None
+    assert proposal.proposed_spec.detail_page.link_selector == "css:article.pod h3 a::attr(href)"
+    assert validate_repair_boundaries(template_spec, proposal.proposed_spec) is None
+
+
+

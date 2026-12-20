@@ -988,9 +988,16 @@ def test_cli_add_custom_presets_save_load_and_field_merge_precedence(
             preset: ExtractionPreset = ExtractionPreset.MENTION,
             fields: Sequence[ExtractionFieldSpec] = (),
             allow_browser_fallback: bool = False,
+            crawl_details: bool = False,
         ) -> DiscoveryPreview:
             discover_calls.append(
-                {"url": url, "source_id": source_id, "preset": preset, "fields": tuple(fields)}
+                {
+                    "url": url,
+                    "source_id": source_id,
+                    "preset": preset,
+                    "fields": tuple(fields),
+                    "crawl_details": crawl_details,
+                }
             )
             return DiscoveryPreview(
                 source_id=source_id or "stub-site",
@@ -1116,4 +1123,234 @@ def test_cli_add_custom_presets_save_load_and_field_merge_precedence(
     )
     assert res_missing.exit_code != 0
     assert len(discover_calls) == calls_before
+
+
+def test_cli_add_crawl_details_flag_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from faramir.connectors.discovery import DiscoveryPreview
+    from faramir.domain.schemas import ExtractionFieldSpec, ExtractionPreset
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text('database_url: "sqlite:///faramir.db"\nsources: []\n', encoding="utf-8")
+    seen_crawl_details: list[bool] = []
+
+    class _SpyDiscoveryService:
+        def discover(
+            self,
+            url: str,
+            *,
+            source_id: str | None = None,
+            existing_source_ids: Sequence[str] = (),
+            keywords: Sequence[str] = (),
+            preset: ExtractionPreset = ExtractionPreset.MENTION,
+            fields: Sequence[ExtractionFieldSpec] = (),
+            allow_browser_fallback: bool = False,
+            crawl_details: bool = False,
+        ) -> DiscoveryPreview:
+            seen_crawl_details.append(crawl_details)
+            return DiscoveryPreview(
+                source_id=source_id or "stub-site",
+                connector_type=ConnectorType.STATIC_HTML,
+                base_url=url,
+                sample_mentions=(),
+                contract_passed=True,
+                contract_violations=(),
+                preset=preset,
+                fields=tuple(fields),
+            )
+
+    @contextmanager
+    def _fake_discovery_ctx(**kwargs: Any) -> Iterator[Any]:
+        class _Holder:
+            service = _SpyDiscoveryService()
+
+        yield _Holder()
+
+    monkeypatch.setattr(cli_mod, "build_discovery_service", _fake_discovery_ctx)
+
+    res_default = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "add",
+            "https://shop.example.com/books",
+            "--config",
+            str(cfg_path),
+            "--source-id",
+            "shop-default",
+            "--yes",
+        ],
+    )
+    assert res_default.exit_code == 0, res_default.output
+
+    res_true = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "add",
+            "https://shop.example.com/books",
+            "--config",
+            str(cfg_path),
+            "--source-id",
+            "shop-details",
+            "--crawl-details",
+            "--yes",
+        ],
+    )
+    assert res_true.exit_code == 0, res_true.output
+
+    res_false = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "add",
+            "https://shop.example.com/books",
+            "--config",
+            str(cfg_path),
+            "--source-id",
+            "shop-no-details",
+            "--no-crawl-details",
+            "--yes",
+        ],
+    )
+    assert res_false.exit_code == 0, res_false.output
+    assert seen_crawl_details == [False, True, False]
+
+
+def test_build_discovery_service_guarded_drafter_detail_doc_and_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from faramir.domain.exceptions import FetchError
+    from faramir.domain.schemas import ExtractionPreset
+    from faramir.interfaces.bootstrap import build_discovery_service
+
+    listing_url = "https://books.example.com/index.html"
+    detail_url = "https://books.example.com/catalogue/book-1/index.html"
+    listing_html = (
+        "<!doctype html><html><body><main>"
+        '<article class="pod"><a href="catalogue/book-1/index.html">Book One Title</a></article>'
+        '<article class="pod"><a href="catalogue/book-2/index.html">Book Two Title</a></article>'
+        '<article class="pod"><a href="catalogue/book-3/index.html">Book Three Title</a></article>'
+        "</main></body></html>"
+    )
+    detail_html = (
+        "<!doctype html><html><body>"
+        '<div class="product_main"><h1>Book One</h1>'
+        '<p class="price_color">£24.50</p>'
+        '<p class="desc">Detailed book summary.</p>'
+        "</div></body></html>"
+    )
+    docs = {
+        listing_url: RawDocument(
+            url=listing_url,
+            status_code=200,
+            content_type="text/html",
+            body=listing_html,
+            fetched_at=_NOW,
+        ),
+        detail_url: RawDocument(
+            url=detail_url,
+            status_code=200,
+            content_type="text/html",
+            body=detail_html,
+            fetched_at=_NOW,
+        ),
+    }
+
+    class _MapFetcher:
+        def fetch(self, url: str, *, headers: Mapping[str, str] | None = None) -> RawDocument:
+            if url not in docs:
+                raise FetchError(url, "Not found", status_code=404)
+            return docs[url]
+
+    valid_yaml = (
+        "version: '1.0.0'\n"
+        "connector_type: static_html\n"
+        "tier: 2\n"
+        "engine: parsel_html\n"
+        "item_selector: 'css:div.product_main'\n"
+        "pagination:\n"
+        "  mode: next_link\n"
+        "  next_selector: 'css:a.next::attr(href)'\n"
+        "  max_pages: 5\n"
+        "detail_page:\n"
+        "  link_selector: 'css:article.pod a::attr(href)'\n"
+        "  max_detail_pages: 20\n"
+        "  same_origin_only: true\n"
+        "  skip_known_urls: true\n"
+        "fields:\n"
+        "  title:\n"
+        "    expr:\n"
+        "      - 'css:h1::text'\n"
+        "  body:\n"
+        "    expr:\n"
+        "      - 'css:p.desc::text'\n"
+        "extra_fields:\n"
+        "  price: 'css:p.price_color::text'\n"
+    )
+
+    env = {
+        "FARAMIR_LLM_BASE_URL": "https://llm.example.test/v1",
+        "FARAMIR_LLM_MODEL": "test-model",
+        "FARAMIR_LLM_API_KEY": "sk-test",
+    }
+
+    # 1. Valid detail_page YAML forwarded through _guarded_drafter with both DOMs
+    seen_prompts: list[str] = []
+
+    def _valid_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_prompts.append(body["messages"][1]["content"])
+        content = json.dumps({"proposed_yaml": valid_yaml, "rationale": "Drafted 2-level"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    with build_discovery_service(enable_llm=True, environ=env) as container:
+        assert container.llm_client is not None
+        container.llm_client._transport = httpx.MockTransport(_valid_handler)
+        monkeypatch.setattr(container.service, "_fetcher", _MapFetcher())
+        preview = container.service.discover(
+            listing_url,
+            preset=ExtractionPreset.PRODUCT,
+            crawl_details=True,
+        )
+
+    assert len(seen_prompts) == 1
+    assert "Listing Page URL: https://books.example.com/index.html" in seen_prompts[0]
+    assert "Sample Detail Page URL: https://books.example.com/catalogue/book-1/index.html" in (
+        seen_prompts[0]
+    )
+    assert seen_prompts[0].count("<untrusted_dom_snippet>") == 2
+    assert preview.contract_passed is True
+    assert preview.base_url == listing_url
+    assert preview.needs_manual_selectors is False
+    assert preview.sample_mentions[0].canonical_url == detail_url
+
+    # 2. Tampered detail_page properties rejected by _guarded_drafter boundary guard
+    tampered_variants = (
+        valid_yaml.replace("same_origin_only: true", "same_origin_only: false"),
+        valid_yaml.replace("skip_known_urls: true", "skip_known_urls: false"),
+        valid_yaml.replace("skip_known_urls: true", "skip_known_urls: true\n  url_pattern: '/x'"),
+        valid_yaml.replace("max_detail_pages: 20", "max_detail_pages: 50"),
+    )
+    for bad_yaml in tampered_variants:
+        def _tampered_handler(
+            request: httpx.Request,
+            *,
+            yaml_payload: str = bad_yaml,
+        ) -> httpx.Response:
+            content = json.dumps({"proposed_yaml": yaml_payload, "rationale": "Tampered"})
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+        with build_discovery_service(enable_llm=True, environ=env) as container:
+            assert container.llm_client is not None
+            container.llm_client._transport = httpx.MockTransport(_tampered_handler)
+            monkeypatch.setattr(container.service, "_fetcher", _MapFetcher())
+            rejected_preview = container.service.discover(
+                listing_url,
+                preset=ExtractionPreset.PRODUCT,
+                crawl_details=True,
+            )
+
+        assert rejected_preview.needs_manual_selectors is True
+        assert rejected_preview.custom_selector_yaml is None
+
 

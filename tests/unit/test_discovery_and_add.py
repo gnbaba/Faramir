@@ -1411,4 +1411,318 @@ def test_discovery_populates_suggested_presets_for_static_html_only() -> None:
     assert alt_preview.suggested_presets == ()
 
 
+def test_discovery_ignores_cross_origin_alternate_feed_and_crawl_details_bypasses_stage4() -> None:
+    # 1. Cross-origin <link rel="alternate"> must not hijack discovery
+    events_url = "https://www.python.org/events/"
+    events_html = (
+        "<!doctype html><html><head>"
+        '<link rel="alternate" type="application/rss+xml" href="https://peps.python.org/peps.rss">'
+        "</head><body><main><p>Upcoming events</p></main></body></html>"
+    )
+    service, fetcher = _build_service(
+        {
+            events_url: _doc(events_url, events_html),
+            "https://peps.python.org/peps.rss": _doc(
+                "https://peps.python.org/peps.rss",
+                _SAMPLE_RSS_XML,
+                content_type="application/rss+xml",
+            ),
+        }
+    )
+    preview = service.discover(events_url)
+    assert preview.connector_type == ConnectorType.STATIC_HTML
+    assert "https://peps.python.org/peps.rss" not in fetcher.requested_urls
+
+    # 2. crawl_details=True bypasses Stage 4 same-origin alternate feed
+    catalog_url = "https://shop.example.com/books"
+    detail_url = "https://shop.example.com/books/item-1"
+    catalog_html = (
+        "<!doctype html><html><head>"
+        '<link rel="alternate" type="application/rss+xml" href="/feed.xml">'
+        "</head><body><main>"
+        '<a href="/books/item-1">Book One Detail</a>'
+        '<a href="/books/item-2">Book Two Detail</a>'
+        '<a href="/books/item-3">Book Three Detail</a>'
+        "</main></body></html>"
+    )
+    feed_url = "https://shop.example.com/feed.xml"
+    detail_service, detail_fetcher = _build_service(
+        {
+            catalog_url: _doc(catalog_url, catalog_html),
+            feed_url: _doc(feed_url, _SAMPLE_RSS_XML, content_type="application/rss+xml"),
+            detail_url: _doc(detail_url, "<html><body><h1>Book One</h1></body></html>"),
+        }
+    )
+    detail_preview = detail_service.discover(catalog_url, crawl_details=True)
+    assert detail_preview.connector_type == ConnectorType.STATIC_HTML
+    assert feed_url not in detail_fetcher.requested_urls
+
+
+def test_discovery_passive_detail_schema_sampling_and_error_degradation() -> None:
+    listing_url = "https://books.example.com/index.html"
+    detail_1 = "https://books.example.com/catalogue/book-1/index.html"
+    detail_2 = "https://books.example.com/catalogue/book-2/index.html"
+    listing_html = (
+        "<!doctype html><html><body><main>"
+        '<a href="catalogue/book-1/index.html">Book One Title</a>'
+        '<a href="catalogue/book-2/index.html">Book Two Title</a>'
+        '<a href="catalogue/book-3/index.html">Book Three Title</a>'
+        "</main></body></html>"
+    )
+    detail_html = (
+        "<!doctype html><html><head>"
+        '<script type="application/ld+json">{"@type": "Product", "name": "Book One"}</script>'
+        "</head><body><h1>Book One</h1></body></html>"
+    )
+
+    # 1. Listing without JSON-LD samples 1 detail page and populates Product Catalog + hint
+    service, fetcher = _build_service(
+        {
+            listing_url: _doc(listing_url, listing_html),
+            detail_1: _doc(detail_1, detail_html),
+        },
+        selector_drafter=None,
+    )
+    preview = service.discover(listing_url, crawl_details=False)
+    assert preview.connector_type == ConnectorType.STATIC_HTML
+    assert [s.label for s in preview.suggested_presets] == ["Product Catalog"]
+    assert any("--crawl-details" in note and detail_1 in note for note in preview.notes)
+    assert fetcher.requested_urls.count(detail_1) == 1
+
+    # 2. Sample fetch PolicyBlockedError / FetchError degrades gracefully; JobCancelledError bubbles
+    degraded_service, _ = _build_service(
+        {
+            listing_url: _doc(listing_url, listing_html),
+            detail_1: PolicyBlockedError(detail_1, "Blocked"),
+            detail_2: FetchError(detail_2, "Server error", status_code=500),
+        },
+        selector_drafter=None,
+    )
+    degraded_preview = degraded_service.discover(listing_url, crawl_details=False)
+    assert degraded_preview.connector_type == ConnectorType.STATIC_HTML
+    assert degraded_preview.suggested_presets == ()
+
+    cancel_service, _ = _build_service(
+        {
+            listing_url: _doc(listing_url, listing_html),
+            detail_1: JobCancelledError("cancelled"),
+        },
+        selector_drafter=None,
+    )
+    with pytest.raises(JobCancelledError):
+        cancel_service.discover(listing_url, crawl_details=False)
+
+
+def test_discovery_active_crawl_details_dual_dom_drafting_and_validation() -> None:
+    listing_url = "https://books.example.com/index.html"
+    detail_1 = "https://books.example.com/catalogue/book-1/index.html"
+    listing_html = (
+        "<!doctype html><html><body><main>"
+        '<article class="pod"><a href="catalogue/book-1/index.html">Book One Title</a></article>'
+        '<article class="pod"><a href="catalogue/book-2/index.html">Book Two Title</a></article>'
+        '<article class="pod"><a href="catalogue/book-3/index.html">Book Three Title</a></article>'
+        "</main></body></html>"
+    )
+    detail_html = (
+        "<!doctype html><html><body>"
+        '<div class="product_main"><h1>Book One</h1>'
+        '<p class="price_color">£19.99</p>'
+        '<p class="desc">Full book description on detail page.</p>'
+        "</div></body></html>"
+    )
+    valid_detail_yaml = (
+        "version: '1.0.0'\n"
+        "connector_type: static_html\n"
+        "tier: 2\n"
+        "engine: parsel_html\n"
+        "item_selector: 'css:div.product_main'\n"
+        "detail_page:\n"
+        "  link_selector: 'css:article.pod a::attr(href)'\n"
+        "  max_detail_pages: 20\n"
+        "  same_origin_only: true\n"
+        "  skip_known_urls: true\n"
+        "fields:\n"
+        "  title:\n"
+        "    expr:\n"
+        "      - 'css:h1::text'\n"
+        "  body:\n"
+        "    expr:\n"
+        "      - 'css:p.desc::text'\n"
+        "extra_fields:\n"
+        "  price: 'css:p.price_color::text'\n"
+    )
+
+    seen_calls: list[tuple[SelectorConfig, RawDocument | None]] = []
+
+    def _detail_drafter(
+        doc: RawDocument,
+        template_spec: SelectorConfig,
+        extraction_schema: ExtractionSchema | None = None,
+        site_playbook: str | None = None,
+        *,
+        detail_doc: RawDocument | None = None,
+    ) -> tuple[SelectorConfig, str]:
+        seen_calls.append((template_spec, detail_doc))
+        return parse_selector_yaml(valid_detail_yaml), valid_detail_yaml
+
+    service, fetcher = _build_service(
+        {
+            listing_url: _doc(listing_url, listing_html),
+            detail_1: _doc(detail_1, detail_html),
+        },
+        selector_drafter=_detail_drafter,
+    )
+    preview = service.discover(
+        listing_url,
+        preset=ExtractionPreset.PRODUCT,
+        crawl_details=True,
+    )
+    assert len(seen_calls) == 1
+    assert seen_calls[0][0].detail_page is not None
+    assert seen_calls[0][1] is not None
+    assert seen_calls[0][1].url == detail_1
+    # Reused sample_detail_doc with 0 extra HTTP fetches
+    assert fetcher.requested_urls.count(detail_1) == 1
+    assert preview.base_url == listing_url
+    assert preview.contract_passed is True
+    assert preview.needs_manual_selectors is False
+    assert len(preview.sample_mentions) == 1
+    assert preview.sample_mentions[0].canonical_url == detail_1
+    assert preview.sample_mentions[0].extra_fields["price"] == pytest.approx(19.99)
+    assert any("Detail crawl preview: matched 3 detail link(s)" in n for n in preview.notes)
+
+    # Zero-match link_selector fails honestly
+    zero_match_yaml = valid_detail_yaml.replace("article.pod a", "article.nonexistent a")
+
+    def _zero_match_drafter(
+        doc: RawDocument,
+        template_spec: SelectorConfig,
+        extraction_schema: ExtractionSchema | None = None,
+        site_playbook: str | None = None,
+        *,
+        detail_doc: RawDocument | None = None,
+    ) -> tuple[SelectorConfig, str]:
+        return parse_selector_yaml(zero_match_yaml), zero_match_yaml
+
+    bad_service, _ = _build_service(
+        {
+            listing_url: _doc(listing_url, listing_html),
+            detail_1: _doc(detail_1, detail_html),
+        },
+        selector_drafter=_zero_match_drafter,
+    )
+    bad_preview = bad_service.discover(
+        listing_url,
+        preset=ExtractionPreset.PRODUCT,
+        crawl_details=True,
+    )
+    assert bad_preview.contract_passed is False
+    assert bad_preview.needs_manual_selectors is True
+    assert bad_preview.custom_selector_yaml is None
+    assert any("matched 0 links" in note for note in bad_preview.notes)
+
+
+def test_discovery_skips_malformed_alternate_feed_urls_without_crashing() -> None:
+    page_url = "https://example.com/articles"
+    valid_feed = "https://example.com/feed.xml"
+
+    malformed_only_html = (
+        "<!doctype html><html><head>"
+        '<link rel="alternate" type="application/rss+xml" href="https://example.com:99999/feed.xml">'
+        '<link rel="alternate" type="application/rss+xml" href="http://[bad/feed.xml">'
+        "</head><body><main><p>Static fallback body</p></main></body></html>"
+    )
+    malformed_service, malformed_fetcher = _build_service(
+        {page_url: _doc(page_url, malformed_only_html)}
+    )
+    malformed_preview = malformed_service.discover(page_url)
+    assert malformed_preview.connector_type == ConnectorType.STATIC_HTML
+    assert malformed_fetcher.requested_urls == [page_url, "https://example.com/posts.json"]
+
+    mixed_html = (
+        "<!doctype html><html><head>"
+        '<link rel="alternate" type="application/rss+xml" href="https://example.com:99999/feed.xml">'
+        '<link rel="alternate" type="application/rss+xml" href="http://[bad/feed.xml">'
+        '<link rel="alternate" type="application/rss+xml" href="/feed.xml">'
+        "</head><body><main><p>Articles</p></main></body></html>"
+    )
+    mixed_service, mixed_fetcher = _build_service(
+        {
+            page_url: _doc(page_url, mixed_html),
+            valid_feed: _doc(valid_feed, _SAMPLE_RSS_XML, content_type="application/rss+xml"),
+        }
+    )
+    mixed_preview = mixed_service.discover(page_url)
+    assert mixed_preview.connector_type == ConnectorType.RSS_ATOM
+    assert mixed_preview.base_url == valid_feed
+    assert mixed_fetcher.requested_urls == [page_url, "https://example.com/posts.json", valid_feed]
+
+
+def test_discovery_prefers_detail_structured_schema_over_listing_og_and_guards_sibling_feeds() -> (
+    None
+):
+    # 1. Listing boilerplate og:type=article must NOT mask JSON-LD Product on sample detail page
+    listing_url = "https://books.example.com/catalog"
+    detail_1 = "https://books.example.com/catalog/item-1"
+    listing_html = (
+        "<!doctype html><html><head>"
+        '<meta property="og:type" content="article">'
+        "</head><body><main>"
+        '<a href="/catalog/item-1">Book One Detail</a>'
+        '<a href="/catalog/item-2">Book Two Detail</a>'
+        '<a href="/catalog/item-3">Book Three Detail</a>'
+        "</main></body></html>"
+    )
+    detail_html = (
+        "<!doctype html><html><head>"
+        '<script type="application/ld+json">{"@type": "Product", "name": "Book One"}</script>'
+        "</head><body><h1>Book One</h1></body></html>"
+    )
+    service, fetcher = _build_service(
+        {
+            listing_url: _doc(listing_url, listing_html),
+            detail_1: _doc(detail_1, detail_html),
+        },
+        selector_drafter=None,
+    )
+    preview = service.discover(listing_url, crawl_details=False)
+    assert preview.connector_type == ConnectorType.STATIC_HTML
+    assert [(s.label, s.detected_type) for s in preview.suggested_presets] == [
+        ("Product Catalog", "Product")
+    ]
+    assert any("--crawl-details" in note and detail_1 in note for note in preview.notes)
+    assert detail_1 in fetcher.requested_urls
+
+    # 2. Sibling-section alternate feed (/events/ -> /jobs/feed/rss/) is skipped,
+    #    whereas /jobs/ -> /jobs/feed/rss/ is accepted.
+    events_url = "https://www.python.org/events/"
+    jobs_url = "https://www.python.org/jobs/"
+    jobs_feed_url = "https://www.python.org/jobs/feed/rss/"
+    shared_html = (
+        "<!doctype html><html><head>"
+        '<link rel="alternate" type="application/rss+xml" href="/jobs/feed/rss/">'
+        "</head><body><main><p>Python section</p></main></body></html>"
+    )
+    section_service, section_fetcher = _build_service(
+        {
+            events_url: _doc(events_url, shared_html),
+            jobs_url: _doc(jobs_url, shared_html),
+            jobs_feed_url: _doc(
+                jobs_feed_url, _SAMPLE_RSS_XML, content_type="application/rss+xml"
+            ),
+        }
+    )
+    events_preview = section_service.discover(events_url)
+    assert events_preview.connector_type == ConnectorType.STATIC_HTML
+    assert jobs_feed_url not in section_fetcher.requested_urls
+
+    jobs_preview = section_service.discover(jobs_url)
+    assert jobs_preview.connector_type == ConnectorType.RSS_ATOM
+    assert jobs_preview.base_url == jobs_feed_url
+    assert jobs_feed_url in section_fetcher.requested_urls
+
+
+
+
+
 
