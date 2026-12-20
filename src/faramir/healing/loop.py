@@ -13,7 +13,11 @@ from faramir.domain.enums import AlertSeverity, ParserEngine, QuarantineStatus, 
 from faramir.domain.exceptions import LlmPermanentError, LlmTransientError
 from faramir.domain.healing import FailureReport, LlmDiagnostic, QuarantinedBatch, truncate_utf8
 from faramir.domain.html_cleaner import clean_html_for_llm
-from faramir.domain.memory import format_playbook_for_llm, normalize_domain_key
+from faramir.domain.memory import (
+    format_playbook_for_llm,
+    normalize_domain_key,
+    sanitize_memory_token,
+)
 from faramir.domain.models import RawDocument, SourceConfig
 from faramir.domain.schemas import ExtractionSchema, resolve_extraction_schema
 from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord, compute_spec_hash
@@ -163,6 +167,20 @@ def _feedback_violation(attempt: int, rule_name: str, detail: str) -> ContractVi
     return ContractViolation(rule_name=rule_name, message=message, severity=AlertSeverity.WARNING)
 
 
+def _format_rejected_selector_hint(candidate_spec: SelectorConfig) -> str:
+    item_sel = sanitize_memory_token(candidate_spec.item_selector, max_len=100) or ""
+    detail_sel = (
+        sanitize_memory_token(candidate_spec.detail_page.link_selector, max_len=100)
+        if candidate_spec.detail_page is not None
+        else None
+    )
+    if detail_sel:
+        return f"Rejected item_selector={item_sel!r}, detail_link_selector={detail_sel!r}"
+    if item_sel:
+        return f"Rejected item_selector={item_sel!r}"
+    return "Rejected candidate selector"
+
+
 def _build_report(
     batch: QuarantinedBatch,
     attempt: int,
@@ -268,6 +286,12 @@ class SelfHealingEngine:
                 requires_js=None,
                 verified_preset=source.preset.value,
                 verified_item_selector=activated_spec.item_selector,
+                verified_detail_link_selector=(
+                    activated_spec.detail_page.link_selector
+                    if activated_spec.detail_page is not None
+                    else None
+                ),
+                verified_pagination_mode=activated_spec.pagination.mode.value,
                 verified_extra_fields=tuple(sorted(activated_spec.extra_fields.keys())),
                 last_verified_at=verified_at,
                 last_status="healed_from_memory",
@@ -377,6 +401,12 @@ class SelfHealingEngine:
                     requires_js=None,
                     verified_preset=source.preset.value,
                     verified_item_selector=candidate_spec.item_selector,
+                    verified_detail_link_selector=(
+                        candidate_spec.detail_page.link_selector
+                        if candidate_spec.detail_page is not None
+                        else None
+                    ),
+                    verified_pagination_mode=candidate_spec.pagination.mode.value,
                     verified_extra_fields=tuple(sorted(candidate_spec.extra_fields.keys())),
                     last_verified_at=verified_at,
                     last_status="healed_by_llm",
@@ -385,6 +415,7 @@ class SelfHealingEngine:
                     status="healed_by_llm", activated_record=saved, attempts_used=attempt
                 )
 
+            rejected_hint = _format_rejected_selector_hint(candidate_spec)
             if q_ok:
                 if best_draft is None or len(verify_errors) < best_draft[0]:
                     best_draft = (len(verify_errors), candidate_spec, proposed_yaml, verify_errors)
@@ -392,13 +423,14 @@ class SelfHealingEngine:
                     break
                 details = "; ".join(verify_errors) or "Golden fixture verification failed"
                 msg = (
-                    "Legacy golden fixtures failed; keep previous selectors alongside new ones "
-                    f"(CSS comma union or field expr fallbacks): {details}"
+                    f"{rejected_hint}; legacy golden fixtures failed — keep previous selectors "
+                    f"alongside new ones (CSS comma union or field expr fallbacks): {details}"
                 )
                 prior_feedback.append(_feedback_violation(attempt, "golden_fixture_failed", msg))
                 continue
 
-            msg = "; ".join(verify_errors) or "Candidate failed quarantine contract"
+            details = "; ".join(verify_errors) or "Candidate failed quarantine contract"
+            msg = f"{rejected_hint}; {details}"
             prior_feedback.append(_feedback_violation(attempt, "quarantine_contract_failed", msg))
 
         if best_draft is not None:
@@ -471,6 +503,8 @@ class SelfHealingEngine:
         requires_js: bool | None = None,
         verified_preset: str | None = None,
         verified_item_selector: str | None = None,
+        verified_detail_link_selector: str | None = None,
+        verified_pagination_mode: str | None = None,
         verified_extra_fields: Sequence[str] | None = None,
         last_verified_at: datetime | None = None,
         last_status: str | None = None,
@@ -486,6 +520,8 @@ class SelfHealingEngine:
                 requires_js=requires_js,
                 verified_preset=verified_preset,
                 verified_item_selector=verified_item_selector,
+                verified_detail_link_selector=verified_detail_link_selector,
+                verified_pagination_mode=verified_pagination_mode,
                 verified_extra_fields=verified_extra_fields,
                 last_verified_at=last_verified_at,
                 last_status=last_status,

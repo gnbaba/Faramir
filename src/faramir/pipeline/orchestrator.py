@@ -16,7 +16,7 @@ from faramir.domain.html_cleaner import (
     detect_js_rendered_shell,
     extract_llm_dom_snippet,
 )
-from faramir.domain.memory import normalize_domain_key
+from faramir.domain.memory import normalize_domain_key, sanitize_reason_code
 from faramir.domain.schemas import resolve_extraction_schema
 from faramir.domain.selectors import SelectorConfig
 from faramir.pipeline.normalizer import canonicalize_url
@@ -70,6 +70,22 @@ def _prepare_quarantine_payloads(
         return cleaned, False, snippet, is_js_shell
     payload, trunc = dh.truncate_utf8(cleaned, pol.max_raw_payload_bytes)
     return payload, trunc, snippet, is_js_shell
+
+
+def _derive_drift_reason_code(
+    is_js_shell: bool,
+    doc: dm.RawDocument | None,
+    violations: Sequence[dc.ContractViolation],
+) -> str:
+    if is_js_shell:
+        return "js_rendered_shell"
+    if doc is not None and doc.crawl_stage == "listing_no_links":
+        return "listing_no_links"
+    for violation in violations:
+        code = sanitize_reason_code(violation.rule_name)
+        if code is not None:
+            return code
+    return "contract_violation"
 
 
 def _filter_by_checkpoint(
@@ -162,7 +178,15 @@ class PipelineOrchestrator:
         )
         if not report.passed:
             return self._quarantine(
-                run, source, selector_version, contract, report, doc, raw, not_mod
+                run,
+                source,
+                selector_config,
+                selector_version,
+                contract,
+                report,
+                doc,
+                raw,
+                not_mod,
             )
         norm = self._normalizer.normalize(_filter_by_checkpoint(raw, cp), source)
         matched = [m for m in norm.mentions if matches_source_keywords(m, source)]
@@ -184,6 +208,12 @@ class PipelineOrchestrator:
                 requires_js=used_browser,
                 verified_preset=source.preset.value,
                 verified_item_selector=selector_config.item_selector,
+                verified_detail_link_selector=(
+                    selector_config.detail_page.link_selector
+                    if selector_config.detail_page is not None
+                    else None
+                ),
+                verified_pagination_mode=selector_config.pagination.mode.value,
                 verified_extra_fields=tuple(sorted(selector_config.extra_fields.keys())),
                 last_verified_at=finished.finished_at,
                 last_status="succeeded",
@@ -261,9 +291,16 @@ class PipelineOrchestrator:
         ))
 
     def _quarantine(
-        self, run: dm.ScrapeRun, source: dm.SourceConfig, selector_version: str,
-        contract: dc.DataContract, report: dc.ContractReport, doc: dm.RawDocument | None,
-        all_raw: Sequence[dm.RawMention], not_mod: int,
+        self,
+        run: dm.ScrapeRun,
+        source: dm.SourceConfig,
+        selector_config: SelectorConfig,
+        selector_version: str,
+        contract: dc.DataContract,
+        report: dc.ContractReport,
+        doc: dm.RawDocument | None,
+        all_raw: Sequence[dm.RawMention],
+        not_mod: int,
     ) -> dm.ScrapeRun:
         pol = contract.quarantine_policy
         payload, trunc, snippet, is_js_shell = _prepare_quarantine_payloads(doc, pol)
@@ -277,11 +314,6 @@ class PipelineOrchestrator:
                     severity=de.AlertSeverity.WARNING,
                 ),
             )
-            self._record_memory_facts(
-                doc.url if doc is not None else source.base_url,
-                requires_js=True,
-                last_status="js_shell",
-            )
         samples = tuple(rm.model_dump(mode="json") for rm in all_raw[: pol.sample_size])
         batch = dh.QuarantinedBatch(
             batch_id=uuid4(), run_id=run.run_id, source_id=source.source_id,
@@ -293,13 +325,30 @@ class PipelineOrchestrator:
         )
         self._quarantine_repo.save_batch(batch)
         summary = "; ".join(v.message for v in violations).strip() or "Contract failed"
+        finished_at = self._clock()
         finished = run.model_copy(update={
-            "status": de.RunStatus.QUARANTINED, "finished_at": self._clock(),
+            "status": de.RunStatus.QUARANTINED, "finished_at": finished_at,
             "items_fetched": len(all_raw), "http_not_modified": not_mod,
             "null_rates": dict(report.null_rates), "contract_passed": False,
             "error_message": summary,
         })
         self._run_repo.finish_run(finished)
+        reason_code = _derive_drift_reason_code(is_js_shell, doc, report.violations)
+        self._record_memory_drift(
+            doc.url if doc is not None else source.base_url,
+            failed_item_selector=selector_config.item_selector,
+            failed_detail_link_selector=(
+                selector_config.detail_page.link_selector
+                if selector_config.detail_page is not None
+                else None
+            ),
+            pagination_mode=selector_config.pagination.mode.value,
+            preset=source.preset.value,
+            failure_reason=reason_code,
+            observed_at=finished_at,
+            requires_js=True if is_js_shell else None,
+            last_status="js_shell" if is_js_shell else "quarantined",
+        )
         self._emit_alert(
             source.source_id, de.AlertSeverity.CRITICAL, f"Quarantined: {source.source_id}",
             summary, run.run_id, {"batch_id": str(batch.batch_id)},
@@ -336,6 +385,8 @@ class PipelineOrchestrator:
         requires_js: bool | None = None,
         verified_preset: str | None = None,
         verified_item_selector: str | None = None,
+        verified_detail_link_selector: str | None = None,
+        verified_pagination_mode: str | None = None,
         verified_extra_fields: Sequence[str] | None = None,
         last_verified_at: datetime | None = None,
         last_status: str | None = None,
@@ -351,12 +402,47 @@ class PipelineOrchestrator:
                 requires_js=requires_js,
                 verified_preset=verified_preset,
                 verified_item_selector=verified_item_selector,
+                verified_detail_link_selector=verified_detail_link_selector,
+                verified_pagination_mode=verified_pagination_mode,
                 verified_extra_fields=verified_extra_fields,
                 last_verified_at=last_verified_at,
                 last_status=last_status,
             )
         except Exception as exc:
             _LOGGER.warning("Failed to record site memory for %s: %s", domain, exc)
+
+    def _record_memory_drift(
+        self,
+        url: str | None,
+        *,
+        failed_item_selector: str | None = None,
+        failed_detail_link_selector: str | None = None,
+        pagination_mode: str | None = None,
+        preset: str | None = None,
+        failure_reason: str | None = None,
+        observed_at: datetime | None = None,
+        requires_js: bool | None = None,
+        last_status: str = "quarantined",
+    ) -> None:
+        if self._memory_store is None or not url:
+            return
+        domain = normalize_domain_key(url)
+        if domain is None:
+            return
+        try:
+            self._memory_store.record_drift(
+                domain,
+                failed_item_selector=failed_item_selector,
+                failed_detail_link_selector=failed_detail_link_selector,
+                pagination_mode=pagination_mode,
+                preset=preset,
+                failure_reason=failure_reason,
+                observed_at=observed_at,
+                requires_js=requires_js,
+                last_status=last_status,
+            )
+        except Exception as exc:
+            _LOGGER.warning("Failed to record site memory drift for %s: %s", domain, exc)
 
     def _emit_alert(
         self, source_id: str, severity: de.AlertSeverity, title: str, message: str,
