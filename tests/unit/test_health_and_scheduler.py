@@ -505,3 +505,208 @@ def test_run_single_source_reads_fresh_active_selector_each_tick() -> None:
         container.close()
 
     assert recorded_versions == [rec_v1.version, rec_v2.version]
+
+
+def _quarantined_run(source: SourceConfig) -> ScrapeRun:
+    return ScrapeRun(
+        run_id=uuid4(),
+        source_id=source.source_id,
+        connector_type=source.connector_type,
+        selector_version="1.0.0+12345678",
+        status=RunStatus.QUARANTINED,
+        started_at=_NOW,
+        finished_at=_NOW,
+        contract_passed=False,
+        error_message="Zero items parsed",
+    )
+
+
+def test_scheduler_auto_heal_disabled_by_default_and_runaway_guard_keys_on_spec_hash() -> None:
+    from faramir.healing.loop import HealOutcome
+
+    src = SourceConfig(
+        source_id="src-drift",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://reviews.example.com/directory",
+    )
+    registry = build_default_registry()
+    spec_v1, yaml_v1 = load_selector_config(
+        registry.get_default_selector_path(ConnectorType.STATIC_HTML)
+    )
+    yaml_v2 = yaml_v1.replace('version: "1.0.0"', 'version: "2.0.0"')
+    spec_v2 = spec_v1.model_copy(update={"version": "2.0.0"})
+
+    rec_v1 = SelectorVersionRecord.from_spec(
+        source_id=src.source_id,
+        spec=spec_v1,
+        spec_yaml=yaml_v1,
+        created_by=SelectorOrigin.GIT_SEED,
+        is_active=True,
+    )
+    rec_v2 = SelectorVersionRecord.from_spec(
+        source_id=src.source_id,
+        spec=spec_v2,
+        spec_yaml=yaml_v2,
+        created_by=SelectorOrigin.SELF_HEAL_LLM,
+        is_active=True,
+    )
+
+    selector_repo = _MutableSelectorRepo()
+    selector_repo.active[src.source_id] = rec_v1
+    container = _make_scheduler_container((src,), selector_repo=selector_repo)
+
+    try:
+        # 1. auto_heal=False NEVER invokes heal_runner on quarantined runs
+        heal_calls_disabled: list[str] = []
+
+        def _disabled_heal(_c: AppContainer, s: SourceConfig) -> HealOutcome:
+            heal_calls_disabled.append(s.source_id)
+            return HealOutcome(status="unhealed")
+
+        sched_off = SourceScheduler(
+            container,
+            source_runner=lambda _c, s: _quarantined_run(s),
+            auto_heal=False,
+            heal_runner=_disabled_heal,
+        )
+        sched_off._run_job(src)
+        assert heal_calls_disabled == []
+
+        # 2. auto_heal=True with unhealed outcome sets runaway guard for current spec_hash
+        outcomes = iter(
+            [
+                HealOutcome(status="unhealed", attempts_used=3),
+                HealOutcome(status="healed_by_llm", activated_record=rec_v2, attempts_used=1),
+                HealOutcome(status="unhealed", attempts_used=3),
+            ]
+        )
+        heal_calls: list[str] = []
+
+        def _scripted_heal(_c: AppContainer, s: SourceConfig) -> HealOutcome | None:
+            heal_calls.append(s.source_id)
+            return next(outcomes)
+
+        sched_on = SourceScheduler(
+            container,
+            source_runner=lambda _c, s: _quarantined_run(s),
+            auto_heal=True,
+            heal_runner=_scripted_heal,
+        )
+        # First tick on rec_v1 -> attempts heal, gets unhealed -> records rec_v1.spec_hash
+        sched_on._run_job(src)
+        assert len(heal_calls) == 1
+        # Second tick on SAME rec_v1.spec_hash -> SKIPPED by runaway-token guard!
+        sched_on._run_job(src)
+        assert len(heal_calls) == 1
+
+        # Active selector changes to rec_v2 -> guard allows healing and clears on success
+        selector_repo.save_version(rec_v2, activate=True)
+        sched_on._run_job(src)
+        assert len(heal_calls) == 2
+
+        # Because previous heal succeeded, guard was cleared -> future drift on rec_v2 heals again
+        sched_on._run_job(src)
+        assert len(heal_calls) == 3
+        # Next tick on rec_v2 after unhealed -> skipped again
+        sched_on._run_job(src)
+        assert len(heal_calls) == 3
+    finally:
+        container.close()
+
+
+def test_scheduler_default_auto_heal_invokes_healing_engine_and_replays_batch() -> None:
+    from dataclasses import replace
+
+    from faramir.healing.loop import HealOutcome
+    from faramir.healing.replay import ReplayOutcome
+
+    src = SourceConfig(
+        source_id="src-replay",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://reviews.example.com/directory",
+    )
+    registry = build_default_registry()
+    spec_v1, yaml_v1 = load_selector_config(
+        registry.get_default_selector_path(ConnectorType.STATIC_HTML)
+    )
+    yaml_v2 = yaml_v1.replace('version: "1.0.0"', 'version: "1.2.0"')
+    spec_v2 = spec_v1.model_copy(update={"version": "1.2.0"})
+    rec_v1 = SelectorVersionRecord.from_spec(
+        source_id=src.source_id,
+        spec=spec_v1,
+        spec_yaml=yaml_v1,
+        created_by=SelectorOrigin.GIT_SEED,
+        is_active=True,
+    )
+    rec_v2 = SelectorVersionRecord.from_spec(
+        source_id=src.source_id,
+        spec=spec_v2,
+        spec_yaml=yaml_v2,
+        created_by=SelectorOrigin.SELF_HEAL_LLM,
+        is_active=True,
+    )
+    batch = QuarantinedBatch(
+        batch_id=uuid4(),
+        run_id=uuid4(),
+        source_id=src.source_id,
+        selector_version=rec_v1.version,
+        item_count=0,
+        source_url="https://reviews.example.com/directory",
+        content_type="text/html",
+        raw_payload="<html><body></body></html>",
+        created_at=_NOW,
+    )
+
+    class _PendingQuarantineRepo(_NoopQuarantineRepo):
+        def list_pending(self, source_id: str | None = None) -> Sequence[QuarantinedBatch]:
+            return (batch,) if source_id in {None, src.source_id} else ()
+
+    heal_kwargs: list[dict[str, Any]] = []
+    replay_kwargs: list[dict[str, Any]] = []
+
+    class _FakeHealingEngine:
+        def heal_batch(self, **kwargs: Any) -> HealOutcome:
+            heal_kwargs.append(kwargs)
+            return HealOutcome(status="healed_by_llm", activated_record=rec_v2, attempts_used=1)
+
+    class _FakeReplayer:
+        def replay_batch(self, **kwargs: Any) -> ReplayOutcome:
+            replay_kwargs.append(kwargs)
+            return ReplayOutcome(
+                replayed=True,
+                items_parsed=2,
+                items_upserted=2,
+                items_deduped=0,
+                items_dropped=0,
+            )
+
+    selector_repo = _MutableSelectorRepo()
+    selector_repo.active[src.source_id] = rec_v1
+    base_container = _make_scheduler_container((src,), selector_repo=selector_repo)
+    container = replace(
+        base_container,
+        quarantine_repo=_PendingQuarantineRepo(),
+        healing_engine=_FakeHealingEngine(),  # type: ignore[arg-type]
+        replayer=_FakeReplayer(),  # type: ignore[arg-type]
+    )
+    try:
+        scheduler = SourceScheduler(
+            container,
+            source_runner=lambda _c, s: _quarantined_run(s),
+            auto_heal=True,
+        )
+        scheduler._run_job(src)
+    finally:
+        container.close()
+
+    assert len(heal_kwargs) == 1
+    assert heal_kwargs[0]["batch"] == batch
+    assert heal_kwargs[0]["source"] == src
+    assert heal_kwargs[0]["current_spec_yaml"] == rec_v1.spec_yaml
+
+    assert len(replay_kwargs) == 1
+    assert replay_kwargs[0]["batch"].batch_id == batch.batch_id
+    assert replay_kwargs[0]["batch"].status == QuarantineStatus.HEALED
+    assert replay_kwargs[0]["source"] == src
+    assert replay_kwargs[0]["selector_version"] == rec_v2.version
+

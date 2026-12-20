@@ -401,11 +401,28 @@ class _ExplodingMemoryStore:
         requires_js: bool | None = None,
         verified_preset: str | None = None,
         verified_item_selector: str | None = None,
+        verified_detail_link_selector: str | None = None,
+        verified_pagination_mode: str | None = None,
         verified_extra_fields: Sequence[str] | None = None,
         last_verified_at: datetime | None = None,
         last_status: str | None = None,
     ) -> SitePlaybook | None:
         raise OSError("disk write failure")
+
+    def record_drift(
+        self,
+        domain: str,
+        *,
+        failed_item_selector: str | None = None,
+        failed_detail_link_selector: str | None = None,
+        pagination_mode: str | None = None,
+        preset: str | None = None,
+        failure_reason: str | None = None,
+        observed_at: datetime | None = None,
+        requires_js: bool | None = None,
+        last_status: str = "quarantined",
+    ) -> SitePlaybook | None:
+        raise OSError("disk drift write failure")
 
     def list_domains(self) -> tuple[str, ...]:
         return ()
@@ -987,3 +1004,246 @@ def test_memory_dip_layers_have_zero_infrastructure_or_yaml_imports() -> None:
         check=True,
         env={**os.environ, "PYTHONPATH": str(src_root.parent)},
     )
+
+
+# --- 7. Phase 4b: Self-Superseding Lessons, Sanitization & Byte Budgets ---
+
+
+def test_memory_sanitization_preserves_css_xpath_angle_brackets_and_rejects_prose() -> None:
+    from faramir.domain.memory import sanitize_memory_token, sanitize_reason_code
+
+    assert (
+        sanitize_memory_token("  css:div.product_main > h1::text\r\n")
+        == "css:div.product_main > h1::text"
+    )
+    assert (
+        sanitize_memory_token("xpath://article[position() > 1 and position() < 10]\x00\x07")
+        == "xpath://article[position() > 1 and position() < 10]"
+    )
+    assert sanitize_memory_token("css:div.a\n\t  div.b") == "css:div.a div.b"
+    assert sanitize_memory_token("   \r\n\x00  ") is None
+    assert len(sanitize_memory_token("css:" + ("a" * 300), max_len=160) or "") == 160
+
+    assert sanitize_reason_code("zero_items") == "zero_items"
+    assert sanitize_reason_code("  Listing_No_Links ") == "listing_no_links"
+    assert sanitize_reason_code("http:403") == "http:403"
+    assert sanitize_reason_code("unexpected error: failed to parse DOM") is None
+    assert sanitize_reason_code("   ") is None
+    assert sanitize_reason_code("a" * 60) is None
+
+
+def test_continuous_learning_lifecycle_superseding_rollback_and_strict_max_bytes(
+    tmp_path: Path,
+) -> None:
+    from datetime import timedelta
+
+    from faramir.domain.memory import MAX_SUPERSEDED_LESSONS, StrategyLesson
+
+    t1 = NOW
+    t2 = NOW + timedelta(hours=1)
+    t3 = NOW + timedelta(hours=2)
+    t4 = NOW + timedelta(hours=3)
+
+    store = FileSiteMemoryStore(tmp_path / "memory")
+
+    # 1. Verified run records active strategy with CSS > combinator, detail link, and pagination
+    v1_item = "css:div.product_main > h1::text"
+    v1_detail = "css:article.product_pod > h3 > a::attr(href)"
+    pb1 = store.record_facts(
+        "books.example.com",
+        requires_js=True,
+        verified_preset="product",
+        verified_item_selector=v1_item,
+        verified_detail_link_selector=v1_detail,
+        verified_pagination_mode="next_link",
+        verified_extra_fields=("price",),
+        last_verified_at=t1,
+        last_status="succeeded",
+    )
+    assert pb1 is not None
+    assert pb1.requires_js is True
+    assert pb1.verified_item_selector == v1_item
+    assert pb1.verified_detail_link_selector == v1_detail
+    assert pb1.verified_pagination_mode == "next_link"
+    assert pb1.strategy_health == "healthy"
+    assert pb1.consecutive_failures == 0
+    assert pb1.superseded_lessons == ()
+
+    # 2. Site drifts -> degraded, consecutive_failures=1, standardized reason code
+    pb2 = store.record_drift(
+        "books.example.com",
+        failed_item_selector=v1_item,
+        failed_detail_link_selector=v1_detail,
+        pagination_mode="next_link",
+        preset="product",
+        failure_reason="zero_items",
+        observed_at=t2,
+        last_status="quarantined",
+    )
+    assert pb2 is not None
+    assert pb2.requires_js is True
+    assert pb2.strategy_health == "degraded"
+    assert pb2.consecutive_failures == 1
+    assert len(pb2.superseded_lessons) == 1
+    assert pb2.superseded_lessons[0].status == "degraded"
+    assert pb2.superseded_lessons[0].failure_reason == "zero_items"
+    assert pb2.superseded_lessons[0].item_selector == v1_item
+
+    # 3. format_playbook_for_llm surfaces avoid block & strictly obeys max_bytes under stress
+    prompt_text = format_playbook_for_llm(pb2, max_bytes=1536)
+    assert "Avoid recently failed/superseded selectors:" in prompt_text
+    assert v1_item in prompt_text
+    assert "reason=zero_items" in prompt_text
+    assert len(prompt_text.encode("utf-8")) <= 1536
+
+    stress_lessons = tuple(
+        StrategyLesson(
+            item_selector=f"css:div.item-{idx}-" + ("a" * 145),
+            detail_link_selector=f"css:a.detail-{idx}-" + ("b" * 143),
+            pagination_mode="next_link",
+            status="superseded",
+            failure_reason="zero_items",
+        )
+        for idx in range(MAX_SUPERSEDED_LESSONS)
+    )
+    stress_pb = SitePlaybook(
+        domain="stress.example.com",
+        requires_js=True,
+        verified_preset="product",
+        verified_item_selector="css:div.active-" + ("c" * 140),
+        verified_detail_link_selector="css:a.active-" + ("d" * 140),
+        verified_pagination_mode="next_link",
+        strategy_health="degraded",
+        consecutive_failures=3,
+        superseded_lessons=stress_lessons,
+        operator_notes="Long human notes: " + ("notes " * 400),
+    )
+    for limit in (512, 1024, 1536):
+        rendered = format_playbook_for_llm(stress_pb, max_bytes=limit)
+        assert len(rendered.encode("utf-8")) <= limit
+
+    # 4. Healing promotes new selector with requires_js=None -> preserves requires_js=True,
+    # resets health, and archives v1 as superseded with superseded_at=t3
+    v2_item = "css:section.catalog-v2 > article"
+    v2_detail = "css:section.catalog-v2 > article a::attr(href)"
+    pb3 = store.record_facts(
+        "books.example.com",
+        requires_js=None,
+        verified_preset="product",
+        verified_item_selector=v2_item,
+        verified_detail_link_selector=v2_detail,
+        verified_pagination_mode="next_link",
+        last_verified_at=t3,
+        last_status="healed_by_llm",
+    )
+    assert pb3 is not None
+    assert pb3.requires_js is True
+    assert pb3.strategy_health == "healthy"
+    assert pb3.consecutive_failures == 0
+    assert pb3.verified_item_selector == v2_item
+    assert pb3.verified_detail_link_selector == v2_detail
+    assert len(pb3.superseded_lessons) == 1
+    archived_v1 = pb3.superseded_lessons[0]
+    assert archived_v1.item_selector == v1_item
+    assert archived_v1.detail_link_selector == v1_detail
+    assert archived_v1.status == "superseded"
+    assert archived_v1.superseded_at == t3
+    assert archived_v1.failure_reason == "zero_items"
+
+    # 5. $0 rollback reactivates v1 -> v1 removed from superseded_lessons, v2 archived instead
+    pb4 = store.record_facts(
+        "books.example.com",
+        requires_js=None,
+        verified_item_selector=v1_item,
+        verified_detail_link_selector=v1_detail,
+        last_verified_at=t4,
+        last_status="healed_from_memory",
+    )
+    assert pb4 is not None
+    assert pb4.verified_item_selector == v1_item
+    assert all(
+        (lsn.item_selector, lsn.detail_link_selector) != (v1_item, v1_detail)
+        for lsn in pb4.superseded_lessons
+    )
+    assert any(
+        (lsn.item_selector, lsn.detail_link_selector) == (v2_item, v2_detail)
+        for lsn in pb4.superseded_lessons
+    )
+    assert store.load("books.example.com") == pb4
+
+
+def test_superseded_lessons_cap_dedupe_legacy_compat_and_corrupt_drift_refusal(
+    tmp_path: Path,
+) -> None:
+    mem_dir = tmp_path / "memory"
+    mem_dir.mkdir(parents=True, exist_ok=True)
+    store = FileSiteMemoryStore(mem_dir)
+
+    # 1. Cap at 5 and deduplicate repeated broken selectors
+    for idx in range(8):
+        store.record_drift(
+            "cap.example.com",
+            failed_item_selector=f"css:article.v{idx}",
+            failure_reason="zero_items",
+            observed_at=NOW,
+        )
+    # Repeat latest broken selector -> deduplicates rather than adding duplicate
+    pb_cap = store.record_drift(
+        "cap.example.com",
+        failed_item_selector="css:article.v7",
+        failure_reason="listing_no_links",
+        observed_at=NOW,
+    )
+    assert pb_cap is not None
+    assert len(pb_cap.superseded_lessons) == 5
+    assert pb_cap.superseded_lessons[0].item_selector == "css:article.v7"
+    assert pb_cap.superseded_lessons[0].failure_reason == "listing_no_links"
+    assert [lsn.item_selector for lsn in pb_cap.superseded_lessons] == [
+        "css:article.v7",
+        "css:article.v6",
+        "css:article.v5",
+        "css:article.v4",
+        "css:article.v3",
+    ]
+
+    # 2. Legacy Phase 2 file (missing new keys) loads cleanly & preserves custom keys + notes
+    legacy_notes = "\n## Operator Notes\nDo not touch these exact bytes!\n"
+    legacy_path = mem_dir / "legacy.example.com.md"
+    legacy_path.write_bytes(
+        (
+            "---\n"
+            "domain: legacy.example.com\n"
+            "requires_js: false\n"
+            "verified_preset: article\n"
+            "verified_item_selector: css:article.legacy\n"
+            "custom_owner: ops-team\n"
+            "---\n"
+            f"{legacy_notes}"
+        ).encode()
+    )
+    loaded = store.load("legacy.example.com")
+    assert loaded is not None
+    assert loaded.strategy_health == "healthy"
+    assert loaded.consecutive_failures == 0
+    assert loaded.superseded_lessons == ()
+    assert loaded.operator_notes == legacy_notes
+
+    drifted = store.record_drift(
+        "legacy.example.com",
+        failed_item_selector="css:article.legacy",
+        failure_reason="zero_items",
+        observed_at=NOW,
+    )
+    assert drifted is not None
+    assert drifted.operator_notes == legacy_notes
+    rewritten = legacy_path.read_bytes().decode("utf-8")
+    assert "custom_owner: ops-team" in rewritten
+    assert rewritten.endswith(legacy_notes)
+
+    # 3. Corrupt frontmatter refused on record_drift without modifying file bytes
+    corrupt_path = mem_dir / "bad.example.com.md"
+    corrupt_bytes = b"---\n: [bad yaml\n---\nKeep me\n"
+    corrupt_path.write_bytes(corrupt_bytes)
+    assert store.record_drift("bad.example.com", failed_item_selector="css:div") is None
+    assert corrupt_path.read_bytes() == corrupt_bytes
+

@@ -538,6 +538,9 @@ class _StubMemoryStore:
     def record_facts(self, domain: str, **kwargs: Any) -> SitePlaybook | None:
         return self._playbooks.get(domain)
 
+    def record_drift(self, domain: str, **kwargs: Any) -> SitePlaybook | None:
+        return self._playbooks.get(domain)
+
     def list_domains(self) -> tuple[str, ...]:
         return tuple(sorted(self._playbooks))
 

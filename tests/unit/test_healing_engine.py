@@ -1736,4 +1736,107 @@ def test_self_healing_engine_heals_broken_detail_page_selector_fixture(tmp_path:
     assert quarantine_repo.resolved == [(batch.batch_id, QuarantineStatus.HEALED)]
 
 
+def test_healing_supersedes_degraded_lesson_and_includes_rejected_selector_in_feedback(
+    tmp_path: Path,
+) -> None:
+    from faramir.infrastructure.memory_store import FileSiteMemoryStore
+
+    store = FileSiteMemoryStore(tmp_path / "memory")
+    store.record_facts(
+        "example.com",
+        requires_js=True,
+        verified_preset="mention",
+        verified_item_selector="css:article.old",
+        verified_pagination_mode="none",
+        last_verified_at=NOW,
+        last_status="succeeded",
+    )
+    store.record_drift(
+        "example.com",
+        failed_item_selector="css:article.old",
+        pagination_mode="none",
+        preset="mention",
+        failure_reason="zero_items",
+        observed_at=NOW,
+    )
+
+    broken_yaml = _spec_yaml(version="2.0.0", item_selector="css:article.old")
+    broken_spec = parse_selector_yaml(broken_yaml)
+    bad_attempt1_yaml = _spec_yaml(version="2.0.1", item_selector="css:div.wrong-attempt-1")
+    bad_attempt1_spec = parse_selector_yaml(bad_attempt1_yaml)
+    good_yaml = _spec_yaml(version="2.0.2", item_selector="css:article.card-v2")
+    good_spec = parse_selector_yaml(good_yaml)
+    fixture = _write_fixture(tmp_path)
+
+    validator = DataContractValidator(clock=lambda: NOW)
+    fixture_runner = GoldenFixtureRunner(validator=validator, clock=lambda: NOW)
+    sel_repo = FakeSelectorRepo()
+    repairer = ScriptedRepairer(
+        [
+            RepairProposal(
+                source_id="docs-board",
+                origin=SelectorOrigin.SELF_HEAL_LLM,
+                proposed_spec=bad_attempt1_spec,
+                proposed_yaml=bad_attempt1_yaml,
+                rationale="first guess",
+            ),
+            RepairProposal(
+                source_id="docs-board",
+                origin=SelectorOrigin.SELF_HEAL_LLM,
+                proposed_spec=good_spec,
+                proposed_yaml=good_yaml,
+                rationale="second guess",
+            ),
+        ]
+    )
+    engine = SelfHealingEngine(
+        selector_repo=sel_repo,
+        quarantine_repo=FakeQuarantineRepo(),
+        memory_replayer=SelectorMemoryReplayer(
+            selector_repo=sel_repo,
+            spec_loader=parse_selector_yaml,
+            validator=validator,
+            fixture_runner=fixture_runner,
+        ),
+        spec_loader=parse_selector_yaml,
+        validator=validator,
+        fixture_runner=fixture_runner,
+        repairer=repairer,
+        clock=lambda: NOW,
+        memory_store=store,
+    )
+    outcome = engine.heal_batch(
+        batch=_batch(),
+        parser=StaticHtmlParser(),
+        source=_source(),
+        current_spec=broken_spec,
+        current_spec_yaml=broken_yaml,
+        contract=_contract(),
+        fixture_cases=(fixture,),
+    )
+    assert outcome.status == "healed_by_llm"
+    assert outcome.attempts_used == 2
+
+    # Attempt 2 received attempt 1's rejected item_selector in FailureReport.violations
+    assert len(repairer.reports) == 2
+    attempt2_report = repairer.reports[1]
+    assert any(
+        "css:div.wrong-attempt-1" in v.message for v in attempt2_report.violations
+    )
+
+    # Site memory superseded degraded css:article.old, preserved requires_js=True, restored healthy
+    pb = store.load("example.com")
+    assert pb is not None
+    assert pb.requires_js is True
+    assert pb.strategy_health == "healthy"
+    assert pb.consecutive_failures == 0
+    assert pb.verified_item_selector == "css:article.card-v2"
+    assert pb.verified_pagination_mode == "none"
+    assert len(pb.superseded_lessons) == 1
+    assert pb.superseded_lessons[0].item_selector == "css:article.old"
+    assert pb.superseded_lessons[0].status == "superseded"
+    assert pb.superseded_lessons[0].failure_reason == "zero_items"
+
+
+
 

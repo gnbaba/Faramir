@@ -810,3 +810,116 @@ def test_orchestrator_records_requires_js_true_when_rendered_by_browser(tmp_path
     plain_playbook = store.load("static.example.com")
     assert plain_playbook is not None
     assert plain_playbook.requires_js is False
+
+
+def test_orchestrator_records_spider_strategy_on_success_and_drift_on_non_js_quarantine(
+    tmp_path: Path,
+) -> None:
+    from faramir.domain import DetailPageSpec, PaginationMode, PaginationSpec
+    from faramir.infrastructure.memory_store import FileSiteMemoryStore
+
+    store = FileSiteMemoryStore(tmp_path / "memory")
+    rr = FakeRunRepo()
+    mr = FakeMentionRepo()
+    orch = PipelineOrchestrator(
+        run_repo=rr,
+        mention_repo=mr,
+        checkpoint_repo=FakeCheckpointRepo(),
+        quarantine_repo=FakeQuarantineRepo(),
+        contract_validator=DataContractValidator(clock=lambda: NOW),
+        normalizer=MentionNormalizer(),
+        deduplicator=TwoStageDeduplicator(clock=lambda: NOW),
+        tagger=RuleBasedTagger(),
+        alert_sink=FakeAlertSink(),
+        clock=lambda: NOW,
+        memory_store=store,
+    )
+    spider_spec = _selector().model_copy(
+        update={
+            "item_selector": "css:div.product_main > h1",
+            "pagination": PaginationSpec(
+                mode=PaginationMode.NEXT_LINK,
+                next_selector="css:li.next a::attr(href)",
+                max_pages=3,
+            ),
+            "detail_page": DetailPageSpec(
+                link_selector="css:article.product_pod h3 a::attr(href)",
+                max_detail_pages=10,
+            ),
+        }
+    )
+
+    # 1. SUCCEEDED spider run records detail_link_selector & pagination_mode
+    good_doc = RawDocument(
+        url="https://catalog.example.com/item/1",
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        body="<html><body><div class='product_main'><h1>Item 1</h1></div></body></html>",
+        fetched_at=NOW,
+    )
+    ok_run = orch.run_source(
+        source=_source(),
+        connector=FakeConnector([good_doc], FakeParser({good_doc.url: [_raw("1")]})),
+        selector_config=spider_spec,
+        selector_version="1.0.0+12345678",
+        contract=_contract(),
+    )
+    assert ok_run.status == RunStatus.SUCCEEDED
+    pb_ok = store.load("catalog.example.com")
+    assert pb_ok is not None
+    assert pb_ok.strategy_health == "healthy"
+    assert pb_ok.verified_item_selector == "css:div.product_main > h1"
+    assert pb_ok.verified_detail_link_selector == "css:article.product_pod h3 a::attr(href)"
+    assert pb_ok.verified_pagination_mode == "next_link"
+
+    # 2. Non-JS QUARANTINED run records drift with zero_items reason
+    empty_doc = RawDocument(
+        url="https://catalog.example.com/list",
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        body="<html><body><main><p>Redesigned page with enough static text "
+        + ("content " * 80)
+        + "</p></main></body></html>",
+        fetched_at=NOW,
+    )
+    q_run = orch.run_source(
+        source=_source(),
+        connector=FakeConnector([empty_doc], FakeParser({empty_doc.url: []})),
+        selector_config=spider_spec,
+        selector_version="1.0.0+12345678",
+        contract=_contract(),
+    )
+    assert q_run.status == RunStatus.QUARANTINED
+    pb_drift = store.load("catalog.example.com")
+    assert pb_drift is not None
+    assert pb_drift.strategy_health == "degraded"
+    assert pb_drift.consecutive_failures == 1
+    assert pb_drift.last_status == "quarantined"
+    assert len(pb_drift.superseded_lessons) == 1
+    assert pb_drift.superseded_lessons[0].item_selector == "css:div.product_main > h1"
+    assert (
+        pb_drift.superseded_lessons[0].detail_link_selector
+        == "css:article.product_pod h3 a::attr(href)"
+    )
+    assert pb_drift.superseded_lessons[0].failure_reason == "zero_items"
+
+    # 3. listing_no_links crawl_stage records listing_no_links reason code
+    no_links_doc = empty_doc.model_copy(
+        update={
+            "url": "https://spider-broken.example.com/list",
+            "crawl_stage": "listing_no_links",
+        }
+    )
+    q_links = orch.run_source(
+        source=_source(),
+        connector=FakeConnector([no_links_doc], FakeParser({no_links_doc.url: []})),
+        selector_config=spider_spec,
+        selector_version="1.0.0+12345678",
+        contract=_contract(),
+    )
+    assert q_links.status == RunStatus.QUARANTINED
+    pb_links = store.load("spider-broken.example.com")
+    assert pb_links is not None
+    assert pb_links.strategy_health == "degraded"
+    assert pb_links.superseded_lessons[0].failure_reason == "listing_no_links"
+

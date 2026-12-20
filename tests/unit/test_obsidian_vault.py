@@ -496,3 +496,123 @@ def test_cli_compile_obsidian_vault_and_offline_memory_commands(
         ["--plain", "memory", "show", "unknown.example.com", "--memory-dir", str(mem_dir)],
     )
     assert res_missing.exit_code == 1
+
+
+def test_memory_console_renders_health_spider_fields_and_superseded_cp1252_safe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    from rich.console import Console
+
+    from faramir.interfaces.console import render_memory_list, render_memory_show
+
+    mem_dir = tmp_path / "memory"
+    store = FileSiteMemoryStore(mem_dir)
+    store.record_facts(
+        "books.example.com",
+        requires_js=False,
+        verified_preset="product",
+        verified_item_selector="css:div.product_main > h1::text",
+        verified_detail_link_selector="css:article.product_pod h3 a::attr(href)",
+        verified_pagination_mode="next_link",
+        verified_extra_fields=("price",),
+        last_verified_at=_BASE_TIME,
+        last_status="succeeded",
+    )
+    store.record_drift(
+        "books.example.com",
+        failed_item_selector="css:div.product_main > h1::text",
+        failed_detail_link_selector="css:article.product_pod h3 a::attr(href)",
+        pagination_mode="next_link",
+        preset="product",
+        failure_reason="listing_no_links",
+        observed_at=_BASE_TIME,
+        last_status="quarantined",
+    )
+    (mem_dir / "books.example.com.md").write_text(
+        (mem_dir / "books.example.com.md").read_text(encoding="utf-8")
+        + "\nWatch out for \u2714 emoji \u2014 unicode note.\n",
+        encoding="utf-8",
+    )
+    playbook = store.load("books.example.com")
+    assert playbook is not None
+
+    # 1. Plain CLI output displays health, retired count, spider fields, and history
+    res_list = _RUNNER.invoke(
+        cli_mod.app,
+        ["--plain", "memory", "list", "--memory-dir", str(mem_dir)],
+    )
+    assert res_list.exit_code == 0, res_list.output
+    assert "health=degraded" in res_list.output
+    assert "retired=1" in res_list.output
+
+    res_show = _RUNNER.invoke(
+        cli_mod.app,
+        ["--plain", "memory", "show", "books.example.com", "--memory-dir", str(mem_dir)],
+    )
+    assert res_show.exit_code == 0, res_show.output
+    assert "strategy_health: degraded" in res_show.output
+    assert "consecutive_failures: 1" in res_show.output
+    assert (
+        "verified_detail_link_selector: css:article.product_pod h3 a::attr(href)"
+        in res_show.output
+    )
+    assert "verified_pagination_mode: next_link" in res_show.output
+    assert "Superseded / Failed Strategies:" in res_show.output
+    assert "reason=listing_no_links" in res_show.output
+
+    # 2. Strict CP1252 stream in both Rich and plain modes never raises UnicodeEncodeError
+    raw_rich = io.BytesIO()
+    cp1252_rich = io.TextIOWrapper(raw_rich, encoding="cp1252", errors="strict")
+    rich_console = Console(file=cp1252_rich, safe_box=True, no_color=True, width=120)
+    render_memory_list([playbook], rich_enabled=True, console=rich_console)
+    render_memory_show(playbook, rich_enabled=True, console=rich_console)
+    cp1252_rich.flush()
+    rich_out = raw_rich.getvalue().decode("cp1252")
+    assert "degraded" in rich_out
+    assert "listing_no_links" in rich_out
+    assert "css:div.product_main > h1::text" in rich_out
+
+    raw_plain = io.BytesIO()
+    cp1252_plain = io.TextIOWrapper(raw_plain, encoding="cp1252", errors="strict")
+    monkeypatch.setattr("sys.stdout", cp1252_plain)
+    render_memory_list([playbook], rich_enabled=False)
+    render_memory_show(playbook, rich_enabled=False)
+    cp1252_plain.flush()
+    plain_out = raw_plain.getvalue().decode("cp1252")
+    assert "health=degraded" in plain_out
+    assert "Superseded / Failed Strategies:" in plain_out
+
+
+def test_render_memory_show_normalizes_crlf_operator_notes_without_double_cr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    from faramir.domain.memory import SitePlaybook
+    from faramir.interfaces.console import render_memory_show
+
+    playbook = SitePlaybook(
+        domain="books.example.com",
+        operator_notes="## Operator Notes\r\nLine 1\r\nLine 2\r\n",
+    )
+
+    raw_plain = io.BytesIO()
+    win_stdout = io.TextIOWrapper(
+        raw_plain,
+        encoding="cp1252",
+        errors="strict",
+        newline="\r\n",
+    )
+    monkeypatch.setattr("sys.stdout", win_stdout)
+    render_memory_show(playbook, rich_enabled=False)
+    win_stdout.flush()
+
+    rendered_bytes = raw_plain.getvalue()
+    assert b"\r\r\n" not in rendered_bytes
+    rendered_text = rendered_bytes.decode("cp1252")
+    assert "## Operator Notes\r\nLine 1\r\nLine 2\r\n" in rendered_text
+
+
