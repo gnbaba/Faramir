@@ -22,11 +22,29 @@ class SiteMemoryStore(Protocol):
         requires_js: bool | None = None,
         verified_preset: str | None = None,
         verified_item_selector: str | None = None,
+        verified_detail_link_selector: str | None = None,
+        verified_pagination_mode: str | None = None,
         verified_extra_fields: Sequence[str] | None = None,
         last_verified_at: datetime | None = None,
         last_status: str | None = None,
     ) -> SitePlaybook | None:
         """Merge non-None deterministic facts into domain playbook without clobbering notes."""
+        ...
+
+    def record_drift(
+        self,
+        domain: str,
+        *,
+        failed_item_selector: str | None = None,
+        failed_detail_link_selector: str | None = None,
+        pagination_mode: str | None = None,
+        preset: str | None = None,
+        failure_reason: str | None = None,
+        observed_at: datetime | None = None,
+        requires_js: bool | None = None,
+        last_status: str = "quarantined",
+    ) -> SitePlaybook | None:
+        """Mark active strategy degraded and record failing selector without clobbering notes."""
         ...
 
     def list_domains(self) -> tuple[str, ...]:

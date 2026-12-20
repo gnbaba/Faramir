@@ -7,6 +7,9 @@ from html.parser import HTMLParser
 _WHITESPACE_RE = re.compile(r"\s+")
 _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "iframe", "canvas", "template"})
 _CHROME_STRIP_TAGS = frozenset({"head", "nav", "footer", "aside"})
+_PROMPT_DELIMITER_TAGS = frozenset(
+    {"untrusted_dom_snippet", "site_playbook", "system", "developer", "assistant", "instructions"}
+)
 _IGNORED_VISIBLE_TAGS = frozenset({"script", "style", "noscript", "svg"})
 _CONTENT_TAGS = frozenset({"article", "main", "p", "li"})
 _SPA_ROOT_IDS = frozenset({"__next", "root", "app"})
@@ -215,13 +218,13 @@ class _HtmlCleaner(HTMLParser):
         if t in _SKIP_TAGS:
             self._skip_depth += 1
             return
-        if self._skip_depth > 0:
+        if self._skip_depth > 0 or t in _PROMPT_DELIMITER_TAGS:
             return
         self._parts.append(f"<{t}{_format_kept_attrs(attrs)}>")
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
-        if t in _SKIP_TAGS or self._skip_depth > 0:
+        if t in _SKIP_TAGS or self._skip_depth > 0 or t in _PROMPT_DELIMITER_TAGS:
             return
         attr_str = _format_kept_attrs(attrs)
         if t in _VOID_ELEMENTS:
@@ -234,7 +237,7 @@ class _HtmlCleaner(HTMLParser):
         if t in _SKIP_TAGS:
             self._skip_depth = max(0, self._skip_depth - 1)
             return
-        if self._skip_depth > 0 or t in _VOID_ELEMENTS:
+        if self._skip_depth > 0 or t in _VOID_ELEMENTS or t in _PROMPT_DELIMITER_TAGS:
             return
         self._parts.append(f"</{t}>")
 
@@ -345,7 +348,7 @@ class _SnippetHtmlExtractor(HTMLParser):
         if t in _CHROME_STRIP_TAGS:
             self._chrome_depth += 1
             return
-        if self._chrome_depth > 0:
+        if self._chrome_depth > 0 or t in _PROMPT_DELIMITER_TAGS:
             return
         if t == "header":
             strip_header = self._main_depth == 0 and self._article_depth == 0
@@ -370,7 +373,12 @@ class _SnippetHtmlExtractor(HTMLParser):
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
-        if t in _SKIP_TAGS or t in _CHROME_STRIP_TAGS or self._is_suppressed():
+        if (
+            t in _SKIP_TAGS
+            or t in _CHROME_STRIP_TAGS
+            or t in _PROMPT_DELIMITER_TAGS
+            or self._is_suppressed()
+        ):
             return
         if t == "header" and self._main_depth == 0 and self._article_depth == 0:
             return
@@ -388,7 +396,7 @@ class _SnippetHtmlExtractor(HTMLParser):
         if t in _CHROME_STRIP_TAGS:
             self._chrome_depth = max(0, self._chrome_depth - 1)
             return
-        if self._chrome_depth > 0:
+        if self._chrome_depth > 0 or t in _PROMPT_DELIMITER_TAGS:
             return
         if t == "header":
             if self._header_stack:
