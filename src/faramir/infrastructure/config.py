@@ -21,6 +21,43 @@ _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 _TRUTHY_FLAG_VALUES = frozenset({"1", "true", "yes"})
 
 
+def get_faramir_home(*, environ: Mapping[str, str] | None = None) -> Path:
+    """Return the global Faramir workspace directory ($FARAMIR_HOME or ~/.faramir)."""
+    env = os.environ if environ is None else environ
+    raw_home = env.get("FARAMIR_HOME", "").strip()
+    if raw_home:
+        return Path(raw_home).expanduser()
+    return Path.home() / ".faramir"
+
+
+def default_global_config_path(*, environ: Mapping[str, str] | None = None) -> Path:
+    """Return the global workspace config.yaml path ($FARAMIR_HOME/config.yaml)."""
+    return get_faramir_home(environ=environ) / "config.yaml"
+
+
+def resolve_config_path(
+    explicit: Path | None = None,
+    *,
+    cwd: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve config.yaml via --config > FARAMIR_CONFIG(_PATH) > ./config.yaml > global."""
+    if explicit is not None:
+        return explicit
+
+    env = os.environ if environ is None else environ
+    for env_key in ("FARAMIR_CONFIG", "FARAMIR_CONFIG_PATH"):
+        raw_cfg = env.get(env_key, "").strip()
+        if raw_cfg:
+            return Path(raw_cfg).expanduser()
+
+    local_path = Path("config.yaml") if cwd is None else cwd / "config.yaml"
+    if local_path.exists():
+        return local_path
+
+    return default_global_config_path(environ=env)
+
+
 def load_dotenv_if_present(
     config_path: Path | None = None,
     *,

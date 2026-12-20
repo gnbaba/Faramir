@@ -100,20 +100,35 @@ class ClosablePool(ConnectionPoolLike, Protocol):
         ...
 
 
+def _resolve_optional_spec_path(
+    raw_path: str | None,
+    default_path: Path,
+    base_dir: Path | None,
+) -> Path:
+    if not raw_path:
+        return default_path
+    candidate = Path(raw_path)
+    if base_dir is not None and not candidate.is_absolute():
+        return (base_dir / candidate).resolve()
+    return candidate
+
+
 def resolve_source_specs(
     source: SourceConfig,
     registry: ConnectorRegistry,
+    *,
+    base_dir: Path | None = None,
 ) -> tuple[SelectorConfig, str, DataContract]:
     """Load selector YAML, raw spec text, and DataContract for a configured source."""
-    selector_path = (
-        Path(source.selector_path)
-        if source.selector_path
-        else registry.get_default_selector_path(source.connector_type)
+    selector_path = _resolve_optional_spec_path(
+        source.selector_path,
+        registry.get_default_selector_path(source.connector_type),
+        base_dir,
     )
-    contract_path = (
-        Path(source.contract_path)
-        if source.contract_path
-        else registry.get_default_contract_path(source.connector_type)
+    contract_path = _resolve_optional_spec_path(
+        source.contract_path,
+        registry.get_default_contract_path(source.connector_type),
+        base_dir,
     )
     selector_config, spec_yaml = load_selector_config(selector_path)
     contract = load_data_contract(contract_path, source_id=source.source_id)
@@ -1175,6 +1190,7 @@ class AppContainer:
     rate_limiter: RateLimiter | None = None
     memory_store: SiteMemoryStore | None = None
     browser_renderer: BrowserRenderer | None = None
+    config_dir: Path | None = None
     _closed: bool = field(default=False, init=False, repr=False)
 
     def __enter__(self) -> AppContainer:
@@ -1211,6 +1227,7 @@ def build_container(
     environ: Mapping[str, str] | None = None,
     cancel_token: CancellationToken | None = None,
     memory_dir: Path | None = None,
+    config_dir: Path | None = None,
 ) -> AppContainer:
     """Wire all synchronous ports and adapters with cleanup on partial-init error."""
     pool: ClosablePool | None = None
@@ -1385,6 +1402,7 @@ def build_container(
             rate_limiter=rate_limiter,
             memory_store=memory_store,
             browser_renderer=PlaywrightBrowserRenderer(),
+            config_dir=config_dir,
         )
     except Exception:
         if cancel_token is not None:
@@ -1407,7 +1425,11 @@ def seed_source_selectors(
     """Idempotently seed every configured source's selector YAML into selector_versions."""
     seeded: dict[str, SelectorVersionRecord] = {}
     for source in container.config.sources:
-        selector_config, spec_yaml, _ = resolve_source_specs(source, container.registry)
+        selector_config, spec_yaml, _ = resolve_source_specs(
+            source,
+            container.registry,
+            base_dir=container.config_dir,
+        )
         record = SelectorVersionRecord.from_spec(
             source_id=source.source_id,
             spec=selector_config,
@@ -1431,7 +1453,11 @@ def run_single_source(
     effective_token = cancel_token or container.cancel_token
     if effective_token is not None:
         effective_token.raise_if_cancelled()
-    selector_config, spec_yaml, contract = resolve_source_specs(source, container.registry)
+    selector_config, spec_yaml, contract = resolve_source_specs(
+        source,
+        container.registry,
+        base_dir=container.config_dir,
+    )
     active_record = container.selector_repo.get_active(source.source_id)
     if active_record is None:
         seed_record = SelectorVersionRecord.from_spec(
