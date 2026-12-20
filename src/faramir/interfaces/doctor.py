@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import os
 import re
@@ -23,6 +24,7 @@ from faramir.infrastructure.config import (
     AppConfig,
     load_app_config,
     load_dotenv_if_present,
+    load_selector_config,
     resolve_config_path,
 )
 from faramir.infrastructure.db.sqlite.database import parse_sqlite_url
@@ -35,7 +37,8 @@ from faramir.interfaces.bootstrap import (
     is_sqlite_url,
     resolve_default_fixtures_dir,
     resolve_default_migrations_dir,
-    resolve_source_specs,
+    resolve_source_contract,
+    resolve_source_selector_path,
 )
 
 CheckStatus = Literal["pass", "warn", "fail", "skip"]
@@ -200,10 +203,57 @@ def _check_workspace_config(
     )
 
 
+def _load_active_db_selector_source_ids(
+    app_config: AppConfig,
+    *,
+    offline: bool,
+) -> set[str]:
+    if is_sqlite_url(app_config.database_url):
+        try:
+            target = parse_sqlite_url(app_config.database_url)
+        except ValueError:
+            return set()
+        if target == ":memory:" or not target.is_file():
+            return set()
+        uri = f"{target.resolve().as_uri()}?mode=ro"
+        try:
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=3.0)) as conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT source_id FROM selector_versions WHERE is_active = 1"
+                ).fetchall()
+                return {str(row[0]) for row in rows}
+        except sqlite3.Error:
+            return set()
+
+    if offline:
+        return set()
+
+    try:
+        import psycopg
+
+        with (
+            psycopg.connect(
+                app_config.database_url,
+                connect_timeout=5,
+                autocommit=True,
+            ) as pg_conn,
+            pg_conn.cursor() as cur,
+        ):
+            cur.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+            cur.execute(
+                "SELECT DISTINCT source_id FROM selector_versions WHERE is_active = TRUE"
+            )
+            return {str(row[0]) for row in cur.fetchall()}
+    except Exception:
+        return set()
+
+
 def _check_source_specs(
     app_config: AppConfig | None,
     resolved_config: Path,
     registry: ConnectorRegistry,
+    *,
+    offline: bool = False,
 ) -> DoctorCheck:
     if app_config is None:
         return DoctorCheck(
@@ -212,10 +262,27 @@ def _check_source_specs(
             summary="Skipped because workspace config could not be loaded.",
         )
     base_dir = resolved_config.resolve().parent
+    active_db_source_ids: set[str] | None = None
     broken: list[str] = []
+    warnings: list[str] = []
     for source in app_config.sources:
         try:
-            resolve_source_specs(source, registry, base_dir=base_dir)
+            resolve_source_contract(source, registry, base_dir=base_dir)
+            selector_path = resolve_source_selector_path(source, registry, base_dir=base_dir)
+            if selector_path.exists():
+                load_selector_config(selector_path)
+            else:
+                if active_db_source_ids is None:
+                    active_db_source_ids = _load_active_db_selector_source_ids(
+                        app_config,
+                        offline=offline,
+                    )
+                if source.source_id in active_db_source_ids:
+                    warnings.append(
+                        f"{source.source_id} (missing {selector_path}; active DB selector in use)"
+                    )
+                else:
+                    load_selector_config(selector_path)
         except (OSError, ValueError, ValidationError, SelectorConfigError, yaml.YAMLError) as exc:
             broken.append(f"{source.source_id} ({_sanitize_text(str(exc))})")
     if broken:
@@ -224,6 +291,16 @@ def _check_source_specs(
             status="fail",
             summary=f"{len(broken)} invalid source spec(s): {'; '.join(broken)}",
             remediation="Create or fix the referenced selector_path / contract_path YAML files.",
+        )
+    if warnings:
+        return DoctorCheck(
+            name="source_specs",
+            status="warn",
+            summary=f"{len(warnings)} source spec(s) using DB fallback: {'; '.join(warnings)}",
+            remediation=(
+                "Remove selector_path from config.yaml or restore the file; "
+                "active DB selector is in use."
+            ),
         )
     return DoctorCheck(
         name="source_specs",
@@ -554,7 +631,7 @@ def run_doctor(
     registry = build_default_registry()
     checks = (
         workspace_check,
-        _check_source_specs(app_config, resolved_config, registry),
+        _check_source_specs(app_config, resolved_config, registry, offline=offline),
         _check_database(app_config, active_env),
         _check_golden_fixtures(active_env),
         _check_browser_playwright(app_config),

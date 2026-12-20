@@ -18,7 +18,7 @@ from faramir.interfaces.bootstrap import (
     discover_fixture_cases,
     format_selector_version,
     resolve_default_fixtures_dir,
-    resolve_source_specs,
+    resolve_source_contract,
     run_single_source,
     seed_source_selectors,
 )
@@ -42,7 +42,7 @@ def _default_auto_heal_source(container: AppContainer, source: SourceConfig) -> 
         return None
 
     connector = container.registry.create(source.connector_type, container.fetcher)
-    _, _, contract = resolve_source_specs(
+    contract = resolve_source_contract(
         source,
         container.registry,
         base_dir=container.config_dir,

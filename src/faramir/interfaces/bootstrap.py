@@ -10,7 +10,7 @@ import re
 import shutil
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
@@ -113,6 +113,35 @@ def _resolve_optional_spec_path(
     return candidate
 
 
+def resolve_source_selector_path(
+    source: SourceConfig,
+    registry: ConnectorRegistry,
+    *,
+    base_dir: Path | None = None,
+) -> Path:
+    """Resolve the selector YAML path (custom or connector default) for a source."""
+    return _resolve_optional_spec_path(
+        source.selector_path,
+        registry.get_default_selector_path(source.connector_type),
+        base_dir,
+    )
+
+
+def resolve_source_contract(
+    source: SourceConfig,
+    registry: ConnectorRegistry,
+    *,
+    base_dir: Path | None = None,
+) -> DataContract:
+    """Load DataContract for a configured source without touching selector_path."""
+    contract_path = _resolve_optional_spec_path(
+        source.contract_path,
+        registry.get_default_contract_path(source.connector_type),
+        base_dir,
+    )
+    return load_data_contract(contract_path, source_id=source.source_id)
+
+
 def resolve_source_specs(
     source: SourceConfig,
     registry: ConnectorRegistry,
@@ -120,18 +149,9 @@ def resolve_source_specs(
     base_dir: Path | None = None,
 ) -> tuple[SelectorConfig, str, DataContract]:
     """Load selector YAML, raw spec text, and DataContract for a configured source."""
-    selector_path = _resolve_optional_spec_path(
-        source.selector_path,
-        registry.get_default_selector_path(source.connector_type),
-        base_dir,
-    )
-    contract_path = _resolve_optional_spec_path(
-        source.contract_path,
-        registry.get_default_contract_path(source.connector_type),
-        base_dir,
-    )
+    selector_path = resolve_source_selector_path(source, registry, base_dir=base_dir)
     selector_config, spec_yaml = load_selector_config(selector_path)
-    contract = load_data_contract(contract_path, source_id=source.source_id)
+    contract = resolve_source_contract(source, registry, base_dir=base_dir)
     return selector_config, spec_yaml, contract
 
 
@@ -411,7 +431,7 @@ _STARTER_SOURCES: dict[ConnectorType, tuple[str, str, dict[str, str]]] = {
     ConnectorType.HACKER_NEWS: (
         "hn-search",
         "https://hn.algolia.com/api/v1/search_by_date",
-        {"tags": "story,comment"},
+        {"tags": "(story,comment)"},
     ),
     ConnectorType.RSS_ATOM: (
         "engineering-rss",
@@ -1427,27 +1447,61 @@ def build_container(
         raise
 
 
-def seed_source_selectors(
+def resolve_or_seed_source_selector(
     container: AppContainer,
+    source: SourceConfig,
     *,
     force_activate: bool = False,
-) -> dict[str, SelectorVersionRecord]:
-    """Idempotently seed every configured source's selector YAML into selector_versions."""
-    seeded: dict[str, SelectorVersionRecord] = {}
-    for source in container.config.sources:
-        selector_config, spec_yaml, _ = resolve_source_specs(
-            source,
-            container.registry,
-            base_dir=container.config_dir,
-        )
+) -> SelectorVersionRecord:
+    """Seed selector YAML from disk when present, or fall back to an active DB selector."""
+    selector_path = resolve_source_selector_path(
+        source,
+        container.registry,
+        base_dir=container.config_dir,
+    )
+    if selector_path.exists():
+        selector_config, spec_yaml = load_selector_config(selector_path)
         record = SelectorVersionRecord.from_spec(
             source_id=source.source_id,
             spec=selector_config,
             spec_yaml=spec_yaml,
             created_by=SelectorOrigin.GIT_SEED,
         )
-        seeded[source.source_id] = container.selector_repo.seed_from_yaml(
+        return container.selector_repo.seed_from_yaml(
             record,
+            force_activate=force_activate,
+        )
+
+    active_record = container.selector_repo.get_active(source.source_id)
+    if active_record is not None:
+        logger.warning(
+            "Selector file missing for source %s (%s); using active DB selector version %s",
+            source.source_id,
+            selector_path,
+            format_selector_version(active_record),
+        )
+        parse_selector_yaml(active_record.spec_yaml)
+        return active_record
+
+    load_selector_config(selector_path)
+    raise SelectorConfigError(f"Failed to read selector config {selector_path}")
+
+
+def seed_source_selectors(
+    container: AppContainer,
+    *,
+    source_ids: Collection[str] | None = None,
+    force_activate: bool = False,
+) -> dict[str, SelectorVersionRecord]:
+    """Idempotently seed configured sources' selector YAML into selector_versions."""
+    allowed_ids = set(source_ids) if source_ids is not None else None
+    seeded: dict[str, SelectorVersionRecord] = {}
+    for source in container.config.sources:
+        if allowed_ids is not None and source.source_id not in allowed_ids:
+            continue
+        seeded[source.source_id] = resolve_or_seed_source_selector(
+            container,
+            source,
             force_activate=force_activate,
         )
     return seeded
@@ -1463,20 +1517,14 @@ def run_single_source(
     effective_token = cancel_token or container.cancel_token
     if effective_token is not None:
         effective_token.raise_if_cancelled()
-    selector_config, spec_yaml, contract = resolve_source_specs(
+    contract = resolve_source_contract(
         source,
         container.registry,
         base_dir=container.config_dir,
     )
     active_record = container.selector_repo.get_active(source.source_id)
     if active_record is None:
-        seed_record = SelectorVersionRecord.from_spec(
-            source_id=source.source_id,
-            spec=selector_config,
-            spec_yaml=spec_yaml,
-            created_by=SelectorOrigin.GIT_SEED,
-        )
-        active_record = container.selector_repo.seed_from_yaml(seed_record)
+        active_record = resolve_or_seed_source_selector(container, source)
 
     active_spec = parse_selector_yaml(active_record.spec_yaml)
     selector_version = format_selector_version(active_record)
@@ -1518,7 +1566,6 @@ def run_configured_sources(
     effective_token = cancel_token or container.cancel_token
     if effective_token is not None:
         effective_token.raise_if_cancelled()
-    seed_source_selectors(container)
     if source_id is not None:
         matched = next(
             (src for src in container.config.sources if src.source_id == source_id),
@@ -1527,10 +1574,12 @@ def run_configured_sources(
         if matched is None:
             raise ValueError(f"Unknown source_id: {source_id}")
         targets: tuple[SourceConfig, ...] = (matched,)
+        seed_source_selectors(container, source_ids={source_id})
     else:
         targets = tuple(
             src for src in container.config.sources if bool(getattr(src, "enabled", True))
         )
+        seed_source_selectors(container)
 
     runs: list[ScrapeRun] = []
     for source in targets:

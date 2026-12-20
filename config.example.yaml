@@ -54,7 +54,7 @@ sources:
       - "scraper"
     require_keyword_match: false
     extra_params:
-      tags: "story,comment"
+      tags: "(story,comment)"
 
   - source_id: engineering-rss
     connector_type: rss_atom

@@ -50,7 +50,7 @@ from faramir.interfaces.bootstrap import (
     is_sqlite_url,
     remove_source_from_config,
     resolve_default_fixtures_dir,
-    resolve_source_specs,
+    resolve_source_contract,
     run_configured_sources,
     run_single_source,
     seed_source_selectors,
@@ -1747,7 +1747,7 @@ class FaramirTuiApp(App[None]):
             ) as container:
                 if container.healing_engine is None:
                     raise RuntimeError("Healing engine is not configured on container.")
-                seed_source_selectors(container)
+                seed_source_selectors(container, source_ids={source.source_id})
                 active_record = container.selector_repo.get_active(batch.source_id)
                 if active_record is None:
                     self.call_from_thread(
@@ -1758,10 +1758,10 @@ class FaramirTuiApp(App[None]):
                     return
 
                 connector = container.registry.create(source.connector_type, container.fetcher)
-                _, _, contract = resolve_source_specs(
+                contract = resolve_source_contract(
                     source,
                     container.registry,
-                    base_dir=self._config_path.resolve().parent,
+                    base_dir=container.config_dir or self._config_path.resolve().parent,
                 )
                 fixture_cases = discover_fixture_cases(source.connector_type, fixtures_root)
                 outcome = container.healing_engine.heal_batch(

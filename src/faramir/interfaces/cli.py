@@ -30,6 +30,7 @@ from faramir.domain.exceptions import (
     NeedsPaidApiError,
     PolicyBlockedError,
     RecipeError,
+    SelectorConfigError,
 )
 from faramir.domain.models import RawDocument, SourceConfig
 from faramir.domain.schemas import (
@@ -89,7 +90,7 @@ from faramir.interfaces.bootstrap import (
     is_sqlite_url,
     resolve_default_fixtures_dir,
     resolve_default_migrations_dir,
-    resolve_source_specs,
+    resolve_source_contract,
     run_configured_sources,
     seed_source_selectors,
     write_config_safely,
@@ -1107,109 +1108,116 @@ def heal(
     healed_records_by_source: dict[str, SelectorVersionRecord] = {}
     had_failure = False
 
-    with build_container(
-        app_config,
-        include_healing=True,
-        enable_llm=use_llm,
-        memory_dir=config_dir / "memory",
-        config_dir=config_dir,
-    ) as container:
-        assert container.healing_engine is not None
-        assert container.replayer is not None
-        seed_source_selectors(container)
-        batches = container.quarantine_repo.list_pending(source_id=source)
-        if not batches:
-            typer.echo("No pending quarantined batches found.")
-            return
-
-        for batch in batches:
-            src = sources_by_id.get(batch.source_id)
-            if src is None:
-                typer.echo(
-                    f"Warning: skipping orphaned quarantined batch {batch.batch_id} "
-                    f"for unknown source_id={batch.source_id}",
-                    err=True,
-                )
-                continue
-
-            connector = container.registry.create(src.connector_type, container.fetcher)
-            _, _, contract = resolve_source_specs(
-                src,
-                container.registry,
-                base_dir=config_dir,
+    try:
+        with build_container(
+            app_config,
+            include_healing=True,
+            enable_llm=use_llm,
+            memory_dir=config_dir / "memory",
+            config_dir=config_dir,
+        ) as container:
+            assert container.healing_engine is not None
+            assert container.replayer is not None
+            batches = container.quarantine_repo.list_pending(source_id=source)
+            if not batches:
+                typer.echo("No pending quarantined batches found.")
+                return
+            seed_source_selectors(
+                container,
+                source_ids={batch.source_id for batch in batches},
             )
 
-            prior_record = healed_records_by_source.get(batch.source_id)
-            if prior_record is not None:
-                typer.echo(
-                    f"{batch.batch_id} ({batch.source_id}): reused_healed_selector="
-                    f"{format_selector_version(prior_record)}"
-                )
-                if replay:
-                    replay_outcome = container.replayer.replay_batch(
-                        batch=batch,
-                        parser=connector.parser,
-                        source=src,
-                        selector_config=parse_selector_yaml(prior_record.spec_yaml),
-                        contract=contract,
-                        selector_version=format_selector_version(prior_record),
-                        allow_truncated_replay=allow_truncated,
-                    )
+            for batch in batches:
+                src = sources_by_id.get(batch.source_id)
+                if src is None:
                     typer.echo(
-                        f"  replay={replay_outcome.replayed} "
-                        f"upserted={replay_outcome.items_upserted}"
+                        f"Warning: skipping orphaned quarantined batch {batch.batch_id} "
+                        f"for unknown source_id={batch.source_id}",
+                        err=True,
                     )
-                    if not replay_outcome.replayed:
-                        had_failure = True
-                continue
+                    continue
 
-            active_record = container.selector_repo.get_active(batch.source_id)
-            if active_record is None:
-                typer.echo(
-                    f"Warning: no active selector found for source_id={batch.source_id}",
-                    err=True,
+                connector = container.registry.create(src.connector_type, container.fetcher)
+                contract = resolve_source_contract(
+                    src,
+                    container.registry,
+                    base_dir=config_dir,
                 )
-                had_failure = True
-                continue
 
-            fixture_cases = discover_fixture_cases(src.connector_type, fixtures_root)
-            outcome = container.healing_engine.heal_batch(
-                batch=batch,
-                parser=connector.parser,
-                source=src,
-                current_spec=parse_selector_yaml(active_record.spec_yaml),
-                current_spec_yaml=active_record.spec_yaml,
-                contract=contract,
-                fixture_cases=fixture_cases,
-            )
-            typer.echo(
-                f"{batch.batch_id} ({batch.source_id}): status={outcome.status} "
-                f"attempts={outcome.attempts_used}"
-            )
-            if outcome.status in {"unhealed", "needs_human_review"}:
-                had_failure = True
-                continue
-
-            if outcome.activated_record is not None:
-                healed_records_by_source[batch.source_id] = outcome.activated_record
-                if replay:
-                    repaired_spec = parse_selector_yaml(outcome.activated_record.spec_yaml)
-                    repaired_version = format_selector_version(outcome.activated_record)
-                    replay_outcome = container.replayer.replay_batch(
-                        batch=batch.model_copy(update={"status": QuarantineStatus.HEALED}),
-                        parser=connector.parser,
-                        source=src,
-                        selector_config=repaired_spec,
-                        contract=contract,
-                        selector_version=repaired_version,
-                        allow_truncated_replay=allow_truncated,
-                    )
+                prior_record = healed_records_by_source.get(batch.source_id)
+                if prior_record is not None:
                     typer.echo(
-                        f"  replay={replay_outcome.replayed} "
-                        f"upserted={replay_outcome.items_upserted}"
+                        f"{batch.batch_id} ({batch.source_id}): reused_healed_selector="
+                        f"{format_selector_version(prior_record)}"
                     )
-                    if not replay_outcome.replayed:
-                        had_failure = True
+                    if replay:
+                        replay_outcome = container.replayer.replay_batch(
+                            batch=batch,
+                            parser=connector.parser,
+                            source=src,
+                            selector_config=parse_selector_yaml(prior_record.spec_yaml),
+                            contract=contract,
+                            selector_version=format_selector_version(prior_record),
+                            allow_truncated_replay=allow_truncated,
+                        )
+                        typer.echo(
+                            f"  replay={replay_outcome.replayed} "
+                            f"upserted={replay_outcome.items_upserted}"
+                        )
+                        if not replay_outcome.replayed:
+                            had_failure = True
+                    continue
+
+                active_record = container.selector_repo.get_active(batch.source_id)
+                if active_record is None:
+                    typer.echo(
+                        f"Warning: no active selector found for source_id={batch.source_id}",
+                        err=True,
+                    )
+                    had_failure = True
+                    continue
+
+                fixture_cases = discover_fixture_cases(src.connector_type, fixtures_root)
+                outcome = container.healing_engine.heal_batch(
+                    batch=batch,
+                    parser=connector.parser,
+                    source=src,
+                    current_spec=parse_selector_yaml(active_record.spec_yaml),
+                    current_spec_yaml=active_record.spec_yaml,
+                    contract=contract,
+                    fixture_cases=fixture_cases,
+                )
+                typer.echo(
+                    f"{batch.batch_id} ({batch.source_id}): status={outcome.status} "
+                    f"attempts={outcome.attempts_used}"
+                )
+                if outcome.status in {"unhealed", "needs_human_review"}:
+                    had_failure = True
+                    continue
+
+                if outcome.activated_record is not None:
+                    healed_records_by_source[batch.source_id] = outcome.activated_record
+                    if replay:
+                        repaired_spec = parse_selector_yaml(outcome.activated_record.spec_yaml)
+                        repaired_version = format_selector_version(outcome.activated_record)
+                        replay_outcome = container.replayer.replay_batch(
+                            batch=batch.model_copy(update={"status": QuarantineStatus.HEALED}),
+                            parser=connector.parser,
+                            source=src,
+                            selector_config=repaired_spec,
+                            contract=contract,
+                            selector_version=repaired_version,
+                            allow_truncated_replay=allow_truncated,
+                        )
+                        typer.echo(
+                            f"  replay={replay_outcome.replayed} "
+                            f"upserted={replay_outcome.items_upserted}"
+                        )
+                        if not replay_outcome.replayed:
+                            had_failure = True
+    except SelectorConfigError as exc:
+        typer.echo(f"Heal failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
 
     if had_failure:
         raise typer.Exit(code=1)
@@ -1245,59 +1253,63 @@ def replay(
     sources_by_id = {src.source_id: src for src in app_config.sources}
     had_failure = False
 
-    with build_container(
-        app_config,
-        include_healing=True,
-        enable_llm=False,
-        memory_dir=config_dir / "memory",
-        config_dir=config_dir,
-    ) as container:
-        assert container.replayer is not None
-        batches = container.quarantine_repo.list_by_status(target_status, source_id=source)
-        if not batches:
-            typer.echo(f"No quarantined batches with status={target_status.value}.")
-            return
+    try:
+        with build_container(
+            app_config,
+            include_healing=True,
+            enable_llm=False,
+            memory_dir=config_dir / "memory",
+            config_dir=config_dir,
+        ) as container:
+            assert container.replayer is not None
+            batches = container.quarantine_repo.list_by_status(target_status, source_id=source)
+            if not batches:
+                typer.echo(f"No quarantined batches with status={target_status.value}.")
+                return
 
-        for batch in batches:
-            src = sources_by_id.get(batch.source_id)
-            if src is None:
-                typer.echo(
-                    f"Warning: skipping orphaned quarantined batch {batch.batch_id} "
-                    f"for unknown source_id={batch.source_id}",
-                    err=True,
+            for batch in batches:
+                src = sources_by_id.get(batch.source_id)
+                if src is None:
+                    typer.echo(
+                        f"Warning: skipping orphaned quarantined batch {batch.batch_id} "
+                        f"for unknown source_id={batch.source_id}",
+                        err=True,
+                    )
+                    continue
+
+                active_record = container.selector_repo.get_active(batch.source_id)
+                if active_record is None:
+                    typer.echo(
+                        f"Warning: skipping batch {batch.batch_id}; no active selector for "
+                        f"source_id={batch.source_id}",
+                        err=True,
+                    )
+                    continue
+
+                connector = container.registry.create(src.connector_type, container.fetcher)
+                contract = resolve_source_contract(
+                    src,
+                    container.registry,
+                    base_dir=config_dir,
                 )
-                continue
-
-            active_record = container.selector_repo.get_active(batch.source_id)
-            if active_record is None:
-                typer.echo(
-                    f"Warning: skipping batch {batch.batch_id}; no active selector for "
-                    f"source_id={batch.source_id}",
-                    err=True,
+                outcome = container.replayer.replay_batch(
+                    batch=batch,
+                    parser=connector.parser,
+                    source=src,
+                    selector_config=parse_selector_yaml(active_record.spec_yaml),
+                    contract=contract,
+                    selector_version=format_selector_version(active_record),
+                    allow_truncated_replay=allow_truncated,
                 )
-                continue
-
-            connector = container.registry.create(src.connector_type, container.fetcher)
-            _, _, contract = resolve_source_specs(
-                src,
-                container.registry,
-                base_dir=config_dir,
-            )
-            outcome = container.replayer.replay_batch(
-                batch=batch,
-                parser=connector.parser,
-                source=src,
-                selector_config=parse_selector_yaml(active_record.spec_yaml),
-                contract=contract,
-                selector_version=format_selector_version(active_record),
-                allow_truncated_replay=allow_truncated,
-            )
-            typer.echo(
-                f"{batch.batch_id} ({batch.source_id}): replayed={outcome.replayed} "
-                f"upserted={outcome.items_upserted} reason={outcome.reason or 'ok'}"
-            )
-            if not outcome.replayed:
-                had_failure = True
+                typer.echo(
+                    f"{batch.batch_id} ({batch.source_id}): replayed={outcome.replayed} "
+                    f"upserted={outcome.items_upserted} reason={outcome.reason or 'ok'}"
+                )
+                if not outcome.replayed:
+                    had_failure = True
+    except SelectorConfigError as exc:
+        typer.echo(f"Replay failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
 
     if had_failure:
         raise typer.Exit(code=1)
