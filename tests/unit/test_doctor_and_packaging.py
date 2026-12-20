@@ -108,7 +108,8 @@ def test_packaging_metadata_license_readme_and_packaged_fixtures(
     img_srcs = re.findall(r'<img\b[^>]*\bsrc="([^"]+)"', readme_text)
     assert img_srcs
     assert all(src.startswith("https://") for src in img_srcs)
-    assert "## Creator" in readme_text
+    assert "## Developer" in readme_text
+    assert "## Creator" not in readme_text
     assert "[MIT](https://github.com/gnbaba/Faramir/blob/main/LICENSE)" in readme_text
 
     # Simulate an isolated wheel install run from an empty directory without tests/fixtures/.

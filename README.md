@@ -1,6 +1,13 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/gnbaba/Faramir/main/docs/assets/banner.svg" alt="FARAMIR" width="560">
+<pre>
+███████╗ █████╗ ██████╗  █████╗ ███╗   ███╗ ██╗ ██████╗ 
+██╔════╝██╔══██╗██╔══██╗██╔══██╗████╗ ████║ ██║ ██╔══██╗
+█████╗  ███████║██████╔╝███████║██╔████╔██║ ██║ ██████╔╝
+██╔══╝  ██╔══██║██╔══██╗██╔══██║██║╚██╔╝██║ ██║ ██╔══██╗
+██║     ██║  ██║██║  ██║██║  ██║██║ ╚═╝ ██║ ██║ ██║  ██║
+╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝ ╚═╝ ╚═╝  ╚═╝
+</pre>
 
 <br>
 
@@ -235,18 +242,16 @@ Adding a new connector requires zero changes to `pipeline/`, `harness/`, `healin
 
 Faramir is strictly a public-signal collector. It honors `robots.txt` directives, enforces per-domain rate limits, uses conditional HTTP headers (`ETag`/`Last-Modified`), and does not bypass authentication walls, paywalls, or anti-bot protections.
 
-## Creator
+## Developer
 
 <p>
   <a href="https://github.com/gnbaba">
-    <img src="https://github.com/gnbaba.png?size=160" width="76" align="left" alt="Gian Baba (@gnbaba)" />
+    <img src="https://raw.githubusercontent.com/gnbaba/Faramir/main/docs/assets/avatar.png" width="76" align="left" alt="Gian Baba (@gnbaba)" />
   </a>
   Faramir is built by <a href="https://github.com/gnbaba">@gnbaba</a>: local-first scraping, AI, and developer tools, built in the open so anyone can follow along.
 </p>
 
 <br clear="left" />
-
-If Faramir is useful to you, a ⭐ on this repo helps others find it.
 
 ## License
 
