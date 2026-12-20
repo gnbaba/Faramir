@@ -893,6 +893,146 @@ def probe_llm_endpoint(
     )
 
 
+def probe_llm_completion(
+    base_url: str,
+    model: str,
+    api_key: str | None = None,
+    *,
+    timeout_seconds: float = 15.0,
+    client: httpx.Client | None = None,
+) -> LlmProbeResult:
+    """Opt-in 1-token POST {base_url}/chat/completions probe verifying live inference."""
+    cleaned_key = api_key.strip() if api_key and api_key.strip() else None
+    target_model = model.strip()
+    if not target_model:
+        return LlmProbeResult(
+            ok=False,
+            message="Model ID must not be empty.",
+            category=LlmErrorCategory.MODEL_NOT_FOUND,
+        )
+    try:
+        endpoint = _normalize_endpoint(base_url)
+    except ValueError as exc:
+        return LlmProbeResult(
+            ok=False,
+            message=_redact_secret(f"Invalid Base URL: {exc}", cleaned_key),
+            category=LlmErrorCategory.CONNECTION_ERROR,
+        )
+
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if cleaned_key is not None:
+        headers["Authorization"] = f"Bearer {cleaned_key}"
+    payload: dict[str, Any] = {
+        "model": target_model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+        "temperature": 0.0,
+    }
+
+    try:
+        if client is not None:
+            response = client.post(
+                endpoint,
+                headers=headers,
+                json=payload,
+                timeout=timeout_seconds,
+            )
+        else:
+            with httpx.Client(timeout=timeout_seconds) as local_client:
+                response = local_client.post(
+                    endpoint,
+                    headers=headers,
+                    json=payload,
+                    timeout=timeout_seconds,
+                )
+    except httpx.TimeoutException:
+        return LlmProbeResult(
+            ok=False,
+            message="LLM completion probe timed out.",
+            category=LlmErrorCategory.TIMEOUT,
+        )
+    except (httpx.HTTPError, OSError):
+        return LlmProbeResult(
+            ok=False,
+            message="Could not reach LLM completion endpoint.",
+            category=LlmErrorCategory.CONNECTION_ERROR,
+        )
+
+    status = response.status_code
+    if 200 <= status < 300:
+        return LlmProbeResult(
+            ok=True,
+            message=f"Live completion succeeded (HTTP {status}).",
+            model_found=True,
+            status_code=status,
+        )
+
+    provider_detail = _redact_secret(
+        _extract_sanitized_provider_error(response),
+        cleaned_key,
+    )
+    detail_suffix = f": {provider_detail}" if provider_detail else ""
+    if status in (401, 403):
+        return LlmProbeResult(
+            ok=False,
+            message=_redact_secret(
+                f"API key rejected (HTTP {status}){detail_suffix}.",
+                cleaned_key,
+            ),
+            status_code=status,
+            category=LlmErrorCategory.AUTH_FAILED,
+        )
+    if status == 429:
+        return LlmProbeResult(
+            ok=False,
+            message=_redact_secret(
+                f"Rate limited by LLM provider (HTTP 429){detail_suffix}.",
+                cleaned_key,
+            ),
+            status_code=429,
+            category=LlmErrorCategory.RATE_LIMITED,
+        )
+    if _is_provider_degraded_error(provider_detail):
+        return LlmProbeResult(
+            ok=False,
+            message=_redact_secret(
+                f"Upstream provider degraded/unavailable (HTTP {status}): {provider_detail}",
+                cleaned_key,
+            ),
+            status_code=status,
+            category=LlmErrorCategory.PROVIDER_ERROR,
+        )
+    if status == 404:
+        return LlmProbeResult(
+            ok=False,
+            message=_redact_secret(
+                f"Model or endpoint not found (HTTP 404){detail_suffix}.",
+                cleaned_key,
+            ),
+            status_code=404,
+            category=LlmErrorCategory.MODEL_NOT_FOUND,
+        )
+    if status == 410:
+        return LlmProbeResult(
+            ok=False,
+            message=_redact_secret(
+                f"Model retired/gone (HTTP 410){detail_suffix}.",
+                cleaned_key,
+            ),
+            status_code=410,
+            category=LlmErrorCategory.MODEL_GONE,
+        )
+    return LlmProbeResult(
+        ok=False,
+        message=_redact_secret(
+            f"LLM completion failed (HTTP {status}){detail_suffix}.",
+            cleaned_key,
+        ),
+        status_code=status,
+        category=LlmErrorCategory.PROVIDER_ERROR,
+    )
+
+
 class OpenAICompatibleRepairer:
     """Opt-in SelectorRepairer using any OpenAI-compatible chat completions API."""
 

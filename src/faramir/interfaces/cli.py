@@ -15,6 +15,7 @@ import typer
 import yaml
 from pydantic import ValidationError
 
+from faramir import __version__
 from faramir.connectors.registry import build_default_registry
 from faramir.domain.compile import (
     CompileDedupeMode,
@@ -97,6 +98,7 @@ from faramir.interfaces.console import (
     SourceStatusRow,
     is_rich_enabled,
     render_discovery_preview,
+    render_doctor_report,
     render_memory_list,
     render_memory_show,
     render_mentions_table,
@@ -105,6 +107,7 @@ from faramir.interfaces.console import (
     render_verify_results,
     status_spinner,
 )
+from faramir.interfaces.doctor import run_doctor
 from faramir.interfaces.scheduler import SourceScheduler
 from faramir.pipeline.compiler import MentionCompiler
 
@@ -306,6 +309,12 @@ def _parse_connector_types(raw_sources: str) -> tuple[ConnectorType, ...]:
     return tuple(parsed)
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"faramir {__version__}")
+        raise typer.Exit(code=0)
+
+
 @app.callback(invoke_without_command=True)
 def main(
     ctx: typer.Context,
@@ -313,8 +322,19 @@ def main(
         bool,
         typer.Option("--plain", help="Disable Rich tables, colors, and spinners."),
     ] = False,
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            callback=_version_callback,
+            is_eager=True,
+            help="Show Faramir version and exit.",
+        ),
+    ] = False,
 ) -> None:
     """Faramir - Public Signal Ingestion Engine."""
+    _ = version
     ctx.obj = {"plain": plain}
     if ctx.invoked_subcommand is not None:
         return
@@ -764,6 +784,43 @@ def status(
         raise typer.Exit(code=1) from exc
 
     render_status_dashboard(rows, rich_enabled=rich_enabled)
+
+
+@app.command()
+def doctor(
+    ctx: typer.Context,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
+    offline: Annotated[
+        bool,
+        typer.Option("--offline", help="Skip live network and BYOK LLM probes."),
+    ] = False,
+    probe_completion: Annotated[
+        bool,
+        typer.Option(
+            "--probe-completion",
+            help="Send a minimal 1-token chat completion probe to verify live LLM inference.",
+        ),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON diagnostics."),
+    ] = False,
+) -> None:
+    """Run strictly read-only workspace, database, browser, and BYOK LLM diagnostics."""
+    report = run_doctor(
+        config=config,
+        offline=offline,
+        probe_completion=probe_completion,
+    )
+    if json_output:
+        typer.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        render_doctor_report(report, use_rich=_use_rich(ctx))
+    if report.has_failures:
+        raise typer.Exit(code=1)
 
 
 @app.command()

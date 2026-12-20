@@ -5,7 +5,7 @@ import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import IO
+from typing import IO, TextIO
 
 import typer
 from rich import box
@@ -17,6 +17,7 @@ from faramir.connectors.discovery import DiscoveryPreview
 from faramir.domain.memory import SitePlaybook
 from faramir.domain.models import Mention, ScrapeRun
 from faramir.harness.fixture_runner import FixtureCaseResult
+from faramir.interfaces.doctor import DoctorReport
 
 _STATUS_STYLES: dict[str, str] = {
     "succeeded": "bold green",
@@ -475,3 +476,73 @@ def render_memory_show(
     if notes:
         out.print("")
         out.print(escape(notes))
+
+
+_DOCTOR_STATUS_BADGES: dict[str, tuple[str, str]] = {
+    "pass": ("PASS", "bold green"),
+    "warn": ("WARN", "bold yellow"),
+    "fail": ("FAIL", "bold red"),
+    "skip": ("SKIP", "dim"),
+}
+
+
+def render_doctor_report(
+    report: DoctorReport,
+    *,
+    use_rich: bool = True,
+    stream: TextIO | None = None,
+) -> None:
+    """Render `faramir doctor` report as CP1252-safe plain text or Rich table."""
+    if not use_rich:
+        out_stream: TextIO = stream if stream is not None else sys.stdout
+
+        def _write_line(line: str) -> None:
+            safe = _sanitize_for_stream(line, out_stream)
+            if stream is not None:
+                out_stream.write(f"{safe}\n")
+            else:
+                typer.echo(safe)
+
+        _write_line(f"Faramir Doctor v{report.version} (Python {report.python_version})")
+        _write_line(f"Config: {report.config_path} ({report.config_source})")
+        for check in report.checks:
+            label, _ = _DOCTOR_STATUS_BADGES.get(check.status, (check.status.upper(), "white"))
+            _write_line(f"[{label}] {check.name}: {check.summary}")
+            if check.remediation:
+                _write_line(f"  Fix: {check.remediation}")
+        return
+
+    out = (
+        Console(file=stream, safe_box=True, no_color=False)
+        if stream is not None
+        else _resolve_rich_console(None)
+    )
+    target_stream = getattr(out, "file", sys.stdout)
+
+    def _safe(text: str) -> str:
+        return escape(_sanitize_for_stream(text, target_stream))
+
+    out.print(
+        f"[bold]Faramir Doctor[/bold] v{_safe(report.version)} "
+        f"(Python {_safe(report.python_version)})"
+    )
+    out.print(
+        f"[dim]Config:[/dim] {_safe(report.config_path)} ({_safe(report.config_source)})"
+    )
+
+    table = Table(title="Environment Diagnostics", box=box.ROUNDED)
+    table.add_column("check", style="bold", overflow="fold")
+    table.add_column("status")
+    table.add_column("summary", overflow="fold")
+    table.add_column("remediation", overflow="fold")
+
+    for check in report.checks:
+        label, style = _DOCTOR_STATUS_BADGES.get(check.status, (check.status.upper(), "white"))
+        badge = f"[{style}][{label}][/{style}]"
+        table.add_row(
+            _safe(check.name),
+            badge,
+            _safe(check.summary),
+            _safe(check.remediation) if check.remediation else "-",
+        )
+    out.print(table)
