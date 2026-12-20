@@ -367,6 +367,7 @@ def detect_page_presets(
     raw_html: str,
     *,
     max_suggestions: int = 5,
+    include_opengraph: bool = True,
 ) -> tuple[PresetSuggestion, ...]:
     """Infer ephemeral preset suggestions from JSON-LD, Microdata, and OpenGraph at zero cost."""
     if max_suggestions <= 0 or not raw_html or not raw_html.strip() or "\x00" in raw_html:
@@ -380,7 +381,7 @@ def detect_page_presets(
         (*_extract_jsonld_types(root), *_extract_microdata_types(root)),
         max_suggestions=max_suggestions,
     )
-    if structured:
+    if structured or not include_opengraph:
         return structured
 
     return _map_candidates(_extract_opengraph_types(root), max_suggestions=max_suggestions)

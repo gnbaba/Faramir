@@ -6,17 +6,21 @@ import logging
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 from urllib.parse import urljoin, urlsplit
 
 import feedparser
 from parsel import Selector
 
 from faramir.connectors.registry import ConnectorRegistry
+from faramir.connectors.static_html.detail_crawler import strip_fragment
+from faramir.connectors.static_html.detail_link_heuristics import find_candidate_detail_urls
+from faramir.connectors.static_html.parser import extract_detail_urls
 from faramir.connectors.static_html.schema_detector import detect_page_presets
 from faramir.domain.contracts import MAX_DOM_SNIPPET_BYTES, DataContract, VolumeBaseline
 from faramir.domain.enums import ConnectorType
 from faramir.domain.exceptions import (
+    BrowserUnavailableError,
     FetchError,
     JobCancelledError,
     LlmPermanentError,
@@ -35,7 +39,7 @@ from faramir.domain.schemas import (
     resolve_core_field,
     resolve_extraction_schema,
 )
-from faramir.domain.selectors import SelectorConfig
+from faramir.domain.selectors import DetailPageSpec, SelectorConfig
 from faramir.ports.fetching import Fetcher
 from faramir.ports.memory import SiteMemoryStore
 from faramir.ports.quality import ContractValidator
@@ -44,8 +48,24 @@ _LOGGER = logging.getLogger(__name__)
 
 _NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
 _FEED_MIME_TYPES = frozenset({"application/rss+xml", "application/atom+xml"})
+_GENERIC_FEED_ROOT_SEGMENTS = frozenset(
+    {
+        "feed",
+        "feeds",
+        "rss",
+        "atom",
+        "feed.xml",
+        "rss.xml",
+        "atom.xml",
+        "index.xml",
+        "index.rss",
+    }
+)
+_FEED_FILE_EXTENSIONS = (".xml", ".rss", ".atom")
 _MAX_PREVIEW_ITEMS = 3
 _MAX_SLUG_LEN = 64
+_LISTING_DOM_SNIPPET_BYTES = 6_144
+_DETAIL_DOM_SNIPPET_BYTES = 10_240
 _MISSING_CUSTOM_URL_NOTE = (
     "Warning: custom preset has no 'url' or 'canonical_url' field; "
     "scraped items without a URL will be dropped during normalization."
@@ -65,6 +85,16 @@ def _with_custom_url_warning(preview: DiscoveryPreview) -> DiscoveryPreview:
 DefaultSpecLoader = Callable[[ConnectorType, str], tuple[SelectorConfig, DataContract]]
 
 
+class _LegacySelectorDrafter(Protocol):
+    def __call__(
+        self,
+        doc: RawDocument,
+        template_spec: SelectorConfig,
+        extraction_schema: ExtractionSchema | None = None,
+        site_playbook: str | None = None,
+    ) -> tuple[SelectorConfig, str] | None: ...
+
+
 class SelectorDrafter(Protocol):
     """Callable drafting static_html selectors for a cleaned document and optional schema."""
 
@@ -74,6 +104,8 @@ class SelectorDrafter(Protocol):
         template_spec: SelectorConfig,
         extraction_schema: ExtractionSchema | None = None,
         site_playbook: str | None = None,
+        *,
+        detail_doc: RawDocument | None = None,
     ) -> tuple[SelectorConfig, str] | None: ...
 
 
@@ -127,6 +159,7 @@ def slugify_source_id(url: str, existing_ids: Collection[str] = ()) -> str:
 def _validate_discovery_url(url: str) -> None:
     validate_http_url(url)
     parsed = urlsplit(url)
+    _ = parsed.port
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("URL must not contain embedded username or password")
 
@@ -165,6 +198,59 @@ def _is_discourse_posts_json(body: str) -> bool:
     return isinstance(payload, dict) and isinstance(payload.get("latest_posts"), list)
 
 
+def _is_section_compatible_feed(page_url: str, feed_url: str) -> bool:
+    page_segments = [seg.lower() for seg in urlsplit(page_url).path.split("/") if seg]
+    feed_segments = [seg.lower() for seg in urlsplit(feed_url).path.split("/") if seg]
+    if not page_segments or not feed_segments:
+        return True
+    if feed_segments[0] == page_segments[0]:
+        return True
+    if feed_segments[0] in _GENERIC_FEED_ROOT_SEGMENTS:
+        return True
+    return len(feed_segments) == 1 and feed_segments[0].endswith(_FEED_FILE_EXTENSIONS)
+
+
+def _detail_schema_hint(sample_detail_doc: RawDocument, *, crawl_details: bool) -> str | None:
+    if crawl_details:
+        return None
+    return (
+        f"Detected page schemas on sample detail page ({sample_detail_doc.url}); "
+        "enable --crawl-details (or 'Follow detail links') to scrape detail pages."
+    )
+
+
+def _resolve_static_html_presets(
+    listing_body: str,
+    sample_detail_doc: RawDocument | None,
+    *,
+    listing_structured: tuple[PresetSuggestion, ...],
+    crawl_details: bool,
+) -> tuple[tuple[PresetSuggestion, ...], str | None]:
+    if listing_structured:
+        return listing_structured, None
+
+    if sample_detail_doc is not None and (
+        detail_structured := detect_page_presets(
+            sample_detail_doc.body, include_opengraph=False
+        )
+    ):
+        return detail_structured, _detail_schema_hint(
+            sample_detail_doc, crawl_details=crawl_details
+        )
+
+    if listing_og := detect_page_presets(listing_body, include_opengraph=True):
+        return listing_og, None
+
+    if sample_detail_doc is not None and (
+        detail_og := detect_page_presets(sample_detail_doc.body, include_opengraph=True)
+    ):
+        return detail_og, _detail_schema_hint(
+            sample_detail_doc, crawl_details=crawl_details
+        )
+
+    return (), None
+
+
 def _discover_alternate_feed_urls(doc: RawDocument) -> tuple[str, ...]:
     if not doc.body.strip() or "\x00" in doc.body:
         return ()
@@ -173,6 +259,10 @@ def _discover_alternate_feed_urls(doc: RawDocument) -> tuple[str, ...]:
     except Exception:
         return ()
 
+    try:
+        doc_origin = _normalized_origin(doc.url)
+    except ValueError:
+        return ()
     discovered: list[str] = []
     seen: set[str] = set()
     for link in root.css('link[rel~="alternate"]'):
@@ -182,10 +272,15 @@ def _discover_alternate_feed_urls(doc: RawDocument) -> tuple[str, ...]:
         href = (link.attrib.get("href") or "").strip()
         if not href:
             continue
-        resolved = urljoin(doc.url, href)
         try:
+            resolved = urljoin(doc.url, href)
             _validate_discovery_url(resolved)
+            resolved_origin = _normalized_origin(resolved)
         except ValueError:
+            continue
+        if resolved_origin != doc_origin:
+            continue
+        if not _is_section_compatible_feed(doc.url, resolved):
             continue
         if resolved not in seen:
             seen.add(resolved)
@@ -203,7 +298,7 @@ class SourceDiscoveryService:
         registry: ConnectorRegistry,
         validator: ContractValidator,
         default_spec_loader: DefaultSpecLoader,
-        selector_drafter: SelectorDrafter | None = None,
+        selector_drafter: SelectorDrafter | _LegacySelectorDrafter | None = None,
         memory_store: SiteMemoryStore | None = None,
     ) -> None:
         self._fetcher = fetcher
@@ -223,6 +318,7 @@ class SourceDiscoveryService:
         preset: ExtractionPreset = ExtractionPreset.MENTION,
         fields: Sequence[ExtractionFieldSpec] = (),
         allow_browser_fallback: bool = False,
+        crawl_details: bool = False,
     ) -> DiscoveryPreview:
         """Fetch url with compliance checks, detect connector type, and preview up to 3 rows."""
         preview = self._discover_without_warnings(
@@ -233,6 +329,7 @@ class SourceDiscoveryService:
             preset=preset,
             fields=fields,
             allow_browser_fallback=allow_browser_fallback,
+            crawl_details=crawl_details,
         )
         return _with_custom_url_warning(preview)
 
@@ -246,6 +343,7 @@ class SourceDiscoveryService:
         preset: ExtractionPreset = ExtractionPreset.MENTION,
         fields: Sequence[ExtractionFieldSpec] = (),
         allow_browser_fallback: bool = False,
+        crawl_details: bool = False,
     ) -> DiscoveryPreview:
         _validate_discovery_url(url)
         resolved_id = source_id or slugify_source_id(url, existing_source_ids)
@@ -295,15 +393,16 @@ class SourceDiscoveryService:
             return discourse_preview
 
         # 4. HTML <link rel="alternate"> RSS/Atom Feed Discovery
-        alt_preview = self._probe_alternate_feeds(
-            doc=doc,
-            source_id=resolved_id,
-            keywords=cleaned_keywords,
-            preset=preset,
-            fields=cleaned_fields,
-        )
-        if alt_preview is not None:
-            return alt_preview
+        if not crawl_details:
+            alt_preview = self._probe_alternate_feeds(
+                doc=doc,
+                source_id=resolved_id,
+                keywords=cleaned_keywords,
+                preset=preset,
+                fields=cleaned_fields,
+            )
+            if alt_preview is not None:
+                return alt_preview
 
         # 5. Tier 2 static_html fallback (default selectors -> optional LLM drafter -> manual)
         return self._fallback_static_html(
@@ -313,6 +412,7 @@ class SourceDiscoveryService:
             preset=preset,
             fields=cleaned_fields,
             allow_browser_fallback=allow_browser_fallback,
+            crawl_details=crawl_details,
         )
 
     def _evaluate(
@@ -430,6 +530,102 @@ class SourceDiscoveryService:
             return preview
         return None
 
+    def _sample_detail_document(self, listing_doc: RawDocument) -> RawDocument | None:
+        for candidate_url in find_candidate_detail_urls(listing_doc, max_candidates=2):
+            try:
+                detail_doc = self._fetcher.fetch(candidate_url)
+            except JobCancelledError:
+                raise
+            except (PolicyBlockedError, NeedsPaidApiError, FetchError, BrowserUnavailableError):
+                continue
+            if not detail_doc.not_modified and detail_doc.body.strip():
+                return detail_doc
+        return None
+
+    def _evaluate_detail_draft(
+        self,
+        *,
+        listing_doc: RawDocument,
+        sample_detail_doc: RawDocument,
+        source_id: str,
+        keywords: tuple[str, ...],
+        candidate_spec: SelectorConfig,
+        candidate_yaml: str,
+        js_shell_notes: tuple[str, ...],
+        preset: ExtractionPreset,
+        fields: tuple[ExtractionFieldSpec, ...],
+    ) -> DiscoveryPreview:
+        extracted_urls = extract_detail_urls(listing_doc, candidate_spec)
+        if not extracted_urls:
+            return DiscoveryPreview(
+                source_id=source_id,
+                connector_type=ConnectorType.STATIC_HTML,
+                base_url=listing_doc.url,
+                sample_mentions=(),
+                contract_passed=False,
+                contract_violations=(),
+                custom_selector_yaml=None,
+                custom_selector_config=None,
+                needs_manual_selectors=True,
+                notes=(
+                    *js_shell_notes,
+                    "Drafted detail_page.link_selector matched 0 links on the listing page.",
+                ),
+                preset=preset,
+                fields=fields,
+            )
+
+        if strip_fragment(sample_detail_doc.url) in extracted_urls:
+            eval_detail_doc = sample_detail_doc
+        else:
+            target_url = extracted_urls[0]
+            try:
+                eval_detail_doc = self._fetcher.fetch(target_url)
+            except JobCancelledError:
+                raise
+            except (
+                PolicyBlockedError,
+                NeedsPaidApiError,
+                FetchError,
+                BrowserUnavailableError,
+            ) as exc:
+                return DiscoveryPreview(
+                    source_id=source_id,
+                    connector_type=ConnectorType.STATIC_HTML,
+                    base_url=listing_doc.url,
+                    sample_mentions=(),
+                    contract_passed=False,
+                    contract_violations=(),
+                    custom_selector_yaml=None,
+                    custom_selector_config=None,
+                    needs_manual_selectors=True,
+                    notes=(
+                        *js_shell_notes,
+                        f"Failed to fetch drafted detail page {target_url}: {exc}",
+                    ),
+                    preset=preset,
+                    fields=fields,
+                )
+
+        detail_target = eval_detail_doc.model_copy(update={"crawl_stage": "detail"})
+        draft_preview, _ = self._evaluate(
+            connector_type=ConnectorType.STATIC_HTML,
+            source_id=source_id,
+            base_url=listing_doc.url,
+            keywords=keywords,
+            target_doc=detail_target,
+            selector_override=candidate_spec,
+            custom_selector_yaml=candidate_yaml,
+            notes=(
+                *js_shell_notes,
+                f"Detail crawl preview: matched {len(extracted_urls)} detail link(s) on "
+                f"listing page; parsed sample {eval_detail_doc.url}.",
+            ),
+            preset=preset,
+            fields=fields,
+        )
+        return draft_preview
+
     def _fallback_static_html(
         self,
         *,
@@ -439,8 +635,21 @@ class SourceDiscoveryService:
         preset: ExtractionPreset = ExtractionPreset.MENTION,
         fields: tuple[ExtractionFieldSpec, ...] = (),
         allow_browser_fallback: bool = False,
+        crawl_details: bool = False,
     ) -> DiscoveryPreview:
-        suggested_presets = detect_page_presets(doc.body)
+        listing_structured = detect_page_presets(doc.body, include_opengraph=False)
+        is_js_shell = detect_js_rendered_shell(doc.body)
+        sample_detail_doc: RawDocument | None = None
+        if not is_js_shell and (crawl_details or not listing_structured):
+            sample_detail_doc = self._sample_detail_document(doc)
+
+        suggested_presets, detail_hint_note = _resolve_static_html_presets(
+            doc.body,
+            sample_detail_doc,
+            listing_structured=listing_structured,
+            crawl_details=crawl_details,
+        )
+
         preview = self._fallback_static_html_inner(
             doc=doc,
             source_id=source_id,
@@ -448,8 +657,16 @@ class SourceDiscoveryService:
             preset=preset,
             fields=fields,
             allow_browser_fallback=allow_browser_fallback,
+            crawl_details=crawl_details,
+            sample_detail_doc=sample_detail_doc,
+            is_js_shell=is_js_shell,
         )
-        return replace(preview, suggested_presets=suggested_presets)
+        notes = (
+            (*preview.notes, detail_hint_note)
+            if detail_hint_note is not None
+            else preview.notes
+        )
+        return replace(preview, suggested_presets=suggested_presets, notes=notes)
 
     def _fallback_static_html_inner(
         self,
@@ -460,8 +677,10 @@ class SourceDiscoveryService:
         preset: ExtractionPreset = ExtractionPreset.MENTION,
         fields: tuple[ExtractionFieldSpec, ...] = (),
         allow_browser_fallback: bool = False,
+        crawl_details: bool = False,
+        sample_detail_doc: RawDocument | None = None,
+        is_js_shell: bool = False,
     ) -> DiscoveryPreview:
-        is_js_shell = detect_js_rendered_shell(doc.body)
         if doc.rendered_by_browser:
             self._record_js_fact(doc.url, last_status=None)
         elif is_js_shell:
@@ -479,21 +698,40 @@ class SourceDiscoveryService:
         else:
             js_shell_notes = ()
         default_spec, _ = self._default_spec_loader(ConnectorType.STATIC_HTML, source_id)
-        default_preview, default_count = self._evaluate(
-            connector_type=ConnectorType.STATIC_HTML,
-            source_id=source_id,
-            base_url=doc.url,
-            keywords=keywords,
-            target_doc=doc,
-            preset=preset,
-            fields=fields,
-        )
-        if default_count >= 1 and default_preview.contract_passed:
-            return default_preview
+        if not crawl_details:
+            default_preview, default_count = self._evaluate(
+                connector_type=ConnectorType.STATIC_HTML,
+                source_id=source_id,
+                base_url=doc.url,
+                keywords=keywords,
+                target_doc=doc,
+                preset=preset,
+                fields=fields,
+            )
+            if default_count >= 1 and default_preview.contract_passed:
+                return default_preview
+
+        if crawl_details and sample_detail_doc is None:
+            return DiscoveryPreview(
+                source_id=source_id,
+                connector_type=ConnectorType.STATIC_HTML,
+                base_url=doc.url,
+                sample_mentions=(),
+                contract_passed=False,
+                contract_violations=(),
+                custom_selector_yaml=None,
+                custom_selector_config=None,
+                needs_manual_selectors=True,
+                notes=(
+                    *js_shell_notes,
+                    "Could not sample any candidate detail links from the listing page; "
+                    f"customize selectors/{source_id}.yaml manually or disable --crawl-details.",
+                ),
+                preset=preset,
+                fields=fields,
+            )
 
         if self._selector_drafter is not None:
-            cleaned_body = extract_llm_dom_snippet(doc.body, max_bytes=MAX_DOM_SNIPPET_BYTES)
-            cleaned_doc = doc.model_copy(update={"body": cleaned_body})
             preview_source = SourceConfig(
                 source_id=source_id,
                 connector_type=ConnectorType.STATIC_HTML,
@@ -505,13 +743,50 @@ class SourceDiscoveryService:
             extraction_schema = resolve_extraction_schema(preview_source)
             site_playbook = self._load_playbook_text(doc.url)
             try:
-                drafted = (
-                    self._selector_drafter(
-                        cleaned_doc, default_spec, extraction_schema, site_playbook
+                if crawl_details and sample_detail_doc is not None:
+                    detail_template_spec = default_spec.model_copy(
+                        update={
+                            "detail_page": DetailPageSpec(
+                                link_selector="css:a::attr(href)",
+                                max_detail_pages=20,
+                                same_origin_only=True,
+                                skip_known_urls=True,
+                            )
+                        }
                     )
-                    if site_playbook is not None
-                    else self._selector_drafter(cleaned_doc, default_spec, extraction_schema)
-                )
+                    cleaned_listing_doc = doc.model_copy(
+                        update={
+                            "body": extract_llm_dom_snippet(
+                                doc.body, max_bytes=_LISTING_DOM_SNIPPET_BYTES
+                            )
+                        }
+                    )
+                    cleaned_detail_doc = sample_detail_doc.model_copy(
+                        update={
+                            "body": extract_llm_dom_snippet(
+                                sample_detail_doc.body, max_bytes=_DETAIL_DOM_SNIPPET_BYTES
+                            )
+                        }
+                    )
+                    drafted = cast(SelectorDrafter, self._selector_drafter)(
+                        cleaned_listing_doc,
+                        detail_template_spec,
+                        extraction_schema,
+                        site_playbook,
+                        detail_doc=cleaned_detail_doc,
+                    )
+                else:
+                    cleaned_body = extract_llm_dom_snippet(
+                        doc.body, max_bytes=MAX_DOM_SNIPPET_BYTES
+                    )
+                    cleaned_doc = doc.model_copy(update={"body": cleaned_body})
+                    drafted = (
+                        self._selector_drafter(
+                            cleaned_doc, default_spec, extraction_schema, site_playbook
+                        )
+                        if site_playbook is not None
+                        else self._selector_drafter(cleaned_doc, default_spec, extraction_schema)
+                    )
             except JobCancelledError:
                 raise
             except (LlmPermanentError, LlmTransientError) as exc:
@@ -531,6 +806,18 @@ class SourceDiscoveryService:
                 )
             if drafted is not None:
                 candidate_spec, candidate_yaml = drafted
+                if crawl_details and sample_detail_doc is not None:
+                    return self._evaluate_detail_draft(
+                        listing_doc=doc,
+                        sample_detail_doc=sample_detail_doc,
+                        source_id=source_id,
+                        keywords=keywords,
+                        candidate_spec=candidate_spec,
+                        candidate_yaml=candidate_yaml,
+                        js_shell_notes=js_shell_notes,
+                        preset=preset,
+                        fields=fields,
+                    )
                 draft_preview, _ = self._evaluate(
                     connector_type=ConnectorType.STATIC_HTML,
                     source_id=source_id,
