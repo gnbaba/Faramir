@@ -624,6 +624,7 @@ def test_cli_run_exit_codes_and_zero_llm_flags(
             "include_healing": False,
             "enable_llm": False,
             "memory_dir": cfg_path.resolve().parent / "memory",
+            "config_dir": cfg_path.resolve().parent,
         }
 
     for bad_status in (RunStatus.QUARANTINED, RunStatus.FAILED):
@@ -1352,5 +1353,127 @@ def test_build_discovery_service_guarded_drafter_detail_doc_and_boundaries(
 
         assert rejected_preview.needs_manual_selectors is True
         assert rejected_preview.custom_selector_yaml is None
+
+
+def test_cross_cwd_global_workspace_relative_selector_path_replay_and_memory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from faramir.connectors.registry import build_default_registry
+    from faramir.infrastructure.memory_store import FileSiteMemoryStore
+    from faramir.interfaces.bootstrap import resolve_source_specs
+
+    global_ws = tmp_path / "global_ws"
+    selectors_dir = global_ws / "selectors"
+    selectors_dir.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    selector_yaml = (
+        "version: '1.0.0'\n"
+        "connector_type: static_html\n"
+        "tier: 2\n"
+        "engine: parsel_html\n"
+        "item_selector: 'css:article.card'\n"
+        "fields:\n"
+        "  external_id:\n"
+        "    expr:\n"
+        "      - 'css:article::attr(data-id)'\n"
+        "    required: true\n"
+        "  canonical_url:\n"
+        "    expr:\n"
+        "      - 'css:a::attr(href)'\n"
+        "    transform: resolve_relative_url\n"
+        "    required: true\n"
+        "  published_at:\n"
+        "    expr:\n"
+        "      - 'css:time::attr(datetime)'\n"
+        "    transform: parse_iso_or_fuzzy_utc\n"
+        "    required: false\n"
+        "  body:\n"
+        "    expr:\n"
+        "      - 'css:p::text'\n"
+        "    required: true\n"
+    )
+    (selectors_dir / "sample.yaml").write_text(selector_yaml, encoding="utf-8")
+
+    cfg_path = global_ws / "config.yaml"
+    cfg_path.write_text(
+        (
+            'database_url: "sqlite:///faramir.db"\n'
+            "sources:\n"
+            "  - source_id: sample-site\n"
+            "    connector_type: static_html\n"
+            '    base_url: "https://sample.example.com/posts"\n'
+            '    selector_path: "selectors/sample.yaml"\n'
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("FARAMIR_HOME", str(global_ws))
+    monkeypatch.chdir(elsewhere)
+
+    # 1. Direct resolve_source_specs(..., base_dir=global_ws) resolves relative selector_path
+    loaded_cfg = load_app_config(cfg_path, environ={})
+    spec, raw_yaml, contract = resolve_source_specs(
+        loaded_cfg.sources[0],
+        build_default_registry(),
+        base_dir=global_ws,
+    )
+    assert spec.item_selector == "css:article.card"
+    assert "article.card" in raw_yaml
+    assert contract.source_id == "sample-site"
+
+    # 2. `faramir run` from unrelated empty CWD resolves FARAMIR_HOME/config.yaml + relative
+    #    selectors/sample.yaml and succeeds with zero FileNotFoundError
+    html_body = (
+        "<!doctype html><html><body>"
+        "<article class='card' data-id='1'><a href='/posts/1'>One</a>"
+        "<time datetime='2026-12-20T05:00:00Z'>Dec 20</time>"
+        "<p>Cross-CWD relative selector worked.</p></article>"
+        "</body></html>"
+    )
+    orig_build_container = build_container
+
+    def _mock_http_build_container(app_cfg: AppConfig, **kwargs: Any) -> AppContainer:
+        container = orig_build_container(app_cfg, **kwargs)
+        container.http_client._transport = httpx.MockTransport(
+            lambda req: (
+                httpx.Response(200, text="User-agent: *\nAllow: /\n")
+                if req.url.path == "/robots.txt"
+                else httpx.Response(200, text=html_body, headers={"content-type": "text/html"})
+            )
+        )
+        return container
+
+    monkeypatch.setattr(cli_mod, "build_container", _mock_http_build_container)
+    run_res = _RUNNER.invoke(cli_mod.app, ["run"])
+    assert run_res.exit_code == 0, run_res.output
+    assert (global_ws / "faramir.db").is_file()
+    assert list(elsewhere.iterdir()) == []
+
+    # 3. `faramir replay` passes config-relative memory_dir and config_dir
+    replay_kwargs: list[dict[str, Any]] = []
+
+    def _spy_replay_container(app_cfg: AppConfig, **kwargs: Any) -> AppContainer:
+        replay_kwargs.append(kwargs)
+        return _make_fake_container(
+            app_cfg,
+            quarantine_repo=_FakeQuarantineRepo([]),
+            replayer=object(),
+        )
+
+    monkeypatch.setattr(cli_mod, "build_container", _spy_replay_container)
+    replay_res = _RUNNER.invoke(cli_mod.app, ["replay"])
+    assert replay_res.exit_code == 0, replay_res.output
+    assert replay_kwargs[-1]["memory_dir"] == global_ws.resolve() / "memory"
+    assert replay_kwargs[-1]["config_dir"] == global_ws.resolve()
+
+    # 4. `faramir memory list` resolves $FARAMIR_HOME/memory automatically from elsewhere
+    mem_store = FileSiteMemoryStore(global_ws / "memory")
+    mem_store.record_facts("sample.example.com", last_status="succeeded")
+    mem_res = _RUNNER.invoke(cli_mod.app, ["--plain", "memory", "list"])
+    assert mem_res.exit_code == 0, mem_res.output
+    assert "sample.example.com" in mem_res.output
 
 

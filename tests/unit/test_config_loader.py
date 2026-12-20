@@ -20,11 +20,14 @@ from faramir.domain.selectors import SelectorConfig
 from faramir.infrastructure.config import (
     AppConfig,
     TagRuleConfig,
+    default_global_config_path,
     expand_env_vars,
+    get_faramir_home,
     load_app_config,
     load_data_contract,
     load_dotenv_if_present,
     load_selector_config,
+    resolve_config_path,
 )
 from faramir.infrastructure.db.sqlite import parse_sqlite_url
 from faramir.pipeline.tagger import TagRule
@@ -453,3 +456,63 @@ def test_gitignore_ignores_sqlite_database_files() -> None:
             check=False,
         )
         assert ignored.returncode == 0, f"{sample} should be ignored by .gitignore"
+
+
+def test_workspace_config_path_resolution_precedence_and_faramir_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    custom_home = tmp_path / "custom_home"
+    assert get_faramir_home(environ={"FARAMIR_HOME": f"  {custom_home}  "}) == custom_home
+    assert default_global_config_path(environ={"FARAMIR_HOME": str(custom_home)}) == (
+        custom_home / "config.yaml"
+    )
+    assert get_faramir_home(environ={}) == Path.home() / ".faramir"
+    assert default_global_config_path(environ={}) == Path.home() / ".faramir" / "config.yaml"
+
+    local_dir = tmp_path / "project"
+    local_dir.mkdir()
+    local_cfg = local_dir / "config.yaml"
+    local_cfg.write_text('database_url: "sqlite:///faramir.db"\n', encoding="utf-8")
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+
+    explicit_cfg = tmp_path / "explicit.yaml"
+    env_cfg = tmp_path / "env_primary.yaml"
+    env_legacy_cfg = tmp_path / "env_legacy.yaml"
+
+    full_env = {
+        "FARAMIR_CONFIG": str(env_cfg),
+        "FARAMIR_CONFIG_PATH": str(env_legacy_cfg),
+        "FARAMIR_HOME": str(custom_home),
+    }
+
+    # 1. Explicit --config wins over everything
+    assert resolve_config_path(explicit_cfg, cwd=local_dir, environ=full_env) == explicit_cfg
+
+    # 2. FARAMIR_CONFIG wins over FARAMIR_CONFIG_PATH, local ./config.yaml, and global home
+    assert resolve_config_path(None, cwd=local_dir, environ=full_env) == env_cfg
+
+    # 3. FARAMIR_CONFIG_PATH wins when FARAMIR_CONFIG is absent or blank
+    legacy_env = {
+        "FARAMIR_CONFIG": "   ",
+        "FARAMIR_CONFIG_PATH": str(env_legacy_cfg),
+        "FARAMIR_HOME": str(custom_home),
+    }
+    assert resolve_config_path(None, cwd=local_dir, environ=legacy_env) == env_legacy_cfg
+
+    # 4. Local ./config.yaml wins over global home when present
+    home_only_env = {"FARAMIR_HOME": str(custom_home)}
+    assert resolve_config_path(None, cwd=local_dir, environ=home_only_env) == local_cfg
+
+    # Preserves relative Path("config.yaml") when cwd=None and ./config.yaml exists
+    monkeypatch.chdir(local_dir)
+    assert resolve_config_path(None, environ=home_only_env) == Path("config.yaml")
+
+    # 5. Falls back to $FARAMIR_HOME/config.yaml when CWD has no config.yaml
+    assert resolve_config_path(None, cwd=empty_dir, environ=home_only_env) == (
+        custom_home / "config.yaml"
+    )
+    monkeypatch.chdir(empty_dir)
+    assert resolve_config_path(None, environ=home_only_env) == custom_home / "config.yaml"

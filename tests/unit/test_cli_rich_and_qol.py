@@ -792,3 +792,34 @@ def test_render_discovery_preview_sanitizes_cjk_and_emoji_on_cp1252_but_preserve
     assert "\U0001f680" in plain_utf_text
 
 
+def test_cli_init_global_workspace_mutual_exclusion_and_local_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    global_home = tmp_path / "isolated_home" / ".faramir"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.setenv("FARAMIR_HOME", str(global_home))
+    monkeypatch.chdir(work_dir)
+
+    # 1. --global creates $FARAMIR_HOME/config.yaml (including parent dir) and leaves CWD empty
+    res_global = _RUNNER.invoke(cli_mod.app, ["init", "--global", "--non-interactive"])
+    assert res_global.exit_code == 0, res_global.output
+    assert (global_home / "config.yaml").is_file()
+    assert list(work_dir.iterdir()) == []
+
+    # 2. --global + --output together fails cleanly with non-zero exit code
+    res_conflict = _RUNNER.invoke(
+        cli_mod.app,
+        ["init", "--global", "--output", str(work_dir / "foo.yaml"), "--non-interactive"],
+    )
+    assert res_conflict.exit_code != 0
+    assert "--global" in res_conflict.output and "--output" in res_conflict.output
+    assert not (work_dir / "foo.yaml").exists()
+
+    # 3. Plain `faramir init` still creates ./config.yaml in CWD
+    res_local = _RUNNER.invoke(cli_mod.app, ["init", "--non-interactive"])
+    assert res_local.exit_code == 0, res_local.output
+    assert (work_dir / "config.yaml").is_file()
+
+

@@ -4,6 +4,7 @@ import ast
 import asyncio
 import builtins
 import logging
+import os
 import subprocess
 import sys
 import threading
@@ -1030,7 +1031,11 @@ def test_cli_bare_tty_missing_config_confirm_creates_sqlite_config_and_launches(
     tmp_path: Path,
 ) -> None:
     launched: list[tuple[Path, AppConfig]] = []
-    monkeypatch.chdir(tmp_path)
+    cwd_dir = tmp_path / "empty_cwd"
+    cwd_dir.mkdir()
+    global_home = tmp_path / "global_home"
+    monkeypatch.setenv("FARAMIR_HOME", str(global_home))
+    monkeypatch.chdir(cwd_dir)
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setattr(cli_mod, "_is_interactive_terminal", lambda: True)
     monkeypatch.setattr(
@@ -1041,11 +1046,52 @@ def test_cli_bare_tty_missing_config_confirm_creates_sqlite_config_and_launches(
 
     result = _RUNNER.invoke(cli_mod.app, [], input="y\n")
     assert result.exit_code == 0, result.output
-    created_cfg = tmp_path / "config.yaml"
+    created_cfg = global_home / "config.yaml"
     assert created_cfg.is_file()
+    assert list(cwd_dir.iterdir()) == []
     assert len(launched) == 1
     assert launched[0][0].resolve() == created_cfg.resolve()
     assert launched[0][1].database_url.startswith("sqlite:///")
+
+
+def test_cli_bare_tty_existing_global_config_launches_from_unrelated_cwd(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    global_home = tmp_path / "global_home"
+    global_home.mkdir()
+    global_cfg, _, _ = _write_sqlite_config(global_home)
+    (global_home / ".env").write_text("FARAMIR_GLOBAL_ENV_CHECK=loaded_global\n", encoding="utf-8")
+
+    empty_cwd = tmp_path / "unrelated_cwd"
+    empty_cwd.mkdir()
+    dotenv_calls: list[Path | None] = []
+    launched: list[tuple[Path, AppConfig]] = []
+
+    monkeypatch.setenv("FARAMIR_HOME", str(global_home))
+    monkeypatch.chdir(empty_cwd)
+    monkeypatch.delenv("FARAMIR_GLOBAL_ENV_CHECK", raising=False)
+    monkeypatch.setattr(cli_mod, "_is_interactive_terminal", lambda: True)
+    from faramir.infrastructure.config import load_dotenv_if_present as real_load_dotenv
+
+    def _spy_load_dotenv(path: Path | None = None) -> Path | None:
+        dotenv_calls.append(path)
+        return real_load_dotenv(path)
+
+    monkeypatch.setattr(cli_mod, "load_dotenv_if_present", _spy_load_dotenv)
+    monkeypatch.setattr(
+        cli_mod,
+        "_load_tui_runner",
+        lambda: lambda *, config_path, config: launched.append((config_path, config)),
+    )
+
+    result = _RUNNER.invoke(cli_mod.app, [])
+    assert result.exit_code == 0, result.output
+    assert dotenv_calls == [global_cfg]
+    assert os.environ.get("FARAMIR_GLOBAL_ENV_CHECK") == "loaded_global"
+    assert len(launched) == 1
+    assert launched[0][0].resolve() == global_cfg.resolve()
+    assert list(empty_cwd.iterdir()) == []
 
 
 def test_cli_bare_tty_missing_config_decline_leaves_disk_untouched(
