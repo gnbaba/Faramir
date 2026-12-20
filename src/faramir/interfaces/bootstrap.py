@@ -199,8 +199,14 @@ def derive_fixture_base_url(connector_type: ConnectorType, source_url: str) -> s
     return source_url
 
 
-def resolve_default_fixtures_dir(environ: Mapping[str, str] | None = None) -> Path:
-    """Resolve golden fixtures root from env var, local repo, or container image."""
+def resolve_default_fixtures_dir(
+    environ: Mapping[str, str] | None = None,
+    *,
+    explicit: Path | None = None,
+) -> Path:
+    """Resolve golden fixtures root from explicit path, env, repo, container, or wheel."""
+    if explicit is not None:
+        return explicit
     env = os.environ if environ is None else environ
     configured = env.get("FARAMIR_FIXTURES_DIR", "").strip()
     if configured:
@@ -211,6 +217,10 @@ def resolve_default_fixtures_dir(environ: Mapping[str, str] | None = None) -> Pa
     container_path = Path("/app/fixtures")
     if container_path.is_dir():
         return container_path
+    resource = importlib.resources.files("faramir").joinpath("fixtures")
+    packaged_path = resource if isinstance(resource, Path) else Path(str(resource))
+    if packaged_path.is_dir():
+        return packaged_path
     return local_path
 
 

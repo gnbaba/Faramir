@@ -27,9 +27,9 @@ Scrape deterministically at **$0 LLM cost**, catch breakage before it pollutes y
 
 ## Highlights
 
-- **Zero-Config Local-First** — Defaults to local SQLite (WAL mode) with zero Docker or database setup; switch to PostgreSQL via `config.yaml` when deploying unattended.
+- **Zero-Config Local-First** — Defaults to local SQLite (WAL mode) with zero Docker or database setup; store your global workspace in `~/.faramir/` (`faramir init --global`) or per-project `./config.yaml`, and switch to PostgreSQL when deploying unattended.
 - **Interactive Terminal UI** — Launch directly with bare `faramir` for a 4-panel workspace (Status, Sources, Mentions, Quarantine), live activity log, command palette (`Ctrl+P`), and in-app BYOK LLM modal (`k`).
-- **Auto-Discovery (`faramir add`)** — Point Faramir at a public URL to auto-detect Discourse, Hacker News, RSS/Atom, or static HTML and preview parsed items before saving.
+- **Auto-Discovery & 2-Level Spidering (`faramir add`)** — Point Faramir at a public URL to auto-detect Discourse, Hacker News, RSS/Atom, or static HTML (with optional `--crawl-details` / TUI `Follow detail links` 2-level detail-page extraction) and preview parsed items before saving.
 - **Zero-LLM Default Path** — Routine runs execute deterministically through a 6-stage pipeline with `robots.txt` compliance, rate limiting, conditional `ETag`/`Last-Modified`, and SimHash deduplication.
 - **Contract-Gated Self-Healing** — Broken batches are quarantined *before* advancing checkpoints. `faramir heal` replays historical selector memory first ($0), then optionally calls any OpenAI-compatible BYOK model gated by golden fixtures.
 - **AI-Native via MCP** — Built-in read-only stdio MCP server (`faramir mcp`) so Claude, Cursor, or OpenCode can query your scraped mentions directly.
@@ -38,21 +38,28 @@ Scrape deterministically at **$0 LLM cost**, catch breakage before it pollutes y
 
 ## Quickstart (Local-First + Interactive TUI)
 
-Install with the optional interactive TUI extra using [`uv`](https://docs.astral.sh/uv/) (recommended — keeps dependencies isolated and registers `faramir` globally):
+Install as an isolated global CLI tool with [`uv`](https://docs.astral.sh/uv/) or [`pipx`](https://pipx.pypa.io/) (or editable from a local clone):
 
 ```bash
-git clone [https://github.com/gnbaba/Faramir.git](https://github.com/gnbaba/Faramir.git)
+# Isolated install via uv (recommended)
+uv tool install "faramir[tui]"
+# Or via pipx
+pipx install "faramir[tui]"
+# Or from a local checkout
+git clone https://github.com/gnbaba/Faramir.git
 cd Faramir
 uv tool install --editable ".[tui]"
 ```
 
-Launch Faramir with one command:
+Initialize a global workspace in `~/.faramir/` and check environment health from any directory:
 
 ```bash
+faramir init --global
+faramir doctor --offline
 faramir
 ```
 
-If no `config.yaml` exists in your current folder, Faramir prompts to create a zero-config SQLite starter config and drops you straight into the TUI.
+Faramir resolves configuration in order: `--config` -> `FARAMIR_CONFIG` / `FARAMIR_CONFIG_PATH` -> `./config.yaml` -> `~/.faramir/config.yaml` (overridable via `FARAMIR_HOME`). If no `config.yaml` exists, bare `faramir` prompts to create a starter SQLite workspace and opens the TUI.
 
 ### Interactive TUI Keybindings
 
@@ -91,9 +98,11 @@ Faramir enforces strict Clean / Layered Architecture (domain, ports, pipeline, c
 | Command | Description |
 | --- | --- |
 | `faramir` | Launch the interactive TUI in a TTY (falls back to `--help` in pipes/CI or when `faramir[tui]` is not installed). |
+| `faramir --version` / `-V` | Print the installed Faramir version and exit. |
 | `faramir ui [--config FILE]` | Explicitly launch the interactive Textual TUI. |
-| `faramir init [--config FILE]` | Generate a zero-config SQLite starter `config.yaml`. |
-| `faramir add <URL> [--config FILE]` | Auto-discover connector & selectors for a public URL and preview results before saving. |
+| `faramir init [--global] [--output FILE]` | Generate a zero-config SQLite starter `config.yaml` (in `~/.faramir/` with `--global`). |
+| `faramir doctor [--config FILE] [--offline] [--probe-completion] [--json]` | Run read-only diagnostics for workspace config, source specs, DB/migrations, fixtures, Playwright, and BYOK LLM health. |
+| `faramir add <URL> [--config FILE] [--crawl-details]` | Auto-discover connector & selectors for a public URL (with optional 2-level detail-page spidering) and preview results before saving. |
 | `faramir status [--config FILE]` | Display configured sources, backend status, mention counts, and pending quarantines. |
 | `faramir inspect [--config FILE] [--source SOURCE_ID]` | Inspect recent mentions or quarantined batches directly from the terminal. |
 | `faramir run [--config FILE] [--source SOURCE_ID]` | Execute configured sources once (zero-LLM default path). |
@@ -157,7 +166,8 @@ Faramir automatically loads a local `.env` file beside `config.yaml` (never comm
 | --- | --- | --- |
 | `DATABASE_URL` | PostgreSQL only | Connection URL referenced by `${DATABASE_URL}` in `config.yaml` (not required for default SQLite mode). |
 | `ALERT_WEBHOOK_URL` | No | Optional webhook destination (`generic`, `slack`, or `discord` format). |
-| `FARAMIR_CONFIG_PATH` | No | Fallback config path checked when `--config` is omitted. |
+| `FARAMIR_HOME` | No | Override the global workspace directory (defaults to `~/.faramir`). |
+| `FARAMIR_CONFIG` / `FARAMIR_CONFIG_PATH` | No | Fallback config path checked when `--config` is omitted. |
 | `FARAMIR_FIXTURES_DIR` | No | Override directory for golden fixtures (`tests/fixtures` locally, `/app/fixtures` in Docker). |
 | `FARAMIR_LLM_BASE_URL` | Opt-in BYOK | OpenAI-compatible API base URL (OpenAI, OpenRouter, NVIDIA NIM, Groq, Gemini, Ollama) used by `heal --use-llm` and static HTML drafting. |
 | `FARAMIR_LLM_MODEL` | Opt-in BYOK | Model identifier for the configured OpenAI-compatible provider. |

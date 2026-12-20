@@ -4,9 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "faramir"
-version = "0.1.0"
+version = "0.2.0"
 description = "Resilient multi-source signal ingestion and contract-guarded scraping core."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.7,<3.0",
@@ -51,6 +53,7 @@ packages = ["src/faramir"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "migrations" = "faramir/migrations"
+"tests/fixtures" = "faramir/fixtures"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
