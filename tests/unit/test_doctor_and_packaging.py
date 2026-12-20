@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.resources
 import io
 import json
@@ -82,17 +83,28 @@ def test_packaging_metadata_license_readme_and_packaged_fixtures(
 
     pyproject = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
+    assert project["name"] == "faramir-cli"
     assert project["version"] == "0.2.0"
     assert project["license"] == "MIT"
+    assert project["license-files"] == ["LICENSE"]
+    assert project["scripts"] == {"faramir": "faramir.interfaces.cli:app"}
     assert any(dep.startswith("textual") for dep in project["dependencies"])
     assert "tui" in project["optional-dependencies"]
     assert project["authors"] == [{"name": "Gian Baba"}]
     assert project["urls"]["Homepage"] == "https://github.com/gnbaba/Faramir"
     assert project["urls"]["Repository"] == "https://github.com/gnbaba/Faramir"
     assert project["urls"]["Issues"] == "https://github.com/gnbaba/Faramir/issues"
-    force_include = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+    wheel_cfg = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]
+    assert wheel_cfg["packages"] == ["src/faramir"]
+    force_include = wheel_cfg["force-include"]
     assert force_include["migrations"] == "faramir/migrations"
     assert force_include["tests/fixtures"] == "faramir/fixtures"
+
+    dist = importlib.metadata.distribution("faramir-cli")
+    assert dist.version == "0.2.0"
+    assert any(ep.name == "faramir" and ep.group == "console_scripts" for ep in dist.entry_points)
+    dist_files = {p.as_posix() for p in (dist.files or ())}
+    assert "faramir_cli-0.2.0.dist-info/licenses/LICENSE" in dist_files
 
     license_path = _REPO_ROOT / "LICENSE"
     assert license_path.is_file()
@@ -102,6 +114,9 @@ def test_packaging_metadata_license_readme_and_packaged_fixtures(
 
     readme_text = (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "v0.2.0" in readme_text
+    assert "uv tool install faramir-cli" in readme_text
+    assert "uv tool install --with playwright faramir-cli" in readme_text
+    assert "pipx install faramir-cli" in readme_text
     assert "faramir doctor" in readme_text
     assert "faramir init --global" in readme_text
     assert 'src="docs/' not in readme_text

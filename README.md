@@ -45,7 +45,7 @@ Scrape deterministically at **$0 LLM cost**, catch breakage before it pollutes y
 1. **Install Faramir** (`uv` handles Python automatically):
 
    ```bash
-   uv tool install faramir
+   uv tool install faramir-cli
    ```
 
 2. **Launch Faramir from any folder:**
@@ -73,14 +73,14 @@ Scrape deterministically at **$0 LLM cost**, catch breakage before it pollutes y
 **Optional JS browser support (Playwright):**
 
 ```bash
-uv tool install --with playwright faramir
+uv tool install --with playwright faramir-cli
 uv tool run --from playwright playwright install chromium
 ```
 
 **Install via `pipx`:**
 
 ```bash
-pipx install faramir
+pipx install faramir-cli
 ```
 
 **Local clone / contributing:**

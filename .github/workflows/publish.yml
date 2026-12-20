@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/faramir
+      url: https://pypi.org/p/faramir-cli
     permissions:
       id-token: write
     steps:
