@@ -1722,6 +1722,82 @@ def test_discovery_prefers_detail_structured_schema_over_listing_og_and_guards_s
     assert jobs_feed_url in section_fetcher.requested_urls
 
 
+@pytest.mark.parametrize(
+    "generic_selector",
+    [
+        "css:a::attr(href)",
+        "css: A::attr(HREF) ",
+        "css:a",
+        "xpath://a/@href",
+        "xpath://a",
+    ],
+)
+def test_evaluate_detail_draft_rejects_unmodified_generic_link_selector(
+    generic_selector: str,
+) -> None:
+    listing_url = "https://books.example.com/index.html"
+    detail_1 = "https://books.example.com/catalogue/book-1/index.html"
+    listing_html = (
+        "<!doctype html><html><body><nav><a href='/about'>About</a></nav><main>"
+        '<article class="pod"><a href="catalogue/book-1/index.html">Book One Title</a></article>'
+        '<article class="pod"><a href="catalogue/book-2/index.html">Book Two Title</a></article>'
+        '<article class="pod"><a href="catalogue/book-3/index.html">Book Three Title</a></article>'
+        "</main></body></html>"
+    )
+    detail_html = (
+        "<!doctype html><html><body>"
+        '<div class="product_main"><h1>Book One</h1>'
+        '<p class="price_color">£19.99</p>'
+        "</div></body></html>"
+    )
+    generic_detail_yaml = (
+        "version: '1.0.0'\n"
+        "connector_type: static_html\n"
+        "tier: 2\n"
+        "engine: parsel_html\n"
+        "item_selector: 'css:div.product_main'\n"
+        "detail_page:\n"
+        f"  link_selector: '{generic_selector}'\n"
+        "  max_detail_pages: 20\n"
+        "  same_origin_only: true\n"
+        "  skip_known_urls: true\n"
+        "fields:\n"
+        "  title:\n"
+        "    expr:\n"
+        "      - 'css:h1::text'\n"
+        "extra_fields:\n"
+        "  price: 'css:p.price_color::text'\n"
+    )
+    candidate_spec = parse_selector_yaml(generic_detail_yaml)
+
+    service, _ = _build_service(
+        {
+            listing_url: _doc(listing_url, listing_html),
+            detail_1: _doc(detail_1, detail_html),
+        }
+    )
+    preview = service._evaluate_detail_draft(
+        listing_doc=_doc(listing_url, listing_html),
+        sample_detail_doc=_doc(detail_1, detail_html),
+        source_id="books-example-com",
+        keywords=(),
+        candidate_spec=candidate_spec,
+        candidate_yaml=generic_detail_yaml,
+        js_shell_notes=(),
+        preset=ExtractionPreset.PRODUCT,
+        fields=(),
+    )
+
+    assert preview.contract_passed is False
+    assert preview.needs_manual_selectors is True
+    assert preview.custom_selector_yaml is None
+    assert preview.sample_mentions == ()
+    assert (
+        "Drafted detail_page.link_selector remained a generic anchor selector; "
+        "customize or re-probe to target listing item links."
+    ) in preview.notes
+
+
 
 
 

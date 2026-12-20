@@ -25,7 +25,11 @@ from faramir.infrastructure.llm import (
     list_llm_models,
     probe_llm_endpoint,
 )
-from faramir.infrastructure.llm.openai_repairer import _normalize_llm_selector_yaml
+from faramir.infrastructure.llm.openai_repairer import (
+    _extract_sanitized_provider_error,
+    _normalize_llm_selector_yaml,
+    _strip_inner_fence,
+)
 from faramir.ports.healing import SelectorRepairer
 
 CURRENT_YAML = (
@@ -1144,6 +1148,210 @@ def test_draft_static_html_selectors_dual_dom_budget_and_detail_page_normalizati
     assert proposal.proposed_spec.detail_page is not None
     assert proposal.proposed_spec.detail_page.link_selector == "css:article.pod h3 a::attr(href)"
     assert validate_repair_boundaries(template_spec, proposal.proposed_spec) is None
+
+
+def test_strip_inner_fence_recovers_first_yaml_block_in_multi_fence_and_prose_outputs() -> None:
+    multi_fence = f'```yaml\n{PROPOSED_YAML}```\n\n```json\n{{"note": "extra"}}\n```'
+    assert _strip_inner_fence(multi_fence) == PROPOSED_YAML.strip()
+
+    leading_prose = (
+        "Here is the drafted selector config:\n\n"
+        f"```YAML\n{PROPOSED_YAML}```\n\n"
+        "Tested against the sample DOM."
+    )
+    assert _strip_inner_fence(leading_prose) == PROPOSED_YAML.strip()
+
+    generic_fence = f"Draft:\n```\n{PROPOSED_YAML}```\nTrailing text."
+    assert _strip_inner_fence(generic_fence) == PROPOSED_YAML.strip()
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: _chat_response(
+                json.dumps({"proposed_yaml": multi_fence, "rationale": "Multi-fence YAML"})
+            )
+        )
+    )
+    repairer = OpenAICompatibleRepairer(
+        base_url="https://api.example.com/v1",
+        model="gpt-4o-mini",
+        client=client,
+    )
+    proposal = repairer.propose_repair(_report(), _current_spec())
+    assert proposal is not None
+    assert proposal.proposed_spec.item_selector == "css:article.card-v2"
+
+
+def test_provider_http_error_diagnostics_degraded_short_circuit_and_secret_redaction(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+
+    # 1. HTTP 400 upstream degradation raises LlmTransientError in 1 attempt (0 wasted retries)
+    degraded_calls = 0
+
+    def _degraded_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal degraded_calls
+        degraded_calls += 1
+        return httpx.Response(400, json={"detail": "DEGRADED function cannot be invoked"})
+
+    with httpx.Client(transport=httpx.MockTransport(_degraded_handler)) as client:
+        repairer = OpenAICompatibleRepairer(
+            base_url="https://integrate.api.nvidia.com/v1",
+            model="qwen/qwen3.5-397b-a17b",
+            client=client,
+            api_key="nvapi-secret-token-12345",
+        )
+        with pytest.raises(LlmTransientError) as degraded_exc:
+            repairer.propose_repair(_report(), _current_spec())
+
+    assert degraded_calls == 1
+    assert degraded_exc.value.status_code == 400
+    assert degraded_exc.value.category == LlmErrorCategory.PROVIDER_ERROR
+    assert "HTTP 400: DEGRADED function cannot be invoked" in degraded_exc.value.action_hint
+    assert "DEGRADED function cannot be invoked" in str(degraded_exc.value)
+    assert "nvapi-secret-token-12345" not in caplog.text
+
+    # 2. Secret-like tokens, control chars, non-ASCII, and >160 chars are sanitized & capped
+    leaky_resp = httpx.Response(
+        400,
+        json={
+            "error": {
+                "message": (
+                    "Auth failed:\tBearer tok_abc123 sk-proj-9999 nvapi-xyz789 "
+                    "ghp_1234567890 AIzaSySecret12345 café\n" + ("x" * 200)
+                )
+            }
+        },
+    )
+    sanitized = _extract_sanitized_provider_error(leaky_resp)
+    assert len(sanitized) <= 160
+    assert sanitized.isascii()
+    assert "\t" not in sanitized and "\n" not in sanitized
+    for secret in ("tok_abc123", "sk-proj-9999", "nvapi-xyz789", "ghp_1234567890", "AIzaSySecret"):
+        assert secret not in sanitized
+    assert "[redacted]" in sanitized
+
+    # 3. Genuine HTTP 400 schema/model errors still raise LlmPermanentError with sanitized detail
+    bad_model_calls = 0
+
+    def _bad_model_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal bad_model_calls
+        bad_model_calls += 1
+        return httpx.Response(
+            400,
+            json={"error": {"message": "Unknown model id; rejected key sk-leaked-42"}},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_bad_model_handler)) as client:
+        repairer = OpenAICompatibleRepairer(
+            base_url="https://api.openai.com/v1",
+            model="bad-model",
+            client=client,
+            api_key="sk-leaked-42",
+        )
+        with pytest.raises(LlmPermanentError) as perm_exc:
+            repairer.propose_repair(_report(), _current_spec())
+
+    assert bad_model_calls == 2  # 1 initial + 1 optional-param retry
+    assert perm_exc.value.status_code == 400
+    assert "Unknown model id" in perm_exc.value.action_hint
+    assert "sk-leaked-42" not in perm_exc.value.action_hint
+    assert "[redacted]" in perm_exc.value.action_hint
+
+
+def test_dual_dom_and_mention_prompt_hygiene_and_extra_fields_selector_type_coercion() -> None:
+    from datetime import UTC, datetime
+
+    from faramir.domain.selectors import DetailPageSpec
+
+    now = datetime(2026, 12, 20, 6, 0, tzinfo=UTC)
+    captured_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_prompts.append(body["messages"][1]["content"])
+        return _chat_response(
+            json.dumps({"proposed_yaml": PROPOSED_YAML, "rationale": "Prompt check"})
+        )
+
+    listing_doc = RawDocument(
+        url="https://shop.example.com/",
+        status_code=200,
+        content_type="text/html",
+        body="<main><article class='card'><a href='/item/1'>Item 1</a></article></main>",
+        fetched_at=now,
+    )
+    detail_doc = RawDocument(
+        url="https://shop.example.com/item/1",
+        status_code=200,
+        content_type="text/html",
+        body="<main><h1>Item 1</h1><span class='price'>$12.00</span></main>",
+        fetched_at=now,
+    )
+    detail_template = _current_spec().model_copy(
+        update={
+            "detail_page": DetailPageSpec(
+                link_selector="css:a::attr(href)",
+                max_detail_pages=20,
+                same_origin_only=True,
+                skip_known_urls=True,
+            )
+        }
+    )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        repairer = OpenAICompatibleRepairer(
+            base_url="https://api.example.com/v1",
+            model="gpt-4o-mini",
+            client=client,
+        )
+        # 1. Dual-DOM prompt with PRODUCT preset omits single-page product_pod example
+        repairer.draft_static_html_selectors(
+            listing_doc,
+            detail_template,
+            extraction_schema=PRESET_SCHEMAS[ExtractionPreset.PRODUCT],
+            detail_doc=detail_doc,
+        )
+        # 2. Single-page MENTION prompt includes compact fields/extra_fields syntax reminder
+        repairer.draft_static_html_selectors(
+            listing_doc,
+            _current_spec(),
+            extraction_schema=PRESET_SCHEMAS[ExtractionPreset.MENTION],
+        )
+
+    detail_prompt = captured_prompts[0]
+    assert "article.product_pod" not in detail_prompt
+    assert 'item_selector: "css:main"' in detail_prompt
+    assert 'link_selector: "css:article.card a::attr(href)"' in detail_prompt
+    assert "css:a::attr(href)" in detail_prompt
+    assert 'rel="next"' in detail_prompt
+
+    mention_prompt = captured_prompts[1]
+    assert "fields:" in mention_prompt
+    assert "extra_fields:" in mention_prompt
+    assert "never `selector` or `type` keys" in mention_prompt
+
+    # 3. extra_fields with hallucinated selector + type keys normalizes cleanly
+    hallucinated_extra_yaml = (
+        "version: '1.0.0'\n"
+        "connector_type: static_html\n"
+        "engine: parsel_html\n"
+        "tier: 2\n"
+        "item_selector: 'css:main'\n"
+        "fields:\n"
+        "  title:\n"
+        "    expr:\n"
+        "      - 'css:h1::text'\n"
+        "extra_fields:\n"
+        "  price:\n"
+        "    selector: 'span.price::text'\n"
+        "    type: 'price'\n"
+    )
+    normalized_yaml = _normalize_llm_selector_yaml(hallucinated_extra_yaml)
+    parsed_dict = yaml.safe_load(normalized_yaml)
+    assert parsed_dict["extra_fields"]["price"] == {"expr": ["css:span.price::text"]}
+    spec = parse_selector_yaml(normalized_yaml)
+    assert spec.extra_fields["price"].expr == ("css:span.price::text",)
 
 
 
