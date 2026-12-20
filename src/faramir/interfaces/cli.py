@@ -529,6 +529,13 @@ def add(
             help="Allow optional Playwright JS browser fallback (requires faramir[browser]).",
         ),
     ] = False,
+    crawl_details: Annotated[
+        bool,
+        typer.Option(
+            "--crawl-details/--no-crawl-details",
+            help="Draft 2-level listing-to-detail selectors from a sample detail page.",
+        ),
+    ] = False,
 ) -> None:
     """Auto-detect a public source URL, preview 3 rows, and append it to config.yaml."""
     if not config.is_file():
@@ -592,6 +599,7 @@ def add(
                 preset=parsed_preset,
                 fields=parsed_fields,
                 allow_browser_fallback=allow_browser,
+                crawl_details=crawl_details,
             )
     except (PolicyBlockedError, NeedsPaidApiError, FetchError, ValueError) as exc:
         typer.echo(f"Discovery failed: {_sanitize_error(exc)}", err=True)

@@ -566,6 +566,15 @@ Button:disabled {
     width: 1fr;
 }
 
+#add-options-row {
+    height: auto;
+    width: 1fr;
+}
+
+#add-crawl-details {
+    margin-left: 2;
+}
+
 #add-actions {
     margin-top: 0;
 }

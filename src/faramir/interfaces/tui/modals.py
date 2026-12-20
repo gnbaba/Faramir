@@ -74,6 +74,7 @@ class DiscoveryServiceLike(Protocol):
         preset: ExtractionPreset = ExtractionPreset.MENTION,
         fields: Sequence[ExtractionFieldSpec] = (),
         allow_browser_fallback: bool = False,
+        crawl_details: bool = False,
     ) -> DiscoveryPreview: ...
 
 
@@ -147,6 +148,7 @@ class AddSourceModal(ModalScreen[bool]):
         self._probed_preset: ExtractionPreset | None = None
         self._probed_fields: tuple[ExtractionFieldSpec, ...] = ()
         self._probed_auto_added_url: bool = False
+        self._probed_crawl_details: bool = False
         self._suggested_presets: tuple[PresetSuggestion, ...] = ()
         self._syncing_form: bool = False
         self._saved_presets: dict[str, CustomPresetTemplate] = {
@@ -211,12 +213,19 @@ class AddSourceModal(ModalScreen[bool]):
                     id="add-keywords-input",
                     classes="modal-field",
                 )
-                yield Checkbox(
-                    "Allow JS browser fallback",
-                    value=False,
-                    id="add-allow-browser",
-                    compact=True,
-                )
+                with Horizontal(id="add-options-row"):
+                    yield Checkbox(
+                        "Allow JS browser fallback",
+                        value=False,
+                        id="add-allow-browser",
+                        compact=True,
+                    )
+                    yield Checkbox(
+                        "Follow detail links",
+                        value=False,
+                        id="add-crawl-details",
+                        compact=True,
+                    )
                 yield Static(
                     "Enter a public URL and press Probe to auto-detect its connector.",
                     id="add-status",
@@ -302,6 +311,10 @@ class AddSourceModal(ModalScreen[bool]):
     def _on_custom_fields_changed(self) -> None:
         self._sync_save_button_staleness()
 
+    @on(Checkbox.Changed, "#add-crawl-details")
+    def _on_crawl_details_changed(self) -> None:
+        self._sync_save_button_staleness()
+
     def _is_drafted_selector_stale(self) -> bool:
         if self._preview is None or self._preview.custom_selector_yaml is None:
             return False
@@ -309,7 +322,12 @@ class AddSourceModal(ModalScreen[bool]):
             current_preset, current_fields, _slug, _auto = self._resolve_preset_selection()
         except ValueError:
             return True
-        return (current_preset, current_fields) != (self._probed_preset, self._probed_fields)
+        current_crawl_details = bool(self.query_one("#add-crawl-details", Checkbox).value)
+        return (current_preset, current_fields, current_crawl_details) != (
+            self._probed_preset,
+            self._probed_fields,
+            self._probed_crawl_details,
+        )
 
     def _sync_save_button_staleness(self, *, update_status: bool = True) -> bool:
         if self._preview is None:
@@ -321,10 +339,22 @@ class AddSourceModal(ModalScreen[bool]):
         is_stale = self._is_drafted_selector_stale()
         save_btn.disabled = is_stale
         if is_stale and update_status:
-            self.query_one("#add-status", Static).update(
+            try:
+                current_preset, current_fields, _slug, _auto = self._resolve_preset_selection()
+                preset_changed = (current_preset, current_fields) != (
+                    self._probed_preset,
+                    self._probed_fields,
+                )
+            except ValueError:
+                preset_changed = True
+            msg = (
                 "Preset or fields changed after selector drafting. "
                 "Press Probe to re-draft selectors before saving."
+                if preset_changed
+                else "Detail crawl option changed after selector drafting. "
+                "Press Probe to re-draft selectors before saving."
             )
+            self.query_one("#add-status", Static).update(msg)
         return is_stale
 
     def _set_suggested_presets(self, suggestions: tuple[PresetSuggestion, ...]) -> None:
@@ -417,14 +447,16 @@ class AddSourceModal(ModalScreen[bool]):
             return
         keywords = _parse_keywords(self.query_one("#add-keywords-input", Input).value)
         allow_browser = bool(self.query_one("#add-allow-browser", Checkbox).value)
+        crawl_details = bool(self.query_one("#add-crawl-details", Checkbox).value)
         self._preview = None
         self._set_suggested_presets(())
         self._probed_keywords = keywords
         self._probed_preset = None
         self._probed_fields = ()
         self._probed_auto_added_url = auto_added_url
+        self._probed_crawl_details = False
         self._set_busy(True, f"Probing {url}...")
-        self._probe_worker(url, keywords, preset, fields, allow_browser)
+        self._probe_worker(url, keywords, preset, fields, allow_browser, crawl_details)
 
     def _set_busy(self, busy: bool, message: str) -> None:
         self.query_one("#btn-probe", Button).disabled = busy
@@ -439,6 +471,7 @@ class AddSourceModal(ModalScreen[bool]):
         preset: ExtractionPreset,
         fields: tuple[ExtractionFieldSpec, ...],
         allow_browser_fallback: bool,
+        crawl_details: bool,
     ) -> None:
         try:
             with self._discovery_factory(
@@ -456,16 +489,24 @@ class AddSourceModal(ModalScreen[bool]):
                     preset=preset,
                     fields=fields,
                     allow_browser_fallback=allow_browser_fallback,
+                    crawl_details=crawl_details,
                 )
         except Exception as exc:
             self.app.call_from_thread(self._apply_probe_error, f"{type(exc).__name__}: {exc}")
             return
-        self.app.call_from_thread(self._apply_probe_result, preview, preset, fields)
+        self.app.call_from_thread(
+            self._apply_probe_result,
+            preview,
+            preset,
+            fields,
+            crawl_details,
+        )
 
     def _apply_probe_error(self, error_text: str) -> None:
         self._preview = None
         self._probed_preset = None
         self._probed_fields = ()
+        self._probed_crawl_details = False
         self._set_suggested_presets(())
         table = self.query_one("#add-preview-table", DataTable)
         table.clear()
@@ -477,10 +518,12 @@ class AddSourceModal(ModalScreen[bool]):
         preview: DiscoveryPreview,
         probed_preset: ExtractionPreset,
         probed_fields: tuple[ExtractionFieldSpec, ...],
+        probed_crawl_details: bool,
     ) -> None:
         self._preview = preview
         self._probed_preset = probed_preset
         self._probed_fields = probed_fields
+        self._probed_crawl_details = probed_crawl_details
         self._set_suggested_presets(preview.suggested_presets)
         contract_label = "PASS" if preview.contract_passed else "FAIL"
         lines = [
