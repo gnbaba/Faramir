@@ -1666,6 +1666,7 @@ class FaramirTuiApp(App[None]):
                 environ=self._environ,
                 cancel_token=cancel_token,
                 memory_dir=self._config_path.resolve().parent / "memory",
+                config_dir=self._config_path.resolve().parent,
             ) as container:
                 ensure_migrations_applied(container.pool)
                 runs: tuple[ScrapeRun, ...]
@@ -1742,6 +1743,7 @@ class FaramirTuiApp(App[None]):
                 environ=self._environ,
                 cancel_token=cancel_token,
                 memory_dir=self._config_path.resolve().parent / "memory",
+                config_dir=self._config_path.resolve().parent,
             ) as container:
                 if container.healing_engine is None:
                     raise RuntimeError("Healing engine is not configured on container.")
@@ -1756,7 +1758,11 @@ class FaramirTuiApp(App[None]):
                     return
 
                 connector = container.registry.create(source.connector_type, container.fetcher)
-                _, _, contract = resolve_source_specs(source, container.registry)
+                _, _, contract = resolve_source_specs(
+                    source,
+                    container.registry,
+                    base_dir=self._config_path.resolve().parent,
+                )
                 fixture_cases = discover_fixture_cases(source.connector_type, fixtures_root)
                 outcome = container.healing_engine.heal_batch(
                     batch=batch,

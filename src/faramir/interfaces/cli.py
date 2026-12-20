@@ -49,11 +49,13 @@ from faramir.harness.fixture_runner import (
 )
 from faramir.infrastructure.config import (
     AppConfig,
+    default_global_config_path,
     load_app_config,
     load_data_contract,
     load_dotenv_if_present,
     load_selector_config,
     parse_selector_yaml,
+    resolve_config_path,
 )
 from faramir.infrastructure.db import create_pool, run_migrations
 from faramir.infrastructure.db.sqlite import SqliteDatabase, run_sqlite_migrations
@@ -141,9 +143,18 @@ def _sanitize_error(exc: Exception) -> str:
     return text
 
 
+_CONFIG_OPTION_HELP = (
+    "Path to config.yaml (defaults to ./config.yaml if present, else ~/.faramir/config.yaml)."
+)
+
+
 def _load_config_or_exit(config_path: Path) -> AppConfig:
     if not config_path.is_file():
-        typer.echo(f"Config file not found: {config_path}", err=True)
+        typer.echo(
+            f"Config file not found: {config_path}. "
+            "Run 'faramir init --global' or 'faramir init' to create one.",
+            err=True,
+        )
         raise typer.Exit(code=2)
     load_dotenv_if_present(config_path)
     try:
@@ -164,8 +175,7 @@ def _resolve_migrate_database_url(config: Path | None, database_url: str | None)
     if database_url:
         return database_url
 
-    env_cfg = os.environ.get("FARAMIR_CONFIG_PATH", "").strip()
-    candidate = Path(env_cfg) if env_cfg else Path("config.yaml")
+    candidate = resolve_config_path(None)
     if candidate.is_file():
         return _load_config_or_exit(candidate).database_url
 
@@ -323,14 +333,14 @@ def main(
         )
         raise typer.Exit(code=0) from exc
 
-    config_path = Path("config.yaml")
+    config_path = resolve_config_path(None)
     if not config_path.is_file():
         should_create = typer.confirm(
-            f"No config.yaml found in {Path.cwd()}. Create starter config.yaml here?",
+            f"No config.yaml found. Create starter workspace at {config_path}?",
             default=True,
         )
         if not should_create:
-            typer.echo("Run 'faramir init' when ready.")
+            typer.echo("Run 'faramir init --global' or 'faramir init' when ready.")
             raise typer.Exit(code=0)
         try:
             _write_starter_config_atomically(config_path)
@@ -344,9 +354,17 @@ def main(
 @app.command()
 def init(
     output: Annotated[
-        Path,
+        Path | None,
         typer.Option("--output", help="Destination path for the generated config YAML."),
-    ] = Path("config.yaml"),
+    ] = None,
+    global_workspace: Annotated[
+        bool,
+        typer.Option(
+            "--global",
+            "-g",
+            help="Initialize the global workspace at ~/.faramir/config.yaml.",
+        ),
+    ] = False,
     force: Annotated[
         bool,
         typer.Option("--force", help="Overwrite an existing config file."),
@@ -364,9 +382,19 @@ def init(
     ] = None,
 ) -> None:
     """Generate a validated starter config.yaml (local SQLite default, optional PostgreSQL)."""
-    if output.exists() and not force:
+    if global_workspace and output is not None:
+        typer.echo("Cannot use --global and --output together; specify only one.", err=True)
+        raise typer.Exit(code=2)
+
+    target = (
+        default_global_config_path()
+        if global_workspace
+        else (output if output is not None else Path("config.yaml"))
+    )
+
+    if target.exists() and not force:
         typer.echo(
-            f"Config file already exists: {output} (use --force to overwrite)",
+            f"Config file already exists: {target} (use --force to overwrite)",
             err=True,
         )
         raise typer.Exit(code=1)
@@ -408,7 +436,8 @@ def init(
         include_webhook_comment=include_webhook,
     )
     try:
-        written_path = write_config_safely(yaml_text, output, force=force)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        written_path = write_config_safely(yaml_text, target, force=force)
     except FileExistsError as exc:
         typer.echo(_sanitize_error(exc), err=True)
         raise typer.Exit(code=1) from exc
@@ -476,9 +505,9 @@ def add(
     ctx: typer.Context,
     url: Annotated[str, typer.Argument(help="Public URL to detect and add to config.yaml.")],
     config: Annotated[
-        Path,
-        typer.Option("--config", help="Path to Faramir YAML config file."),
-    ] = Path("config.yaml"),
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
     source_id: Annotated[
         str | None,
         typer.Option("--source-id", help="Explicit source_id slug override."),
@@ -538,14 +567,16 @@ def add(
     ] = False,
 ) -> None:
     """Auto-detect a public source URL, preview 3 rows, and append it to config.yaml."""
-    if not config.is_file():
+    resolved_config = resolve_config_path(config)
+    if not resolved_config.is_file():
         typer.echo(
-            f"Config file not found: {config}. Run 'faramir init' first.",
+            f"Config file not found: {resolved_config}. "
+            "Run 'faramir init --global' or 'faramir init' to create one.",
             err=True,
         )
         raise typer.Exit(code=1)
 
-    parsed_preset, base_fields = _resolve_preset_option(preset, config)
+    parsed_preset, base_fields = _resolve_preset_option(preset, resolved_config)
     cli_fields: tuple[ExtractionFieldSpec, ...] = ()
     for spec in field or ():
         cli_fields = merge_field_specs(cli_fields, _parse_field_option(spec))
@@ -575,8 +606,8 @@ def add(
         except (ValueError, ValidationError) as exc:
             raise typer.BadParameter(f"Invalid --save-preset {save_preset!r}: {exc}") from exc
 
-    load_dotenv_if_present(config)
-    existing_ids = _read_existing_source_ids(config)
+    load_dotenv_if_present(resolved_config)
+    existing_ids = _read_existing_source_ids(resolved_config)
     parsed_keywords = tuple(
         item.strip() for item in (keywords or "").split(",") if item.strip()
     )
@@ -587,7 +618,7 @@ def add(
             status_spinner("Discovering public source...", enabled=rich_enabled),
             build_discovery_service(
                 enable_llm=not no_llm,
-                memory_dir=config.resolve().parent / "memory",
+                memory_dir=resolved_config.resolve().parent / "memory",
                 allow_browser_fallback=allow_browser,
             ) as discovery,
         ):
@@ -626,7 +657,8 @@ def add(
         )
     elif not yes:
         should_save = typer.confirm(
-            f"Add source '{preview.source_id}' ({preview.connector_type.value}) to {config}?",
+            f"Add source '{preview.source_id}' ({preview.connector_type.value}) "
+            f"to {resolved_config}?",
             default=True,
         )
         if not should_save:
@@ -649,40 +681,43 @@ def add(
             ),
         )
         append_source_to_config(
-            config_path=config,
+            config_path=resolved_config,
             source=new_source,
             custom_selector_yaml=selector_yaml_to_save,
         )
         saved_preset_path: Path | None = None
         if template_to_save is not None:
             saved_preset_path = save_preset_template(
-                presets_dir_for_config(config),
+                presets_dir_for_config(resolved_config),
                 template_to_save,
             )
     except (OSError, ValueError, ValidationError) as exc:
         typer.echo(f"Failed to update config: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
 
-    typer.echo(f"Added source '{preview.source_id}' ({preview.connector_type.value}) to {config}")
+    typer.echo(
+        f"Added source '{preview.source_id}' ({preview.connector_type.value}) to {resolved_config}"
+    )
     if saved_preset_path is not None and template_to_save is not None:
         typer.echo(f"Saved custom preset '{template_to_save.slug}' to {saved_preset_path}")
-    typer.echo(f"Next: faramir run --config {config} --source {preview.source_id}")
+    typer.echo(f"Next: faramir run --config {resolved_config} --source {preview.source_id}")
 
 
 @app.command()
 def status(
     ctx: typer.Context,
     config: Annotated[
-        Path,
-        typer.Option("--config", help="Path to Faramir YAML config file."),
-    ] = Path("config.yaml"),
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
     source: Annotated[
         str | None,
         typer.Option("--source", help="Show status only for the specified source_id."),
     ] = None,
 ) -> None:
     """Show per-source operational status directly from the configured database."""
-    app_config = _load_config_or_exit(config)
+    resolved_config = resolve_config_path(config)
+    app_config = _load_config_or_exit(resolved_config)
     if source is not None:
         matched = next((s for s in app_config.sources if s.source_id == source), None)
         if matched is None:
@@ -735,9 +770,9 @@ def status(
 def inspect(
     ctx: typer.Context,
     config: Annotated[
-        Path,
-        typer.Option("--config", help="Path to Faramir YAML config file."),
-    ] = Path("config.yaml"),
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
     source: Annotated[
         str | None,
         typer.Option("--source", help="Filter mentions by source_id."),
@@ -764,7 +799,8 @@ def inspect(
         raise typer.BadParameter("Expected --limit to be >= 1.")
     since_utc = _parse_since_utc(since)
 
-    app_config = _load_config_or_exit(config)
+    resolved_config = resolve_config_path(config)
+    app_config = _load_config_or_exit(resolved_config)
     rich_enabled = _use_rich(ctx)
     try:
         with (
@@ -843,9 +879,9 @@ def migrate(
 def run(
     ctx: typer.Context,
     config: Annotated[
-        Path,
-        typer.Option("--config", help="Path to Faramir YAML config file."),
-    ] = Path("config.yaml"),
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
     source: Annotated[
         str | None,
         typer.Option("--source", help="Run only the specified source_id."),
@@ -859,7 +895,9 @@ def run(
     ] = False,
 ) -> None:
     """Run configured sources once using the deterministic zero-LLM pipeline."""
-    app_config = _load_config_or_exit(config)
+    resolved_config = resolve_config_path(config)
+    config_dir = resolved_config.resolve().parent
+    app_config = _load_config_or_exit(resolved_config)
     if source is not None and not any(s.source_id == source for s in app_config.sources):
         typer.echo(f"Unknown source_id: {source}", err=True)
         raise typer.Exit(code=2)
@@ -872,7 +910,8 @@ def run(
                 app_config,
                 include_healing=False,
                 enable_llm=False,
-                memory_dir=config.resolve().parent / "memory",
+                memory_dir=config_dir / "memory",
+                config_dir=config_dir,
             ) as container,
         ):
             if not no_auto_migrate:
@@ -967,9 +1006,9 @@ def verify(
 @app.command()
 def heal(
     config: Annotated[
-        Path,
-        typer.Option("--config", help="Path to Faramir YAML config file."),
-    ] = Path("config.yaml"),
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
     source: Annotated[
         str | None,
         typer.Option("--source", help="Heal pending batches only for source_id."),
@@ -992,7 +1031,9 @@ def heal(
     ] = False,
 ) -> None:
     """Run bounded self-healing on pending quarantined batches (memory first, optional LLM)."""
-    app_config = _load_config_or_exit(config)
+    resolved_config = resolve_config_path(config)
+    config_dir = resolved_config.resolve().parent
+    app_config = _load_config_or_exit(resolved_config)
     fixtures_root = fixtures_dir if fixtures_dir is not None else resolve_default_fixtures_dir()
 
     if use_llm:
@@ -1013,7 +1054,8 @@ def heal(
         app_config,
         include_healing=True,
         enable_llm=use_llm,
-        memory_dir=config.resolve().parent / "memory",
+        memory_dir=config_dir / "memory",
+        config_dir=config_dir,
     ) as container:
         assert container.healing_engine is not None
         assert container.replayer is not None
@@ -1034,7 +1076,11 @@ def heal(
                 continue
 
             connector = container.registry.create(src.connector_type, container.fetcher)
-            _, _, contract = resolve_source_specs(src, container.registry)
+            _, _, contract = resolve_source_specs(
+                src,
+                container.registry,
+                base_dir=config_dir,
+            )
 
             prior_record = healed_records_by_source.get(batch.source_id)
             if prior_record is not None:
@@ -1115,9 +1161,9 @@ def heal(
 @app.command()
 def replay(
     config: Annotated[
-        Path,
-        typer.Option("--config", help="Path to Faramir YAML config file."),
-    ] = Path("config.yaml"),
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
     source: Annotated[
         str | None,
         typer.Option("--source", help="Replay batches only for source_id."),
@@ -1136,11 +1182,19 @@ def replay(
     if target_status is None:
         raise typer.BadParameter("Expected --status to be 'healed' or 'pending_review'.")
 
-    app_config = _load_config_or_exit(config)
+    resolved_config = resolve_config_path(config)
+    config_dir = resolved_config.resolve().parent
+    app_config = _load_config_or_exit(resolved_config)
     sources_by_id = {src.source_id: src for src in app_config.sources}
     had_failure = False
 
-    with build_container(app_config, include_healing=True, enable_llm=False) as container:
+    with build_container(
+        app_config,
+        include_healing=True,
+        enable_llm=False,
+        memory_dir=config_dir / "memory",
+        config_dir=config_dir,
+    ) as container:
         assert container.replayer is not None
         batches = container.quarantine_repo.list_by_status(target_status, source_id=source)
         if not batches:
@@ -1167,7 +1221,11 @@ def replay(
                 continue
 
             connector = container.registry.create(src.connector_type, container.fetcher)
-            _, _, contract = resolve_source_specs(src, container.registry)
+            _, _, contract = resolve_source_specs(
+                src,
+                container.registry,
+                base_dir=config_dir,
+            )
             outcome = container.replayer.replay_batch(
                 batch=batch,
                 parser=connector.parser,
@@ -1199,9 +1257,9 @@ def export(
         typer.Option("--format", help="Output format: jsonl or csv."),
     ] = "jsonl",
     config: Annotated[
-        Path,
-        typer.Option("--config", help="Path to Faramir YAML config file."),
-    ] = Path("config.yaml"),
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
     source: Annotated[
         str | None,
         typer.Option("--source", help="Filter exported mentions by source_id."),
@@ -1223,14 +1281,17 @@ def export(
         raise typer.BadParameter("Expected --limit to be >= 1.")
     since_utc = _parse_since_utc(since)
 
-    app_config = _load_config_or_exit(config)
+    resolved_config = resolve_config_path(config)
+    config_dir = resolved_config.resolve().parent
+    app_config = _load_config_or_exit(resolved_config)
     try:
         with build_container(
-        app_config,
-        include_healing=False,
-        enable_llm=False,
-        memory_dir=config.resolve().parent / "memory",
-    ) as container:
+            app_config,
+            include_healing=False,
+            enable_llm=False,
+            memory_dir=config_dir / "memory",
+            config_dir=config_dir,
+        ) as container:
             mentions = container.mention_repo.list_mentions(
                 source_id=source,
                 since=since_utc,
@@ -1262,9 +1323,9 @@ def _split_multi_flag(values: list[str] | None) -> tuple[str, ...] | None:
 @app.command(name="compile")
 def compile_mentions(
     config: Annotated[
-        Path,
-        typer.Option("--config", help="Path to Faramir YAML config file."),
-    ] = Path("config.yaml"),
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
     recipe: Annotated[
         str | None,
         typer.Option("--recipe", help="Load a saved compile recipe slug from recipes/<slug>.yaml."),
@@ -1342,7 +1403,8 @@ def compile_mentions(
     ] = None,
 ) -> None:
     """Compile multi-source mentions into CSV, JSONL, Markdown, or Obsidian Digest."""
-    recipes_dir = recipes_dir_for_config(config)
+    resolved_config = resolve_config_path(config)
+    recipes_dir = recipes_dir_for_config(resolved_config)
     if list_recipes_flag:
         saved = list_recipes(recipes_dir)
         if not saved:
@@ -1455,8 +1517,8 @@ def compile_mentions(
         typer.echo(f"Invalid compile options: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=2) from exc
 
-    app_config = _load_config_or_exit(config)
-    exports_dir = exports_dir_for_config(config)
+    app_config = _load_config_or_exit(resolved_config)
+    exports_dir = exports_dir_for_config(resolved_config)
     try:
         destination = (
             output
@@ -1495,9 +1557,9 @@ def compile_mentions(
 @app.command()
 def schedule(
     config: Annotated[
-        Path,
-        typer.Option("--config", help="Path to Faramir YAML config file."),
-    ] = Path("config.yaml"),
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
     health_host: Annotated[
         str | None,
         typer.Option("--health-host", help="Bind host for /health HTTP server."),
@@ -1522,12 +1584,15 @@ def schedule(
     if health_port is not None and not (1 <= health_port <= 65535):
         raise typer.BadParameter("Expected --health-port between 1 and 65535.")
 
-    app_config = _load_config_or_exit(config)
+    resolved_config = resolve_config_path(config)
+    config_dir = resolved_config.resolve().parent
+    app_config = _load_config_or_exit(resolved_config)
     with build_container(
         app_config,
         include_healing=False,
         enable_llm=False,
-        memory_dir=config.resolve().parent / "memory",
+        memory_dir=config_dir / "memory",
+        config_dir=config_dir,
     ) as container:
         if not no_auto_migrate:
             ensure_migrations_applied(container.pool)
@@ -1543,9 +1608,9 @@ def schedule(
 @app.command()
 def mcp(
     config: Annotated[
-        Path,
-        typer.Option("--config", help="Path to Faramir YAML config file."),
-    ] = Path("config.yaml"),
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
     print_config: Annotated[
         bool,
         typer.Option(
@@ -1555,10 +1620,11 @@ def mcp(
     ] = False,
 ) -> None:
     """Run the read-only Faramir MCP server over stdio (requires faramir[mcp])."""
+    resolved_config = resolve_config_path(config)
     if print_config:
-        typer.echo(json.dumps(build_mcp_client_config(config), indent=2))
+        typer.echo(json.dumps(build_mcp_client_config(resolved_config), indent=2))
         typer.echo(
-            f"Note: Faramir auto-loads .env next to {config.resolve()} at runtime.",
+            f"Note: Faramir auto-loads .env next to {resolved_config.resolve()} at runtime.",
             err=True,
         )
         return
@@ -1572,7 +1638,7 @@ def mcp(
         )
         raise typer.Exit(code=1) from exc
 
-    app_config = _load_config_or_exit(config)
+    app_config = _load_config_or_exit(resolved_config)
     try:
         run_mcp_stdio(app_config)
     except Exception as exc:
@@ -1583,9 +1649,9 @@ def mcp(
 @app.command()
 def ui(
     config: Annotated[
-        Path,
-        typer.Option("--config", help="Path to Faramir YAML config file."),
-    ] = Path("config.yaml"),
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
 ) -> None:
     """Launch the optional calm, keyboard-first Faramir TUI (requires faramir[tui])."""
     try:
@@ -1597,14 +1663,16 @@ def ui(
         )
         raise typer.Exit(code=1) from exc
 
-    if not config.is_file():
+    resolved_config = resolve_config_path(config)
+    if not resolved_config.is_file():
         typer.echo(
-            f"Config file not found: {config}. Run 'faramir init' first.",
+            f"Config file not found: {resolved_config}. "
+            "Run 'faramir init --global' or 'faramir init' to create one.",
             err=True,
         )
         raise typer.Exit(code=1)
 
-    _launch_tui_with_config(config, run_tui_fn)
+    _launch_tui_with_config(resolved_config, run_tui_fn)
 
 
 def _resolve_memory_dir(config: Path | None, memory_dir: Path | None) -> Path:
@@ -1612,6 +1680,9 @@ def _resolve_memory_dir(config: Path | None, memory_dir: Path | None) -> Path:
         return memory_dir
     if config is not None:
         return config.resolve().parent / "memory"
+    auto_cfg = resolve_config_path(None)
+    if auto_cfg.exists():
+        return auto_cfg.resolve().parent / "memory"
     return Path("memory")
 
 
