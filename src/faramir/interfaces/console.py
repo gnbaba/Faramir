@@ -403,38 +403,56 @@ def render_memory_list(
     rich_enabled: bool = False,
     console: Console | None = None,
 ) -> None:
-    """Render `faramir memory list` playbooks as plain lines or a Rich table."""
+    """Render `faramir memory list` playbooks as CP1252-safe plain lines or a Rich table."""
     if not playbooks:
         msg = "No site memory playbooks found."
         if rich_enabled:
             _resolve_rich_console(console).print(msg)
         else:
-            typer.echo(msg)
+            typer.echo(_sanitize_for_stream(msg, sys.stdout))
         return
 
     if not rich_enabled:
         for pb in playbooks:
-            typer.echo(
+            line = (
                 f"{pb.domain}: requires_js={str(pb.requires_js).lower()} "
+                f"health={pb.strategy_health} "
+                f"retired={len(pb.superseded_lessons)} "
                 f"verified_preset={pb.verified_preset or '-'} "
                 f"last_status={pb.last_status or '-'}"
             )
+            typer.echo(_sanitize_for_stream(line, sys.stdout))
         return
+
+    out = _resolve_rich_console(console)
+    target_stream = getattr(out, "file", sys.stdout)
+
+    def _safe(text: str) -> str:
+        return escape(_sanitize_for_stream(text, target_stream))
 
     table = Table(title="Site Scraping Memory", box=box.ROUNDED)
     table.add_column("domain", style="bold", overflow="fold")
     table.add_column("requires_js")
+    table.add_column("health")
+    table.add_column("retired", justify="right")
     table.add_column("verified_preset", overflow="fold")
     table.add_column("last_status", overflow="fold")
     for pb in playbooks:
         js_badge = "[bold yellow]true[/bold yellow]" if pb.requires_js else "[green]false[/green]"
-        table.add_row(
-            escape(pb.domain),
-            js_badge,
-            escape(pb.verified_preset or "-"),
-            _format_status_badge(pb.last_status or "never"),
+        health_badge = (
+            "[bold red]degraded[/bold red]"
+            if pb.strategy_health == "degraded"
+            else "[bold green]healthy[/bold green]"
         )
-    _resolve_rich_console(console).print(table)
+        table.add_row(
+            _safe(pb.domain),
+            js_badge,
+            health_badge,
+            str(len(pb.superseded_lessons)),
+            _safe(pb.verified_preset or "-"),
+            _format_status_badge(_sanitize_for_stream(pb.last_status or "never", target_stream)),
+        )
+    out.print(table)
 
 
 def render_memory_show(
@@ -443,39 +461,86 @@ def render_memory_show(
     rich_enabled: bool = False,
     console: Console | None = None,
 ) -> None:
-    """Render `faramir memory show <domain>` frontmatter summary and operator notes."""
+    """Render `faramir memory show <domain>` frontmatter summary, history, and notes."""
     verified_at = (
         playbook.last_verified_at.isoformat() if playbook.last_verified_at is not None else "-"
     )
     extra_fields = (
         ", ".join(playbook.verified_extra_fields) if playbook.verified_extra_fields else "-"
     )
-    notes = playbook.operator_notes.strip()
+    detail_selector = playbook.verified_detail_link_selector or "-"
+    pagination_mode = playbook.verified_pagination_mode or "-"
+    notes = playbook.operator_notes.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+    lesson_lines: list[str] = []
+    for lesson in playbook.superseded_lessons:
+        parts = [f"- [{lesson.status}] item={lesson.item_selector}"]
+        if lesson.detail_link_selector is not None:
+            parts.append(f"detail={lesson.detail_link_selector}")
+        if lesson.failure_reason is not None:
+            parts.append(f"reason={lesson.failure_reason}")
+        ts = lesson.superseded_at or lesson.recorded_at
+        if ts is not None:
+            parts.append(f"at={ts.isoformat()}")
+        lesson_lines.append(" ".join(parts))
 
     if not rich_enabled:
-        typer.echo(f"domain: {playbook.domain}")
-        typer.echo(f"requires_js: {str(playbook.requires_js).lower()}")
-        typer.echo(f"verified_preset: {playbook.verified_preset or '-'}")
-        typer.echo(f"verified_item_selector: {playbook.verified_item_selector or '-'}")
-        typer.echo(f"verified_extra_fields: {extra_fields}")
-        typer.echo(f"last_verified_at: {verified_at}")
-        typer.echo(f"last_status: {playbook.last_status or '-'}")
+        lines = [
+            f"domain: {playbook.domain}",
+            f"requires_js: {str(playbook.requires_js).lower()}",
+            f"strategy_health: {playbook.strategy_health}",
+            f"consecutive_failures: {playbook.consecutive_failures}",
+            f"verified_preset: {playbook.verified_preset or '-'}",
+            f"verified_item_selector: {playbook.verified_item_selector or '-'}",
+            f"verified_detail_link_selector: {detail_selector}",
+            f"verified_pagination_mode: {pagination_mode}",
+            f"verified_extra_fields: {extra_fields}",
+            f"last_verified_at: {verified_at}",
+            f"last_status: {playbook.last_status or '-'}",
+        ]
+        for line in lines:
+            typer.echo(_sanitize_for_stream(line, sys.stdout))
+        if lesson_lines:
+            typer.echo("")
+            typer.echo("Superseded / Failed Strategies:")
+            for line in lesson_lines:
+                typer.echo(_sanitize_for_stream(f"  {line}", sys.stdout))
         if notes:
             typer.echo("")
-            typer.echo(notes)
+            typer.echo(_sanitize_for_stream(notes, sys.stdout))
         return
 
     out = _resolve_rich_console(console)
-    out.print(f"[bold]{escape(playbook.domain)}[/bold]")
+    target_stream = getattr(out, "file", sys.stdout)
+
+    def _safe(text: str) -> str:
+        return escape(_sanitize_for_stream(text, target_stream))
+
+    health_badge = (
+        "[bold red]degraded[/bold red]"
+        if playbook.strategy_health == "degraded"
+        else "[bold green]healthy[/bold green]"
+    )
+    out.print(f"[bold]{_safe(playbook.domain)}[/bold]")
     out.print(f"  requires_js: {str(playbook.requires_js).lower()}")
-    out.print(f"  verified_preset: {escape(playbook.verified_preset or '-')}")
-    out.print(f"  verified_item_selector: {escape(playbook.verified_item_selector or '-')}")
-    out.print(f"  verified_extra_fields: {escape(extra_fields)}")
-    out.print(f"  last_verified_at: {escape(verified_at)}")
-    out.print(f"  last_status: {_format_status_badge(playbook.last_status or 'never')}")
+    out.print(f"  strategy_health: {health_badge}")
+    out.print(f"  consecutive_failures: {playbook.consecutive_failures}")
+    out.print(f"  verified_preset: {_safe(playbook.verified_preset or '-')}")
+    out.print(f"  verified_item_selector: {_safe(playbook.verified_item_selector or '-')}")
+    out.print(f"  verified_detail_link_selector: {_safe(detail_selector)}")
+    out.print(f"  verified_pagination_mode: {_safe(pagination_mode)}")
+    out.print(f"  verified_extra_fields: {_safe(extra_fields)}")
+    out.print(f"  last_verified_at: {_safe(verified_at)}")
+    status_text = _sanitize_for_stream(playbook.last_status or "never", target_stream)
+    out.print(f"  last_status: {_format_status_badge(status_text)}")
+    if lesson_lines:
+        out.print("")
+        out.print("[bold]Superseded / Failed Strategies:[/bold]")
+        for line in lesson_lines:
+            out.print(f"  {_safe(line)}")
     if notes:
         out.print("")
-        out.print(escape(notes))
+        out.print(_safe(notes))
 
 
 _DOCTOR_STATUS_BADGES: dict[str, tuple[str, str]] = {

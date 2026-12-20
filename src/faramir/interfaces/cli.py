@@ -1636,6 +1636,16 @@ def schedule(
             help="Skip automatic idempotent SQL migrations before scheduling.",
         ),
     ] = False,
+    auto_heal: Annotated[
+        bool,
+        typer.Option(
+            "--auto-heal/--no-auto-heal",
+            help=(
+                "Automatically attempt self-healing ($0 replay first, then BYOK LLM if "
+                "configured) and replay when a scheduled run quarantines."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Run the unattended APScheduler loop with /health endpoint (zero-LLM default path)."""
     if health_port is not None and not (1 <= health_port <= 65535):
@@ -1646,8 +1656,8 @@ def schedule(
     app_config = _load_config_or_exit(resolved_config)
     with build_container(
         app_config,
-        include_healing=False,
-        enable_llm=False,
+        include_healing=auto_heal,
+        enable_llm=auto_heal,
         memory_dir=config_dir / "memory",
         config_dir=config_dir,
     ) as container:
@@ -1658,6 +1668,7 @@ def schedule(
             health_host=health_host,
             health_port=health_port,
             run_on_start=run_on_start,
+            auto_heal=auto_heal,
         )
         runner.start()
 

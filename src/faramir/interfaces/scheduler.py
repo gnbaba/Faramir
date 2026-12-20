@@ -9,11 +9,84 @@ from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
 
+from faramir.domain.enums import QuarantineStatus, RunStatus
 from faramir.domain.models import ScrapeRun, SourceConfig
-from faramir.interfaces.bootstrap import AppContainer, run_single_source, seed_source_selectors
+from faramir.healing.loop import HealOutcome
+from faramir.infrastructure.config import parse_selector_yaml
+from faramir.interfaces.bootstrap import (
+    AppContainer,
+    discover_fixture_cases,
+    format_selector_version,
+    resolve_default_fixtures_dir,
+    resolve_source_specs,
+    run_single_source,
+    seed_source_selectors,
+)
 from faramir.interfaces.health import HealthServer, check_db_health
 
 logger = logging.getLogger(__name__)
+
+_HEALED_STATUSES = frozenset({"healed_from_memory", "healed_by_llm"})
+
+
+def _default_auto_heal_source(container: AppContainer, source: SourceConfig) -> HealOutcome | None:
+    """Attempt bounded self-healing and batch replay for the latest pending batch."""
+    if container.healing_engine is None:
+        return None
+    pending = container.quarantine_repo.list_pending(source_id=source.source_id)
+    if not pending:
+        return None
+    batch = max(pending, key=lambda item: item.created_at)
+    active_record = container.selector_repo.get_active(source.source_id)
+    if active_record is None:
+        return None
+
+    connector = container.registry.create(source.connector_type, container.fetcher)
+    _, _, contract = resolve_source_specs(
+        source,
+        container.registry,
+        base_dir=container.config_dir,
+    )
+    fixture_cases = discover_fixture_cases(source.connector_type, resolve_default_fixtures_dir())
+    outcome = container.healing_engine.heal_batch(
+        batch=batch,
+        parser=connector.parser,
+        source=source,
+        current_spec=parse_selector_yaml(active_record.spec_yaml),
+        current_spec_yaml=active_record.spec_yaml,
+        contract=contract,
+        fixture_cases=fixture_cases,
+    )
+    if (
+        (outcome.status in _HEALED_STATUSES or outcome.activated_record is not None)
+        and outcome.activated_record is not None
+        and container.replayer is not None
+    ):
+        try:
+            repaired_spec = parse_selector_yaml(outcome.activated_record.spec_yaml)
+            repaired_version = format_selector_version(outcome.activated_record)
+            replay_outcome = container.replayer.replay_batch(
+                batch=batch.model_copy(update={"status": QuarantineStatus.HEALED}),
+                parser=connector.parser,
+                source=source,
+                selector_config=repaired_spec,
+                contract=contract,
+                selector_version=repaired_version,
+            )
+            logger.info(
+                "Scheduled auto-heal replay source=%s replayed=%s upserted=%d",
+                source.source_id,
+                replay_outcome.replayed,
+                replay_outcome.items_upserted,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Scheduled auto-heal replay failed source=%s (%s: %s)",
+                source.source_id,
+                type(exc).__name__,
+                exc,
+            )
+    return outcome
 
 
 class SourceScheduler:
@@ -27,6 +100,8 @@ class SourceScheduler:
         health_port: int | None = None,
         run_on_start: bool = False,
         source_runner: Callable[[AppContainer, SourceConfig], ScrapeRun] | None = None,
+        auto_heal: bool = False,
+        heal_runner: Callable[[AppContainer, SourceConfig], HealOutcome | None] | None = None,
     ) -> None:
         self._container = container
         self._health_host = (
@@ -39,6 +114,12 @@ class SourceScheduler:
         self._source_runner: Callable[[AppContainer, SourceConfig], ScrapeRun] = (
             source_runner if source_runner is not None else run_single_source
         )
+        self._auto_heal = auto_heal
+        self._heal_runner: Callable[[AppContainer, SourceConfig], HealOutcome | None] = (
+            heal_runner if heal_runner is not None else _default_auto_heal_source
+        )
+        self._attempted_heal_fingerprints: dict[str, str] = {}
+        self._heal_guard_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._health_server: HealthServer | None = None
         self._scheduler: BackgroundScheduler | None = None
@@ -66,6 +147,59 @@ class SourceScheduler:
             if bool(getattr(src, "enabled", True))
         )
 
+    def _maybe_auto_heal(self, source: SourceConfig) -> None:
+        spec_hash: str | None = None
+        try:
+            active_record = self._container.selector_repo.get_active(source.source_id)
+            spec_hash = active_record.spec_hash if active_record is not None else None
+            if spec_hash is not None:
+                with self._heal_guard_lock:
+                    if self._attempted_heal_fingerprints.get(source.source_id) == spec_hash:
+                        logger.info(
+                            "Skipping auto-heal for %s: already attempted for current "
+                            "selector spec_hash",
+                            source.source_id,
+                        )
+                        return
+
+            outcome = self._heal_runner(self._container, source)
+            healed = outcome is not None and outcome.status in _HEALED_STATUSES
+            with self._heal_guard_lock:
+                if healed:
+                    self._attempted_heal_fingerprints.pop(source.source_id, None)
+                elif spec_hash is not None:
+                    self._attempted_heal_fingerprints[source.source_id] = spec_hash
+
+            if healed and outcome is not None:
+                version = (
+                    outcome.activated_record.version
+                    if outcome.activated_record is not None
+                    else "-"
+                )
+                logger.info(
+                    "Scheduled auto-heal succeeded source=%s status=%s version=%s",
+                    source.source_id,
+                    outcome.status,
+                    version,
+                )
+            else:
+                status = outcome.status if outcome is not None else "skipped"
+                logger.warning(
+                    "Scheduled auto-heal did not activate selector source=%s status=%s",
+                    source.source_id,
+                    status,
+                )
+        except Exception as exc:
+            if spec_hash is not None:
+                with self._heal_guard_lock:
+                    self._attempted_heal_fingerprints[source.source_id] = spec_hash
+            logger.warning(
+                "Scheduled auto-heal raised error for source=%s (%s: %s)",
+                source.source_id,
+                type(exc).__name__,
+                exc,
+            )
+
     def _run_job(self, source: SourceConfig) -> None:
         try:
             run = self._source_runner(self._container, source)
@@ -76,6 +210,8 @@ class SourceScheduler:
                 run.items_fetched,
                 run.items_upserted,
             )
+            if self._auto_heal and run.status == RunStatus.QUARANTINED:
+                self._maybe_auto_heal(source)
         except Exception as exc:
             logger.exception(
                 "Scheduled run raised unhandled error for source=%s (%s)",
