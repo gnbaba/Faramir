@@ -333,6 +333,28 @@ class SqliteMentionRepository:
             row = cur.fetchone()
         return _row_to_mention(row) if row is not None else None
 
+    def find_by_keys(
+        self, source_id: str, external_ids: Sequence[str]
+    ) -> Mapping[str, Mention]:
+        """Return persisted mentions for source_id keyed by external_id."""
+        if not external_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(external_ids))
+        found: dict[str, Mention] = {}
+        with self._db.connection() as conn, conn.cursor() as cur:
+            for offset in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
+                chunk = unique_ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
+                placeholders = ", ".join("?" for _ in chunk)
+                cur.execute(
+                    f"SELECT {_SELECT_MENTION_COLS} FROM mentions "
+                    f"WHERE source_id = ? AND external_id IN ({placeholders})",
+                    (source_id, *chunk),
+                )
+                for row in cur.fetchall():
+                    mention = _row_to_mention(row)
+                    found[mention.external_id] = mention
+        return found
+
     def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
         """Return persisted mention counts keyed by source_id."""
         if source_id is not None:

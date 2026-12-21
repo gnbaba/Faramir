@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from faramir.infrastructure.db.sqlite.change_repo import SqliteChangeEventRepository
 from faramir.infrastructure.db.sqlite.checkpoint_repo import SqliteCheckpointRepository
 from faramir.infrastructure.db.sqlite.database import (
     SqliteDatabase,
@@ -13,6 +14,7 @@ from faramir.infrastructure.db.sqlite.run_repo import SqliteRunRepository
 from faramir.infrastructure.db.sqlite.selector_repo import SqliteSelectorRepository
 
 __all__ = [
+    "SqliteChangeEventRepository",
     "SqliteCheckpointRepository",
     "SqliteDatabase",
     "SqliteHttpCache",

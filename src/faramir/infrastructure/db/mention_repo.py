@@ -316,6 +316,23 @@ class PostgresMentionRepository:
             row = cur.fetchone()
         return _row_to_mention(row) if row is not None else None
 
+    def find_by_keys(
+        self, source_id: str, external_ids: Sequence[str]
+    ) -> Mapping[str, Mention]:
+        """Return persisted mentions for source_id keyed by external_id."""
+        if not external_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(external_ids))
+        sql = (
+            f"SELECT {_SELECT_MENTION_COLS} FROM mentions "
+            "WHERE source_id = %s AND external_id = ANY(%s)"
+        )
+        with self._pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, (source_id, unique_ids))
+            rows = cur.fetchall()
+        mentions = (_row_to_mention(row) for row in rows)
+        return {m.external_id: m for m in mentions}
+
     def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
         """Return persisted mention counts keyed by source_id."""
         if source_id is not None:
