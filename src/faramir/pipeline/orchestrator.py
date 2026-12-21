@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
+from faramir.domain import changes as dch
 from faramir.domain import contracts as dc
 from faramir.domain import enums as de
 from faramir.domain import exceptions as dx
@@ -19,6 +20,7 @@ from faramir.domain.html_cleaner import (
 from faramir.domain.memory import normalize_domain_key, sanitize_reason_code
 from faramir.domain.schemas import resolve_extraction_schema
 from faramir.domain.selectors import SelectorConfig
+from faramir.pipeline.differ import ChangeDiffer
 from faramir.pipeline.normalizer import canonicalize_url
 from faramir.pipeline.tagger import matches_source_keywords
 from faramir.ports import processing as proc
@@ -116,6 +118,8 @@ class PipelineOrchestrator:
         deduplicator: proc.Deduplicator, tagger: proc.Tagger, alert_sink: AlertSink,
         simhash_window_days: int = 14, clock: Callable[[], datetime] | None = None,
         memory_store: SiteMemoryStore | None = None,
+        change_repo: repos.ChangeEventRepository | None = None,
+        differ: ChangeDiffer | None = None,
     ) -> None:
         self._run_repo, self._mention_repo = run_repo, mention_repo
         self._checkpoint_repo, self._quarantine_repo = checkpoint_repo, quarantine_repo
@@ -124,6 +128,8 @@ class PipelineOrchestrator:
         self._simhash_window_days = simhash_window_days
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
         self._memory_store = memory_store
+        self._change_repo = change_repo
+        self._differ = differ or ChangeDiffer()
 
     def run_source(
         self, *, source: dm.SourceConfig, connector: Connector,
@@ -162,7 +168,7 @@ class PipelineOrchestrator:
         cancel_token: CancellationToken | None = None,
     ) -> dm.ScrapeRun:
         cp = self._checkpoint_repo.get(source.source_id)
-        raw, doc, not_mod, all_304, cursor, used_browser = self._collect(
+        raw, doc, not_mod, all_304, cursor, used_browser, partial_reasons = self._collect(
             source, connector, selector_config, cp, cancel_token
         )
         if cancel_token is not None:
@@ -192,14 +198,23 @@ class PipelineOrchestrator:
         matched = [m for m in norm.mentions if matches_source_keywords(m, source)]
         dedupe = self._dedupe(matched)
         tagged = tuple(self._tagger.tag(m, source) for m in dedupe.unique_mentions)
-        upserted = self._mention_repo.upsert_batch(tagged, run.run_id) if tagged else 0
+        upserted, change_meta = self._persist_and_detect_changes(
+            run=run,
+            source=source,
+            raw=raw,
+            tagged=tagged,
+            all_304=all_304,
+            partial_reasons=partial_reasons,
+        )
         self._save_checkpoint(source.source_id, raw, cp, cursor)
+        run_meta = {**run.run_meta, **change_meta} if change_meta else run.run_meta
         finished = run.model_copy(update={
             "status": de.RunStatus.SUCCEEDED, "finished_at": self._clock(),
             "items_fetched": len(raw), "items_upserted": upserted,
             "items_deduped": dedupe.exact_duplicates_dropped, "http_not_modified": not_mod,
             "items_dropped": norm.dropped_count + (len(norm.mentions) - len(matched)),
             "null_rates": dict(report.null_rates), "contract_passed": True,
+            "run_meta": run_meta,
         })
         self._run_repo.finish_run(finished)
         if len(raw) > 0:
@@ -234,19 +249,130 @@ class PipelineOrchestrator:
             if canon in stored
         }
 
+    def _persist_and_detect_changes(
+        self,
+        *,
+        run: dm.ScrapeRun,
+        source: dm.SourceConfig,
+        raw: Sequence[dm.RawMention],
+        tagged: Sequence[dm.Mention],
+        all_304: bool,
+        partial_reasons: tuple[str, ...],
+    ) -> tuple[int, dict[str, object]]:
+        if self._change_repo is None:
+            upserted = self._mention_repo.upsert_batch(tagged, run.run_id) if tagged else 0
+            return upserted, {}
+
+        detected_at = self._clock()
+        prior_count = self._mention_repo.count_by_source(source.source_id).get(
+            source.source_id, 0
+        )
+        existing_by_id = (
+            self._mention_repo.find_by_keys(
+                source.source_id, [m.external_id for m in tagged]
+            )
+            if tagged
+            else {}
+        )
+
+        snapshot_incomplete_reason: str | None = None
+        if all_304:
+            snapshot_incomplete_reason = "all_not_modified"
+        elif partial_reasons:
+            snapshot_incomplete_reason = partial_reasons[0]
+        elif not raw:
+            snapshot_incomplete_reason = "empty_snapshot"
+
+        skip_reason: str | None
+        if not source.detect_removals:
+            skip_reason = "detect_removals_disabled"
+        elif prior_count == 0:
+            skip_reason = "cold_start_baseline"
+        else:
+            skip_reason = snapshot_incomplete_reason
+
+        removed_events: tuple[dch.ChangeEvent, ...] = ()
+        relisted_ids: frozenset[str] = frozenset()
+
+        if source.detect_removals and snapshot_incomplete_reason is None:
+            snapshot_norm = self._normalizer.normalize(raw, source)
+            snapshot_mentions = (
+                [m for m in snapshot_norm.mentions if matches_source_keywords(m, source)]
+                if source.require_keyword_match
+                else list(snapshot_norm.mentions)
+            )
+            seen_items = [
+                (m.external_id, m.canonical_url, m.title) for m in snapshot_mentions
+            ]
+            if seen_items:
+                presence = self._change_repo.record_presence_and_find_removals(
+                    source_id=source.source_id,
+                    seen_items=seen_items,
+                    miss_threshold=source.removal_miss_threshold,
+                    observed_at=detected_at,
+                )
+                if skip_reason is None:
+                    relisted_ids = presence.relisted_ids
+                    removed_events = tuple(
+                        dch.ChangeEvent(
+                            event_id=uuid4(),
+                            source_id=source.source_id,
+                            external_id=ext_id,
+                            canonical_url=canon_url,
+                            title=title,
+                            event_type=dch.ChangeEventType.REMOVED,
+                            field_name=None,
+                            old_value=title or ext_id,
+                            new_value=None,
+                            delta_pct=None,
+                            run_id=run.run_id,
+                            detected_at=detected_at,
+                        )
+                        for ext_id, canon_url, title in presence.newly_removed
+                    )
+            elif skip_reason is None:
+                skip_reason = "empty_snapshot"
+
+        diff_events, diff_summary = self._differ.diff_batch(
+            source=source,
+            incoming=tagged,
+            existing_by_id=existing_by_id,
+            prior_source_mention_count=prior_count,
+            run_id=run.run_id,
+            detected_at=detected_at,
+            relisted_ids=relisted_ids,
+        )
+        upserted = self._mention_repo.upsert_batch(tagged, run.run_id) if tagged else 0
+        all_events = (*diff_events, *removed_events)
+        if all_events:
+            self._change_repo.record_batch(all_events)
+
+        change_meta: dict[str, object] = {
+            "changes_added": diff_summary.added,
+            "changes_changed": diff_summary.changed,
+            "changes_removed": len(removed_events),
+            "baseline_indexed": diff_summary.baseline_indexed,
+            "removal_check_skipped_reason": skip_reason,
+        }
+        return upserted, change_meta
+
     def _collect(
         self, source: dm.SourceConfig, connector: Connector,
         selector_config: SelectorConfig, checkpoint: dm.SourceCheckpoint | None,
         cancel_token: CancellationToken | None = None,
-    ) -> tuple[list[dm.RawMention], dm.RawDocument | None, int, bool, str | None, bool]:
+    ) -> tuple[
+        list[dm.RawMention], dm.RawDocument | None, int, bool, str | None, bool, tuple[str, ...]
+    ]:
         docs, not_mod, first_doc, cursor, used_browser = 0, 0, None, None, False
         all_raw: list[dm.RawMention] = []
+        partial_reasons: list[str] = []
         collect_with_context = getattr(connector, "collect_with_context", None)
         doc_stream: Iterator[dm.RawDocument]
         if callable(collect_with_context):
             crawl_context = dm.CrawlContext(
                 cancel_token=cancel_token,
                 find_existing_urls=self._find_existing_canonical,
+                record_partial_crawl=partial_reasons.append,
             )
             doc_stream = collect_with_context(
                 source, selector_config, checkpoint, context=crawl_context
@@ -265,7 +391,23 @@ class PipelineOrchestrator:
                 continue
             first_doc = first_doc or doc
             all_raw.extend(connector.parser.parse(doc, source, selector_config))
-        return all_raw, first_doc, not_mod, docs > 0 and not_mod == docs, cursor, used_browser
+        non_304_docs = docs - not_mod
+        if (
+            connector.connector_type != de.ConnectorType.STATIC_HTML
+            and selector_config.pagination.mode != de.PaginationMode.NONE
+            and non_304_docs >= selector_config.pagination.max_pages
+        ):
+            partial_reasons.append("max_pages_reached")
+        deduped_reasons = tuple(dict.fromkeys(partial_reasons))
+        return (
+            all_raw,
+            first_doc,
+            not_mod,
+            docs > 0 and not_mod == docs,
+            cursor,
+            used_browser,
+            deduped_reasons,
+        )
 
     def _dedupe(self, matched: Sequence[dm.Mention]) -> dm.DedupeResult:
         if not matched:

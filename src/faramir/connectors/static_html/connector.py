@@ -6,6 +6,7 @@ from faramir.connectors.static_html.detail_crawler import (
     build_page_param_url,
     check_cancel,
     collect_detail_pages,
+    record_partial,
     strip_fragment,
 )
 from faramir.connectors.static_html.parser import StaticHtmlParser, extract_next_page_url
@@ -113,7 +114,12 @@ class StaticHtmlConnector:
             doc = self._fetcher.fetch(current_url, headers=_HTML_ACCEPT_HEADERS)
             visited_urls.add(strip_fragment(doc.url))
             yield doc
-            if page_num >= max_pages or doc.not_modified:
+            if doc.not_modified:
+                break
+            if page_num >= max_pages:
+                next_url = extract_next_page_url(doc, selector_config)
+                if next_url is not None and strip_fragment(next_url) not in visited_urls:
+                    record_partial(context, "max_pages_reached")
                 break
             parsed = self._parser.parse(doc, source, selector_config)
             if not parsed or _page_reached_checkpoint(parsed, checkpoint):
@@ -143,8 +149,12 @@ class StaticHtmlConnector:
             page_url = build_page_param_url(source.base_url, clean_param, page_num)
             doc = self._fetcher.fetch(page_url, headers=_HTML_ACCEPT_HEADERS)
             yield doc
-            if page_num >= max_pages or doc.not_modified:
+            if doc.not_modified:
                 break
             parsed = self._parser.parse(doc, source, selector_config)
+            if page_num >= max_pages:
+                if parsed:
+                    record_partial(context, "max_pages_reached")
+                break
             if not parsed or _page_reached_checkpoint(parsed, checkpoint):
                 break

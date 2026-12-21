@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from faramir.pipeline.deduplicator import TwoStageDeduplicator
+from faramir.pipeline.differ import ChangeDiffer, diff_mentions
 from faramir.pipeline.normalizer import (
     MentionNormalizer,
     canonicalize_url,
@@ -18,6 +19,7 @@ from faramir.pipeline.tagger import (
 )
 
 __all__ = [
+    "ChangeDiffer",
     "MentionNormalizer",
     "PipelineOrchestrator",
     "RuleBasedTagger",
@@ -26,6 +28,7 @@ __all__ = [
     "canonicalize_url",
     "compute_content_hash",
     "compute_simhash",
+    "diff_mentions",
     "hamming_distance",
     "matches_keyword",
     "matches_source_keywords",

@@ -26,6 +26,12 @@ def check_cancel(context: CrawlContext | None) -> None:
         context.cancel_token.raise_if_cancelled()
 
 
+def record_partial(context: CrawlContext | None, reason: str) -> None:
+    """Report a partial-crawl reason to the orchestrator when hook is attached."""
+    if context is not None and context.record_partial_crawl is not None:
+        context.record_partial_crawl(reason)
+
+
 def strip_fragment(url: str) -> str:
     """Remove any #fragment component from url while preserving scheme/authority/path/query."""
     parsed = urlsplit(url)
@@ -68,10 +74,13 @@ def _iter_listing_pages(
             doc = fetcher.fetch(current_url, headers=headers)
             visited_listing.add(strip_fragment(doc.url))
             yield doc
-            if page_num >= max_pages or doc.not_modified:
+            if doc.not_modified:
                 break
             next_url = extract_next_page_url(doc, selector_config)
             if next_url is None or strip_fragment(next_url) in visited_listing:
+                break
+            if page_num >= max_pages:
+                record_partial(context, "max_pages_reached")
                 break
             current_url = next_url
         return
@@ -88,7 +97,11 @@ def _iter_listing_pages(
             page_url = build_page_param_url(source.base_url, clean_param, page_num)
             doc = fetcher.fetch(page_url, headers=headers)
             yield doc
-            if page_num >= max_pages or doc.not_modified:
+            if doc.not_modified:
+                break
+            if page_num >= max_pages:
+                if extract_detail_urls(doc, selector_config):
+                    record_partial(context, "max_pages_reached")
                 break
         return
 
@@ -107,6 +120,9 @@ def collect_detail_pages(
     detail_spec = selector_config.detail_page
     if detail_spec is None:
         return
+
+    if detail_spec.skip_known_urls:
+        record_partial(context, "skip_known_urls_enabled")
 
     first_listing_doc: RawDocument | None = None
     visited_detail_urls: set[str] = set()
@@ -166,6 +182,7 @@ def collect_detail_pages(
 
         for detail_url in to_fetch:
             if fetched_detail_count >= detail_spec.max_detail_pages:
+                record_partial(context, "max_detail_pages_reached")
                 break
             check_cancel(context)
             try:
@@ -178,6 +195,7 @@ def collect_detail_pages(
                 raise
             except PolicyBlockedError as exc:
                 total_detail_policy_blocked += 1
+                record_partial(context, "partial_fetch_errors")
                 if first_policy_error is None:
                     first_policy_error = exc
                 _LOGGER.warning(
@@ -189,6 +207,7 @@ def collect_detail_pages(
                 continue
             except FetchError as exc:
                 total_detail_fetch_errors += 1
+                record_partial(context, "partial_fetch_errors")
                 _LOGGER.warning(
                     "Skipping failed detail fetch for source=%s url=%s: %s",
                     source.source_id,
@@ -202,6 +221,11 @@ def collect_detail_pages(
             yield detail_doc.model_copy(update={"crawl_stage": "detail"})
 
         if fetched_detail_count >= detail_spec.max_detail_pages:
+            if (
+                selector_config.pagination.mode == PaginationMode.NEXT_LINK
+                and extract_next_page_url(listing_doc, selector_config) is not None
+            ):
+                record_partial(context, "max_detail_pages_reached")
             break
 
     if total_detail_docs_yielded == 0 and first_policy_error is not None:
