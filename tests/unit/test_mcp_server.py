@@ -23,10 +23,13 @@ from typer.testing import CliRunner
 
 from faramir.domain import (
     AlertSeverity,
+    ChangeEvent,
+    ChangeEventType,
     ConnectorTier,
     ConnectorType,
     ContractViolation,
     Mention,
+    PresenceUpdateResult,
     QuarantinedBatch,
     QuarantineStatus,
     RunStatus,
@@ -141,6 +144,16 @@ class _FakeMentionRepo:
             None,
         )
 
+    def find_by_keys(
+        self, source_id: str, external_ids: Sequence[str]
+    ) -> Mapping[str, Mention]:
+        wanted = set(external_ids)
+        return {
+            m.external_id: m
+            for m in self._mentions
+            if m.source_id == source_id and m.external_id in wanted
+        }
+
     def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
         if source_id is not None:
             return {source_id: self._counts[source_id]} if source_id in self._counts else {}
@@ -247,6 +260,69 @@ class _FakeQuarantineRepo:
         return dict(self._pending_counts)
 
 
+class _FakeChangeRepo:
+    def __init__(self, events: Sequence[ChangeEvent] = ()) -> None:
+        self._events = tuple(events)
+        self.list_calls: list[dict[str, Any]] = []
+
+    def record_batch(self, events: Sequence[ChangeEvent]) -> int:
+        return len(events)
+
+    def list_changes(
+        self,
+        *,
+        source_id: str | None = None,
+        event_type: ChangeEventType | None = None,
+        field_name: str | None = None,
+        run_id: UUID | None = None,
+        since: datetime | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Sequence[ChangeEvent]:
+        self.list_calls.append(
+            {
+                "source_id": source_id,
+                "event_type": event_type,
+                "field_name": field_name,
+                "run_id": run_id,
+                "since": since,
+                "limit": limit,
+                "offset": offset,
+            }
+        )
+        filtered = list(self._events)
+        if source_id is not None:
+            filtered = [e for e in filtered if e.source_id == source_id]
+        if event_type is not None:
+            filtered = [e for e in filtered if e.event_type == event_type]
+        if field_name is not None:
+            filtered = [e for e in filtered if e.field_name == field_name]
+        if run_id is not None:
+            filtered = [e for e in filtered if e.run_id == run_id]
+        if since is not None:
+            filtered = [e for e in filtered if e.detected_at >= since]
+        return tuple(filtered[offset : offset + limit])
+
+    def count_changes(
+        self,
+        *,
+        source_id: str | None = None,
+        event_type: ChangeEventType | None = None,
+        since: datetime | None = None,
+    ) -> int:
+        return len(self._events)
+
+    def record_presence_and_find_removals(
+        self,
+        *,
+        source_id: str,
+        seen_items: Sequence[tuple[str, str, str | None]],
+        miss_threshold: int,
+        observed_at: datetime,
+    ) -> PresenceUpdateResult:
+        return PresenceUpdateResult()
+
+
 def _sample_config(tmp_path: Path) -> tuple[Path, AppConfig]:
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(
@@ -326,6 +402,34 @@ def _make_batch(
     )
 
 
+def _make_change_event(
+    external_id: str,
+    *,
+    source_id: str = "hn-search",
+    event_type: ChangeEventType = ChangeEventType.CHANGED,
+    field_name: str | None = "extra_fields.price",
+    old_value: str | None = "100.0",
+    new_value: str | None = "85.0",
+    delta_pct: float | None = -15.0,
+    run_id: UUID | None = None,
+    detected_at: datetime = _NOW,
+) -> ChangeEvent:
+    return ChangeEvent(
+        event_id=uuid4(),
+        source_id=source_id,
+        external_id=external_id,
+        canonical_url=f"https://news.ycombinator.com/item?id={external_id}",
+        title=f"Item {external_id}",
+        event_type=event_type,
+        field_name=field_name,
+        old_value=old_value,
+        new_value=new_value,
+        delta_pct=delta_pct,
+        run_id=run_id,
+        detected_at=detected_at,
+    )
+
+
 def _make_db_container(
     tmp_path: Path,
     *,
@@ -336,12 +440,14 @@ def _make_db_container(
     active_selectors: Mapping[str, SelectorVersionRecord] | None = None,
     batches: Sequence[QuarantinedBatch] = (),
     pending_counts: Mapping[str, int] | None = None,
+    changes: Sequence[ChangeEvent] = (),
 ) -> tuple[Path, DbReadContainer, _FakeMentionRepo, _FakeRunRepo, _FakeQuarantineRepo]:
     cfg_path, config = _sample_config(tmp_path)
     mention_repo = _FakeMentionRepo(mentions=mentions, counts=counts)
     run_repo = _FakeRunRepo(latest_by_source=latest_runs, baselines=baselines)
     selector_repo = _FakeSelectorRepo(active_by_source=active_selectors)
     quarantine_repo = _FakeQuarantineRepo(batches=batches, pending_counts=pending_counts)
+    change_repo = _FakeChangeRepo(events=changes)
     db = DbReadContainer(
         config=config,
         pool=_FakePool(),
@@ -349,6 +455,7 @@ def _make_db_container(
         run_repo=run_repo,
         selector_repo=selector_repo,
         quarantine_repo=quarantine_repo,
+        change_repo=change_repo,
     )
     return cfg_path, db, mention_repo, run_repo, quarantine_repo
 
@@ -540,15 +647,77 @@ def test_service_list_quarantined_batches_dynamic_statuses_and_no_blobs(tmp_path
         service.list_quarantined_batches(limit=0)
 
 
+def test_service_list_changes_pagination_filtering_and_validation(tmp_path: Path) -> None:
+    rid = uuid4()
+    events = [
+        _make_change_event(f"c-{i}", run_id=rid, detected_at=_NOW - timedelta(minutes=i))
+        for i in range(4)
+    ]
+    _, db, _, _, _ = _make_db_container(tmp_path, changes=events)
+    service = FaramirMcpService(db)
+
+    page1 = service.list_changes(
+        source_id="hn-search",
+        event_type="changed",
+        field_name="extra_fields.price",
+        run_id=str(rid),
+        since_iso="2026-12-13T11:00:00Z",
+        limit=2,
+        offset=0,
+    )
+    assert page1["returned"] == 2
+    assert page1["has_more"] is True
+    assert page1["next_offset"] == 2
+    assert page1["items"][0]["event_type"] == "changed"
+    assert page1["items"][0]["delta_pct"] == -15.0
+
+    page2 = service.list_changes(limit=2, offset=2)
+    assert page2["returned"] == 2
+    assert page2["has_more"] is False
+    assert page2["next_offset"] is None
+
+    with pytest.raises(ValueError, match="Invalid event_type"):
+        service.list_changes(event_type="bogus")
+    with pytest.raises(ValueError, match="Invalid run_id UUID"):
+        service.list_changes(run_id="not-a-uuid")
+    with pytest.raises(ValueError, match="limit must be >= 1"):
+        service.list_changes(limit=0)
+    with pytest.raises(ValueError, match="offset must be >= 0"):
+        service.list_changes(offset=-1)
+
+
 def test_mcp_sdk_v2_protocol_smoke_and_tool_error_boundary(tmp_path: Path) -> None:
     mention = _make_mention("ext-101", body="MCP protocol test mention", raw_meta={"k": "v"})
     batch = _make_batch(status=QuarantineStatus.PENDING_REVIEW)
+    run_id = uuid4()
+    changes = [
+        _make_change_event("ext-101", run_id=run_id),
+        _make_change_event(
+            "ext-102",
+            event_type=ChangeEventType.ADDED,
+            field_name=None,
+            old_value=None,
+            new_value="New",
+            delta_pct=None,
+            run_id=run_id,
+        ),
+        _make_change_event(
+            "ext-103",
+            event_type=ChangeEventType.REMOVED,
+            field_name=None,
+            old_value="Gone",
+            new_value=None,
+            delta_pct=None,
+            run_id=run_id,
+        ),
+    ]
     _, db, _, _, _ = _make_db_container(
         tmp_path,
         mentions=[mention],
         counts={"hn-search": 1},
         batches=[batch],
         pending_counts={"hn-search": 1},
+        changes=changes,
     )
     server = create_mcp_server(db)
 
@@ -561,6 +730,7 @@ def test_mcp_sdk_v2_protocol_smoke_and_tool_error_boundary(tmp_path: Path) -> No
                 "get_mention",
                 "get_source_health",
                 "list_quarantined_batches",
+                "list_changes",
             }
             assert set(tools_by_name) == expected_tools
             for tool in tools_by_name.values():
@@ -599,7 +769,14 @@ def test_mcp_sdk_v2_protocol_smoke_and_tool_error_boundary(tmp_path: Path) -> No
             assert q_res.structured_content["returned"] == 1
             assert "raw_payload" not in q_res.structured_content["batches"][0]
 
-            # ToolError boundary: invalid since_iso and unknown source_id return readable errors
+            ch_res = await client.call_tool("list_changes", {"limit": 2, "offset": 0})
+            assert not ch_res.is_error
+            assert ch_res.structured_content is not None
+            assert ch_res.structured_content["returned"] == 2
+            assert ch_res.structured_content["has_more"] is True
+            assert ch_res.structured_content["next_offset"] == 2
+
+            # ToolError boundary: invalid since_iso, source_id, event_type, run_id
             bad_since = await client.call_tool("search_mentions", {"since_iso": "not-a-date"})
             assert bad_since.is_error is True
             bad_since_text = " ".join(
@@ -615,6 +792,56 @@ def test_mcp_sdk_v2_protocol_smoke_and_tool_error_boundary(tmp_path: Path) -> No
                 block.text for block in bad_source.content if isinstance(block, TextContent)
             )
             assert "Unknown source_id" in bad_source_text
+
+            bad_ev_type = await client.call_tool(
+                "list_changes", {"event_type": "invalid_type"}
+            )
+            assert bad_ev_type.is_error is True
+            bad_ev_text = " ".join(
+                block.text for block in bad_ev_type.content if isinstance(block, TextContent)
+            )
+            assert "Invalid event_type" in bad_ev_text
+
+            bad_run_id = await client.call_tool(
+                "list_changes", {"run_id": "not-a-valid-uuid"}
+            )
+            assert bad_run_id.is_error is True
+            bad_run_text = " ".join(
+                block.text for block in bad_run_id.content if isinstance(block, TextContent)
+            )
+            assert "Invalid run_id UUID" in bad_run_text
+
+    anyio.run(_exercise, backend="asyncio")
+
+
+@pytest.mark.parametrize(
+    "error_message",
+    [
+        "no such table: change_events",
+        'relation "change_events" does not exist',
+    ],
+)
+def test_mcp_list_changes_pre_003_db_returns_migrate_hint(
+    tmp_path: Path,
+    error_message: str,
+) -> None:
+    class _UnmigratedChangeRepo(_FakeChangeRepo):
+        def list_changes(self, **kwargs: Any) -> Sequence[ChangeEvent]:
+            raise RuntimeError(error_message)
+
+    _, db, _, _, _ = _make_db_container(tmp_path)
+    db.change_repo = _UnmigratedChangeRepo()
+    server = create_mcp_server(db)
+
+    async def _exercise() -> None:
+        async with Client(server) as client:
+            res = await client.call_tool("list_changes", {"limit": 5})
+            assert res.is_error is True
+            text = " ".join(
+                block.text for block in res.content if isinstance(block, TextContent)
+            )
+            assert "faramir migrate" in text
+            assert "Change tracking table is not initialized yet" in text
 
     anyio.run(_exercise, backend="asyncio")
 

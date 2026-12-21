@@ -463,6 +463,11 @@ class _StubMentionRepo:
     def get_by_key(self, source_id: str, external_id: str) -> Mention | None:
         return None
 
+    def find_by_keys(
+        self, source_id: str, external_ids: Sequence[str]
+    ) -> Mapping[str, Mention]:
+        return {}
+
     def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
         return {}
 

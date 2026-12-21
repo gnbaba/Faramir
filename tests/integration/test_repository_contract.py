@@ -13,6 +13,8 @@ import pytest
 
 from faramir.domain import (
     AlertSeverity,
+    ChangeEvent,
+    ChangeEventType,
     ConnectorTier,
     ConnectorType,
     ContractViolation,
@@ -28,6 +30,7 @@ from faramir.domain import (
 )
 from faramir.infrastructure.db import (
     ConnectionPoolLike,
+    PostgresChangeEventRepository,
     PostgresCheckpointRepository,
     PostgresHttpCache,
     PostgresMentionRepository,
@@ -38,6 +41,7 @@ from faramir.infrastructure.db import (
     run_migrations,
 )
 from faramir.infrastructure.db.sqlite import (
+    SqliteChangeEventRepository,
     SqliteCheckpointRepository,
     SqliteDatabase,
     SqliteHttpCache,
@@ -49,6 +53,7 @@ from faramir.infrastructure.db.sqlite import (
 )
 from faramir.interfaces.health import check_db_health
 from faramir.ports import (
+    ChangeEventRepository,
     CheckpointRepository,
     HttpCache,
     MentionRepository,
@@ -72,6 +77,7 @@ class RepoBundle:
     checkpoint_repo: CheckpointRepository
     selector_repo: SelectorRepository
     quarantine_repo: QuarantineRepository
+    change_repo: ChangeEventRepository
     http_cache: HttpCache
     source_id: str
     cache_url: str
@@ -138,6 +144,7 @@ def repo_bundle(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Repo
                 checkpoint_repo=PostgresCheckpointRepository(pool),
                 selector_repo=PostgresSelectorRepository(pool),
                 quarantine_repo=PostgresQuarantineRepository(pool),
+                change_repo=PostgresChangeEventRepository(pool),
                 http_cache=PostgresHttpCache(pool),
                 source_id=source_id,
                 cache_url=cache_url,
@@ -146,6 +153,14 @@ def repo_bundle(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Repo
             try:
                 if migrated:
                     with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+                        cur.execute(
+                            "DELETE FROM change_events WHERE source_id = %s",
+                            (source_id,),
+                        )
+                        cur.execute(
+                            "DELETE FROM mention_presence_state WHERE source_id = %s",
+                            (source_id,),
+                        )
                         cur.execute(
                             "DELETE FROM quarantined_batches WHERE source_id = %s",
                             (source_id,),
@@ -173,7 +188,11 @@ def repo_bundle(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Repo
     db = SqliteDatabase(db_url)
     try:
         applied = run_sqlite_migrations(db, _SQLITE_MIGRATIONS_DIR)
-        assert applied == ("001_initial_schema.sql", "002_extraction_schemas.sql")
+        assert applied == (
+            "001_initial_schema.sql",
+            "002_extraction_schemas.sql",
+            "003_change_events.sql",
+        )
         assert run_sqlite_migrations(db, _SQLITE_MIGRATIONS_DIR) == ()
         yield RepoBundle(
             backend=backend,
@@ -183,6 +202,7 @@ def repo_bundle(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Repo
             checkpoint_repo=SqliteCheckpointRepository(db),
             selector_repo=SqliteSelectorRepository(db),
             quarantine_repo=SqliteQuarantineRepository(db),
+            change_repo=SqliteChangeEventRepository(db),
             http_cache=SqliteHttpCache(db),
             source_id=source_id,
             cache_url=cache_url,
@@ -198,6 +218,7 @@ def test_repository_contract_full_parity(repo_bundle: RepoBundle) -> None:
     assert isinstance(repo_bundle.checkpoint_repo, CheckpointRepository)
     assert isinstance(repo_bundle.selector_repo, SelectorRepository)
     assert isinstance(repo_bundle.quarantine_repo, QuarantineRepository)
+    assert isinstance(repo_bundle.change_repo, ChangeEventRepository)
     assert isinstance(repo_bundle.http_cache, HttpCache)
 
     # Health probe parity
@@ -832,4 +853,203 @@ def test_mention_repo_compile_filters_and_extra_field_keys(repo_bundle: RepoBund
     c_keys = repo_bundle.mention_repo.list_extra_field_keys(source_ids=[src_c])
     assert c_keys == ("salary",)
     assert repo_bundle.mention_repo.list_extra_field_keys(source_ids=[]) == ()
+
+
+def test_find_by_keys_and_change_event_repo_contract_parity(
+    repo_bundle: RepoBundle,
+) -> None:
+    """Verify PG/SQLite parity for find_by_keys (>900 chunking) and ChangeEventRepository."""
+    source_id = repo_bundle.source_id
+    now = datetime.now(UTC)
+    run_id_1 = uuid4()
+    run_id_2 = uuid4()
+
+    for rid, offset_s in ((run_id_1, 0), (run_id_2, 10)):
+        repo_bundle.run_repo.create_run(
+            ScrapeRun(
+                run_id=rid,
+                source_id=source_id,
+                connector_type=ConnectorType.STATIC_HTML,
+                selector_version="1.0.0+11111111",
+                status=RunStatus.RUNNING,
+                started_at=now + timedelta(seconds=offset_s),
+            )
+        )
+
+    # 1. find_by_keys: empty guard + >900 keys SQLite chunking
+    assert repo_bundle.mention_repo.find_by_keys(source_id, ()) == {}
+
+    total_keys = 950
+    bulk_mentions = [
+        Mention(
+            source_id=source_id,
+            external_id=f"bulk-{i:04d}",
+            canonical_url=f"https://example.com/{source_id}/bulk/{i}",
+            fetched_at=now,
+            published_at=now,
+            title=f"Item {i}",
+            body=f"Body {i}",
+            content_hash="a" * 64,
+            simhash=i + 1,
+            selector_version="1.0.0+11111111",
+            extra_fields={"price": float(i)},
+        )
+        for i in range(total_keys)
+    ]
+    assert repo_bundle.mention_repo.upsert_batch(bulk_mentions, run_id_1) == total_keys
+    query_ids = [f"bulk-{i:04d}" for i in range(total_keys)] + ["nonexistent-id", "bulk-0001"]
+    found = repo_bundle.mention_repo.find_by_keys(source_id, query_ids)
+    assert len(found) == total_keys
+    assert "nonexistent-id" not in found
+    assert found["bulk-0000"].extra_fields == {"price": 0.0}
+    assert found["bulk-0949"].title == "Item 949"
+
+    # 2. ChangeEventRepository: record_batch (with NUL sanitization), list_changes, count_changes
+    assert repo_bundle.change_repo.record_batch(()) == 0
+    ev_added = ChangeEvent(
+        event_id=uuid4(),
+        source_id=source_id,
+        external_id="bulk-0001",
+        canonical_url=f"https://example.com/{source_id}/bulk/1",
+        title="Item\x00 1",
+        event_type=ChangeEventType.ADDED,
+        field_name=None,
+        old_value=None,
+        new_value="Item\x00 1",
+        delta_pct=None,
+        run_id=run_id_1,
+        detected_at=now,
+    )
+    ev_changed = ChangeEvent(
+        event_id=uuid4(),
+        source_id=source_id,
+        external_id="bulk-0001",
+        canonical_url=f"https://example.com/{source_id}/bulk/1",
+        title="Item 1",
+        event_type=ChangeEventType.CHANGED,
+        field_name="extra_fields.price",
+        old_value="100.0",
+        new_value="85.0",
+        delta_pct=-15.0,
+        run_id=run_id_2,
+        detected_at=now + timedelta(seconds=5),
+    )
+    ev_removed = ChangeEvent(
+        event_id=uuid4(),
+        source_id=source_id,
+        external_id="bulk-0002",
+        canonical_url=f"https://example.com/{source_id}/bulk/2",
+        title="Item 2",
+        event_type=ChangeEventType.REMOVED,
+        field_name=None,
+        old_value="Item 2",
+        new_value=None,
+        delta_pct=None,
+        run_id=run_id_2,
+        detected_at=now + timedelta(seconds=10),
+    )
+    assert repo_bundle.change_repo.record_batch([ev_added, ev_changed, ev_removed]) == 3
+
+    all_events = repo_bundle.change_repo.list_changes(source_id=source_id, limit=10)
+    assert [e.event_type for e in all_events] == [
+        ChangeEventType.REMOVED,
+        ChangeEventType.CHANGED,
+        ChangeEventType.ADDED,
+    ]
+    assert all_events[2].title == "Item 1"
+    assert all_events[2].new_value == "Item 1"
+    assert all_events[1].delta_pct == pytest.approx(-15.0)
+
+    # Filtering + pagination
+    only_changed = repo_bundle.change_repo.list_changes(
+        source_id=source_id,
+        event_type=ChangeEventType.CHANGED,
+        field_name="extra_fields.price",
+        run_id=run_id_2,
+        since=now + timedelta(seconds=4),
+    )
+    assert len(only_changed) == 1
+    assert only_changed[0].event_id == ev_changed.event_id
+
+    page_0 = repo_bundle.change_repo.list_changes(source_id=source_id, limit=2, offset=0)
+    page_1 = repo_bundle.change_repo.list_changes(source_id=source_id, limit=2, offset=2)
+    assert len(page_0) == 2
+    assert len(page_1) == 1
+    assert page_1[0].event_id == ev_added.event_id
+
+    assert repo_bundle.change_repo.count_changes(source_id=source_id) == 3
+    assert (
+        repo_bundle.change_repo.count_changes(
+            source_id=source_id,
+            event_type=ChangeEventType.CHANGED,
+            since=now + timedelta(seconds=4),
+        )
+        == 1
+    )
+
+    with pytest.raises(ValueError, match="limit"):
+        repo_bundle.change_repo.list_changes(limit=0)
+    with pytest.raises(ValueError, match="offset"):
+        repo_bundle.change_repo.list_changes(offset=-1)
+    with pytest.raises(ValueError, match="miss_threshold"):
+        repo_bundle.change_repo.record_presence_and_find_removals(
+            source_id=source_id, seen_items=(), miss_threshold=0, observed_at=now
+        )
+
+    # 3. Presence tracking: >900 seen items + 2-run grace window + no duplicate removal + relist
+    initial_seen = [
+        (f"pres-{i:04d}", f"https://example.com/{source_id}/pres/{i}", f"Pres {i}")
+        for i in range(950)
+    ]
+    r1 = repo_bundle.change_repo.record_presence_and_find_removals(
+        source_id=source_id,
+        seen_items=initial_seen,
+        miss_threshold=2,
+        observed_at=now,
+    )
+    assert r1.newly_removed == ()
+    assert r1.relisted_ids == frozenset()
+
+    # Run 2: pres-0000 missing once -> streak=1, not yet removed
+    without_zero = initial_seen[1:]
+    r2 = repo_bundle.change_repo.record_presence_and_find_removals(
+        source_id=source_id,
+        seen_items=without_zero,
+        miss_threshold=2,
+        observed_at=now + timedelta(minutes=1),
+    )
+    assert r2.newly_removed == ()
+    assert r2.relisted_ids == frozenset()
+
+    # Run 3: pres-0000 missing twice -> removed once
+    r3 = repo_bundle.change_repo.record_presence_and_find_removals(
+        source_id=source_id,
+        seen_items=without_zero,
+        miss_threshold=2,
+        observed_at=now + timedelta(minutes=2),
+    )
+    assert r3.newly_removed == (
+        ("pres-0000", f"https://example.com/{source_id}/pres/0", "Pres 0"),
+    )
+    assert r3.relisted_ids == frozenset()
+
+    # Run 4: pres-0000 still missing -> NOT emitted again
+    r4 = repo_bundle.change_repo.record_presence_and_find_removals(
+        source_id=source_id,
+        seen_items=without_zero,
+        miss_threshold=2,
+        observed_at=now + timedelta(minutes=3),
+    )
+    assert r4.newly_removed == ()
+    assert r4.relisted_ids == frozenset()
+
+    # Run 5: pres-0000 reappears -> flagged in relisted_ids, streak reset
+    r5 = repo_bundle.change_repo.record_presence_and_find_removals(
+        source_id=source_id,
+        seen_items=initial_seen,
+        miss_threshold=2,
+        observed_at=now + timedelta(minutes=4),
+    )
+    assert r5.newly_removed == ()
+    assert r5.relisted_ids == frozenset({"pres-0000"})
 

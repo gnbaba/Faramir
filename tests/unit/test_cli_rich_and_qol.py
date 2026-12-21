@@ -147,6 +147,16 @@ class _SpyMentionRepo:
             None,
         )
 
+    def find_by_keys(
+        self, source_id: str, external_ids: Sequence[str]
+    ) -> Mapping[str, Mention]:
+        wanted = set(external_ids)
+        return {
+            m.external_id: m
+            for m in self._mentions
+            if m.source_id == source_id and m.external_id in wanted
+        }
+
     def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
         self.count_calls.append(source_id)
         if source_id is not None:

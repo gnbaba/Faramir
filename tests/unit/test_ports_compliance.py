@@ -120,6 +120,10 @@ class FakeMentionRepository:
         return ()
     def get_by_key(self, source_id: str, external_id: str) -> d.Mention | None:
         return None
+    def find_by_keys(
+        self, source_id: str, external_ids: Sequence[str]
+    ) -> Mapping[str, d.Mention]:
+        return {}
     def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
         return {}
 
@@ -169,6 +173,39 @@ class FakeQuarantineRepository:
         return None
     def count_pending_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
         return {}
+
+class FakeChangeEventRepository:
+    def record_batch(self, events: Sequence[d.ChangeEvent]) -> int:
+        return len(events)
+    def list_changes(
+        self,
+        *,
+        source_id: str | None = None,
+        event_type: d.ChangeEventType | None = None,
+        field_name: str | None = None,
+        run_id: UUID | None = None,
+        since: datetime | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Sequence[d.ChangeEvent]:
+        return ()
+    def count_changes(
+        self,
+        *,
+        source_id: str | None = None,
+        event_type: d.ChangeEventType | None = None,
+        since: datetime | None = None,
+    ) -> int:
+        return 0
+    def record_presence_and_find_removals(
+        self,
+        *,
+        source_id: str,
+        seen_items: Sequence[tuple[str, str, str | None]],
+        miss_threshold: int,
+        observed_at: datetime,
+    ) -> d.PresenceUpdateResult:
+        return d.PresenceUpdateResult()
 
 class FakeContractValidator:
     def validate(
@@ -237,7 +274,8 @@ def _assert_typed_fakes(
     br: p.BrowserRenderer, pa: p.Parser,
     co: p.Connector, n: p.Normalizer, de: p.Deduplicator, t: p.Tagger, ex: p.Exporter,
     mr: p.MentionRepository, rr: p.RunRepository, cr: p.CheckpointRepository,
-    sr: p.SelectorRepository, qr: p.QuarantineRepository, cv: p.ContractValidator,
+    sr: p.SelectorRepository, qr: p.QuarantineRepository, cer: p.ChangeEventRepository,
+    cv: p.ContractValidator,
     al: p.AlertSink, rep: p.SelectorRepairer, mem: p.SiteMemoryStore,
 ) -> tuple[tuple[type[object], object], ...]:
     return (
@@ -246,20 +284,22 @@ def _assert_typed_fakes(
         (p.Parser, pa), (p.Connector, co), (p.Normalizer, n), (p.Deduplicator, de),
         (p.Tagger, t), (p.Exporter, ex), (p.MentionRepository, mr), (p.RunRepository, rr),
         (p.CheckpointRepository, cr), (p.SelectorRepository, sr),
-        (p.QuarantineRepository, qr), (p.ContractValidator, cv),
+        (p.QuarantineRepository, qr), (p.ChangeEventRepository, cer),
+        (p.ContractValidator, cv),
         (p.AlertSink, al), (p.SelectorRepairer, rep), (p.SiteMemoryStore, mem),
     )
 
-def test_all_20_protocols_are_synchronous_and_runtime_checkable() -> None:
+def test_all_21_protocols_are_synchronous_and_runtime_checkable() -> None:
     pairs = _assert_typed_fakes(
         FakeRobotsPolicy(), FakeRateLimiter(), FakeHttpCache(), FakeFetcher(),
         FakeBrowserRenderer(), FakeParser(),
         FakeConnector(), FakeNormalizer(), FakeDeduplicator(), FakeTagger(), FakeExporter(),
         FakeMentionRepository(), FakeRunRepository(), FakeCheckpointRepository(),
-        FakeSelectorRepository(), FakeQuarantineRepository(), FakeContractValidator(),
+        FakeSelectorRepository(), FakeQuarantineRepository(), FakeChangeEventRepository(),
+        FakeContractValidator(),
         FakeAlertSink(), FakeSelectorRepairer(), FakeSiteMemoryStore(),
     )
-    assert len(pairs) == 20
+    assert len(pairs) == 21
     for protocol_cls, fake_instance in pairs:
         assert isinstance(fake_instance, protocol_cls)
         for name, member in inspect.getmembers(protocol_cls):
