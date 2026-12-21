@@ -70,6 +70,10 @@ class SourceConfig(BaseModel):
     preset: ExtractionPreset = ExtractionPreset.MENTION
     fields: tuple[ExtractionFieldSpec, ...] = ()
     allow_browser_fallback: bool = False
+    detect_removals: bool = False
+    removal_miss_threshold: int = Field(default=2, ge=1, le=20)
+    change_ignore_fields: tuple[str, ...] = ()
+    change_numeric_threshold_pct: float | None = Field(default=None, ge=0.0, le=10000.0)
     extra_params: dict[str, JsonValue] = Field(default_factory=dict)
 
 
@@ -201,3 +205,4 @@ class CrawlContext:
 
     cancel_token: CancellationToken | None = None
     find_existing_urls: Callable[[Sequence[str]], Mapping[str, tuple[str, str]]] | None = None
+    record_partial_crawl: Callable[[str], None] | None = None

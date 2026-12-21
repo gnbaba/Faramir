@@ -8,6 +8,7 @@ from faramir.ports.memory import SiteMemoryStore
 from faramir.ports.processing import Deduplicator, Exporter, Normalizer, Tagger
 from faramir.ports.quality import AlertSink, ContractValidator
 from faramir.ports.repositories import (
+    ChangeEventRepository,
     CheckpointRepository,
     MentionRepository,
     QuarantineRepository,
@@ -18,6 +19,7 @@ from faramir.ports.repositories import (
 __all__ = [
     "AlertSink",
     "BrowserRenderer",
+    "ChangeEventRepository",
     "CheckpointRepository",
     "Connector",
     "ContractValidator",

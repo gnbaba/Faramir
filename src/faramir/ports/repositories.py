@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
+from faramir.domain.changes import ChangeEvent, ChangeEventType, PresenceUpdateResult
 from faramir.domain.contracts import VolumeBaseline
 from faramir.domain.enums import QuarantineStatus
 from faramir.domain.healing import QuarantinedBatch
@@ -60,6 +61,12 @@ class MentionRepository(Protocol):
 
     def get_by_key(self, source_id: str, external_id: str) -> Mention | None:
         """Return a single persisted mention by natural key (source_id, external_id)."""
+        ...
+
+    def find_by_keys(
+        self, source_id: str, external_ids: Sequence[str]
+    ) -> Mapping[str, Mention]:
+        """Return persisted mentions for source_id keyed by external_id."""
         ...
 
     def count_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
@@ -159,4 +166,48 @@ class QuarantineRepository(Protocol):
 
     def count_pending_by_source(self, source_id: str | None = None) -> Mapping[str, int]:
         """Return pending_review quarantined batch counts keyed by source_id."""
+        ...
+
+
+@runtime_checkable
+class ChangeEventRepository(Protocol):
+    """Persistence port for structured field-level change events and presence tracking."""
+
+    def record_batch(self, events: Sequence[ChangeEvent]) -> int:
+        """Persist a batch of ChangeEvent records and return the inserted count."""
+        ...
+
+    def list_changes(
+        self,
+        *,
+        source_id: str | None = None,
+        event_type: ChangeEventType | None = None,
+        field_name: str | None = None,
+        run_id: UUID | None = None,
+        since: datetime | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Sequence[ChangeEvent]:
+        """Return persisted change events ordered newest first."""
+        ...
+
+    def count_changes(
+        self,
+        *,
+        source_id: str | None = None,
+        event_type: ChangeEventType | None = None,
+        since: datetime | None = None,
+    ) -> int:
+        """Return total count of persisted change events matching optional filters."""
+        ...
+
+    def record_presence_and_find_removals(
+        self,
+        *,
+        source_id: str,
+        seen_items: Sequence[tuple[str, str, str | None]],
+        miss_threshold: int,
+        observed_at: datetime,
+    ) -> PresenceUpdateResult:
+        """Update full-snapshot presence streaks and return newly removed and relisted items."""
         ...

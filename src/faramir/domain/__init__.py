@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+from faramir.domain.changes import (
+    DEFAULT_IGNORE_FIELDS,
+    MAX_CHANGE_VALUE_CHARS,
+    ChangeEvent,
+    ChangeEventType,
+    ChangeSummary,
+    PresenceUpdateResult,
+)
 from faramir.domain.compile import (
     CORE_COMPILE_COLUMNS,
     DEFAULT_COMPILE_CORE_COLUMNS,
@@ -135,8 +143,12 @@ __all__ = [
     "CORE_FIELDS",
     "CORE_FIELD_ALIASES",
     "DEFAULT_COMPILE_CORE_COLUMNS",
+    "DEFAULT_IGNORE_FIELDS",
     "AlertSeverity",
     "BrowserUnavailableError",
+    "ChangeEvent",
+    "ChangeEventType",
+    "ChangeSummary",
     "CompileDedupeMode",
     "CompileFilter",
     "CompileFormat",
@@ -171,6 +183,7 @@ __all__ = [
     "HttpCacheEntry",
     "LLM_PROVIDER_PRESETS",
     "LlmProviderPreset",
+    "MAX_CHANGE_VALUE_CHARS",
     "MAX_DOM_SNIPPET_BYTES",
     "MAX_RAW_PAYLOAD_BYTES",
     "MAX_SUPERSEDED_LESSONS",
@@ -184,6 +197,7 @@ __all__ = [
     "PaginationSpec",
     "ParserEngine",
     "PolicyBlockedError",
+    "PresenceUpdateResult",
     "PresetSuggestion",
     "QuarantinePolicy",
     "QuarantineStatus",
