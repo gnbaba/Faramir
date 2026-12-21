@@ -4,12 +4,14 @@ import logging
 import sys
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from faramir import __version__
+from faramir.domain.changes import ChangeEvent, ChangeEventType
 from faramir.domain.enums import QuarantineStatus
 from faramir.domain.healing import QuarantinedBatch
 from faramir.domain.models import Mention, SourceConfig
@@ -32,6 +34,20 @@ _READ_ONLY_ANNOTATIONS = ToolAnnotations(
     idempotent_hint=True,
     open_world_hint=False,
 )
+
+_MISSING_CHANGE_TABLE_HINT = (
+    "Change tracking table is not initialized yet. "
+    "Run 'faramir migrate' to apply pending migrations."
+)
+
+
+def _is_missing_change_events_table(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "no such table: change_events" in msg
+        or 'relation "change_events" does not exist' in msg
+        or ("change_events" in msg and "does not exist" in msg)
+    )
 
 
 def _validate_int_bound(value: int, *, minimum: int, name: str) -> None:
@@ -114,6 +130,23 @@ def _serialize_quarantined_batch(batch: QuarantinedBatch) -> dict[str, Any]:
         "raw_payload_truncated": batch.raw_payload_truncated,
         "created_at": batch.created_at.isoformat(),
         "violations": [violation.model_dump(mode="json") for violation in batch.violations],
+    }
+
+
+def _serialize_change_event(event: ChangeEvent) -> dict[str, Any]:
+    return {
+        "event_id": str(event.event_id),
+        "source_id": event.source_id,
+        "external_id": event.external_id,
+        "canonical_url": event.canonical_url,
+        "title": event.title,
+        "event_type": event.event_type.value,
+        "field_name": event.field_name,
+        "old_value": event.old_value,
+        "new_value": event.new_value,
+        "delta_pct": event.delta_pct,
+        "run_id": str(event.run_id) if event.run_id is not None else None,
+        "detected_at": event.detected_at.isoformat(),
     }
 
 
@@ -263,6 +296,63 @@ class FaramirMcpService:
         serialized = [_serialize_quarantined_batch(batch) for batch in batches]
         return {"batches": serialized, "returned": len(serialized)}
 
+    def list_changes(
+        self,
+        *,
+        source_id: str | None = None,
+        event_type: str | None = None,
+        field_name: str | None = None,
+        run_id: str | None = None,
+        since_iso: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """List detected field-level and lifecycle changes with bounded pagination."""
+        _validate_int_bound(limit, minimum=1, name="limit")
+        _validate_int_bound(offset, minimum=0, name="offset")
+
+        parsed_type: ChangeEventType | None = None
+        if event_type is not None:
+            try:
+                parsed_type = ChangeEventType(event_type.strip().lower())
+            except ValueError as exc:
+                valid = ", ".join(member.value for member in ChangeEventType)
+                raise ValueError(
+                    f"Invalid event_type {event_type!r}. Expected one of: {valid}"
+                ) from exc
+
+        parsed_run_id: UUID | None = None
+        if run_id is not None:
+            try:
+                parsed_run_id = UUID(run_id.strip())
+            except ValueError as exc:
+                raise ValueError(f"Invalid run_id UUID: {run_id!r}") from exc
+
+        since_dt = _parse_since_iso(since_iso)
+        effective_limit = min(limit, _MAX_PAGE_LIMIT)
+
+        if self._db.change_repo is None:
+            raise ValueError("ChangeEventRepository is not configured")
+
+        rows = self._db.change_repo.list_changes(
+            source_id=source_id,
+            event_type=parsed_type,
+            field_name=field_name,
+            run_id=parsed_run_id,
+            since=since_dt,
+            limit=effective_limit + 1,
+            offset=offset,
+        )
+        has_more = len(rows) > effective_limit
+        page = rows[:effective_limit]
+        next_offset = offset + effective_limit if has_more else None
+        return {
+            "items": [_serialize_change_event(item) for item in page],
+            "returned": len(page),
+            "has_more": has_more,
+            "next_offset": next_offset,
+        }
+
 
 def create_mcp_server(db: DbReadContainer) -> MCPServer:
     """Create a read-only Faramir MCP server wired to a DbReadContainer."""
@@ -324,6 +414,34 @@ def create_mcp_server(db: DbReadContainer) -> MCPServer:
             )
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
+
+    @server.tool(annotations=_READ_ONLY_ANNOTATIONS)
+    def list_changes(
+        source_id: str | None = None,
+        event_type: str | None = None,
+        field_name: str | None = None,
+        run_id: str | None = None,
+        since_iso: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """List detected field-level and lifecycle changes with bounded pagination."""
+        try:
+            return service.list_changes(
+                source_id=source_id,
+                event_type=event_type,
+                field_name=field_name,
+                run_id=run_id,
+                since_iso=since_iso,
+                limit=limit,
+                offset=offset,
+            )
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        except Exception as exc:
+            if _is_missing_change_events_table(exc):
+                raise ToolError(_MISSING_CHANGE_TABLE_HINT) from exc
+            raise
 
     return server
 

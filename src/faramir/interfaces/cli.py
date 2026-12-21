@@ -10,6 +10,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
+from uuid import UUID
 
 import typer
 import yaml
@@ -17,6 +18,7 @@ from pydantic import ValidationError
 
 from faramir import __version__
 from faramir.connectors.registry import build_default_registry
+from faramir.domain.changes import ChangeEventType
 from faramir.domain.compile import (
     CompileDedupeMode,
     CompileFilter,
@@ -98,6 +100,7 @@ from faramir.interfaces.bootstrap import (
 from faramir.interfaces.console import (
     SourceStatusRow,
     is_rich_enabled,
+    render_changes_table,
     render_discovery_preview,
     render_doctor_report,
     render_memory_list,
@@ -138,6 +141,21 @@ _REPLAY_STATUS_MAP: dict[str, QuarantineStatus] = {
 class _OfflineFetcher:
     def fetch(self, url: str, *, headers: object = None) -> RawDocument:
         raise RuntimeError(f"faramir verify is strictly offline; attempted fetch: {url}")
+
+
+_MISSING_CHANGE_TABLE_HINT = (
+    "Change tracking table is not initialized yet. "
+    "Run 'faramir migrate' to apply pending migrations."
+)
+
+
+def _is_missing_change_events_table(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "no such table: change_events" in msg
+        or 'relation "change_events" does not exist' in msg
+        or ("change_events" in msg and "does not exist" in msg)
+    )
 
 
 def _sanitize_error(exc: Exception) -> str:
@@ -877,6 +895,99 @@ def inspect(
         raise typer.Exit(code=1) from exc
 
     render_mentions_table(mentions, rich_enabled=rich_enabled)
+
+
+@app.command()
+def changes(
+    ctx: typer.Context,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
+    source: Annotated[
+        str | None,
+        typer.Option("--source", help="Filter change events by source_id."),
+    ] = None,
+    event_type: Annotated[
+        str | None,
+        typer.Option("--event-type", help="Filter by event type: added, changed, or removed."),
+    ] = None,
+    field: Annotated[
+        str | None,
+        typer.Option("--field", help="Filter changed events by exact field_name."),
+    ] = None,
+    run_id: Annotated[
+        str | None,
+        typer.Option("--run-id", help="Filter change events by scrape run UUID."),
+    ] = None,
+    since: Annotated[
+        str | None,
+        typer.Option("--since", help="Filter events with detected_at >= ISO-8601 timestamp."),
+    ] = None,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", help="Maximum number of change events to display (1..500)."),
+    ] = 50,
+    output_format: Annotated[
+        str,
+        typer.Option("--format", help="Output format: table or json."),
+    ] = "table",
+) -> None:
+    """List detected field-level and lifecycle changes from the configured database."""
+    if limit < 1 or limit > 500:
+        raise typer.BadParameter("Expected --limit to be between 1 and 500.")
+    fmt = output_format.strip().lower()
+    if fmt not in {"table", "json"}:
+        raise typer.BadParameter("Expected --format to be 'table' or 'json'.")
+
+    parsed_type: ChangeEventType | None = None
+    if event_type is not None:
+        try:
+            parsed_type = ChangeEventType(event_type.strip().lower())
+        except ValueError as exc:
+            valid = ", ".join(member.value for member in ChangeEventType)
+            raise typer.BadParameter(
+                f"Invalid --event-type {event_type!r}. Expected one of: {valid}."
+            ) from exc
+
+    parsed_run_id: UUID | None = None
+    if run_id is not None:
+        try:
+            parsed_run_id = UUID(run_id.strip())
+        except ValueError as exc:
+            raise typer.BadParameter(f"Invalid --run-id UUID: {run_id!r}") from exc
+
+    since_utc = _parse_since_utc(since)
+    resolved_config = resolve_config_path(config)
+    app_config = _load_config_or_exit(resolved_config)
+    rich_enabled = _use_rich(ctx) and fmt == "table"
+
+    try:
+        with (
+            status_spinner("Querying change events...", enabled=rich_enabled),
+            build_db_container(app_config) as db,
+        ):
+            if db.change_repo is None:
+                raise RuntimeError("ChangeEventRepository is not configured.")
+            events = db.change_repo.list_changes(
+                source_id=source,
+                event_type=parsed_type,
+                field_name=field,
+                run_id=parsed_run_id,
+                since=since_utc,
+                limit=limit,
+            )
+    except Exception as exc:
+        if _is_missing_change_events_table(exc):
+            typer.echo(_MISSING_CHANGE_TABLE_HINT, err=True)
+            raise typer.Exit(code=1) from exc
+        typer.echo(f"Changes failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if fmt == "json":
+        typer.echo(json.dumps([ev.model_dump(mode="json") for ev in events], indent=2))
+        return
+    render_changes_table(events, rich_enabled=rich_enabled)
 
 
 @app.command()

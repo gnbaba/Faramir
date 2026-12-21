@@ -14,6 +14,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from faramir.connectors.discovery import DiscoveryPreview
+from faramir.domain.changes import ChangeEvent, ChangeEventType
 from faramir.domain.memory import SitePlaybook
 from faramir.domain.models import Mention, ScrapeRun
 from faramir.harness.fixture_runner import FixtureCaseResult
@@ -609,5 +610,94 @@ def render_doctor_report(
             badge,
             _safe(check.summary),
             _safe(check.remediation) if check.remediation else "-",
+        )
+    out.print(table)
+
+
+_CHANGE_TYPE_STYLES: dict[ChangeEventType, str] = {
+    ChangeEventType.ADDED: "bold green",
+    ChangeEventType.CHANGED: "bold yellow",
+    ChangeEventType.REMOVED: "bold red",
+}
+
+
+def _format_change_transition(event: ChangeEvent) -> str:
+    if event.event_type == ChangeEventType.ADDED:
+        return f"- -> {_truncate_excerpt(event.new_value or '-', 60)}"
+    if event.event_type == ChangeEventType.REMOVED:
+        return f"{_truncate_excerpt(event.old_value or '-', 60)} -> (removed)"
+    old_part = _truncate_excerpt(event.old_value or "-", 40)
+    new_part = _truncate_excerpt(event.new_value or "-", 40)
+    return f"{old_part} -> {new_part}"
+
+
+def _format_change_delta(delta_pct: float | None) -> str:
+    if delta_pct is None:
+        return "-"
+    return f"{delta_pct:+.2f}%"
+
+
+def _format_change_target(event: ChangeEvent) -> str:
+    if event.title:
+        return f"{_truncate_excerpt(event.title, 40)} ({event.canonical_url})"
+    return event.canonical_url
+
+
+def render_changes_table(
+    events: Sequence[ChangeEvent],
+    *,
+    rich_enabled: bool = False,
+    console: Console | None = None,
+) -> None:
+    """Render `faramir changes` events as CP1252-safe plain lines or a Rich table."""
+    if not events:
+        msg = "No change events found matching the given filters."
+        if rich_enabled:
+            _resolve_rich_console(console).print(msg)
+        else:
+            typer.echo(_sanitize_for_stream(msg, sys.stdout))
+        return
+
+    if not rich_enabled:
+        for ev in events:
+            detected = ev.detected_at.strftime("%Y-%m-%d %H:%M UTC")
+            field = ev.field_name or "-"
+            transition = _format_change_transition(ev)
+            delta = _format_change_delta(ev.delta_pct)
+            target = _format_change_target(ev)
+            line = (
+                f"{detected} | {ev.source_id} | {ev.event_type.value} | "
+                f"{field} | {transition} | delta={delta} | {target}"
+            )
+            typer.echo(_sanitize_for_stream(line, sys.stdout))
+        return
+
+    out = _resolve_rich_console(console)
+    target_stream = getattr(out, "file", sys.stdout)
+
+    def _safe(text: str) -> str:
+        return escape(_sanitize_for_stream(text, target_stream))
+
+    table = Table(title="Detected Changes", box=box.ROUNDED)
+    table.add_column("detected_at", overflow="fold")
+    table.add_column("source_id", style="bold", overflow="fold")
+    table.add_column("event_type")
+    table.add_column("field", overflow="fold")
+    table.add_column("old -> new", overflow="fold")
+    table.add_column("delta_pct", justify="right")
+    table.add_column("title / url", overflow="fold")
+
+    for ev in events:
+        detected = ev.detected_at.strftime("%Y-%m-%d %H:%M UTC")
+        style = _CHANGE_TYPE_STYLES.get(ev.event_type, "white")
+        type_badge = f"[{style}]{escape(ev.event_type.value)}[/{style}]"
+        table.add_row(
+            _safe(detected),
+            _safe(ev.source_id),
+            type_badge,
+            _safe(ev.field_name or "-"),
+            _safe(_format_change_transition(ev)),
+            _safe(_format_change_delta(ev.delta_pct)),
+            _safe(_format_change_target(ev)),
         )
     out.print(table)

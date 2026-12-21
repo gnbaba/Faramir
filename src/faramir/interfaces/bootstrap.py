@@ -45,6 +45,7 @@ from faramir.infrastructure.config import (
 )
 from faramir.infrastructure.db import (
     ConnectionPoolLike,
+    PostgresChangeEventRepository,
     PostgresCheckpointRepository,
     PostgresHttpCache,
     PostgresMentionRepository,
@@ -55,6 +56,7 @@ from faramir.infrastructure.db import (
     run_migrations,
 )
 from faramir.infrastructure.db.sqlite import (
+    SqliteChangeEventRepository,
     SqliteCheckpointRepository,
     SqliteDatabase,
     SqliteHttpCache,
@@ -81,6 +83,7 @@ from faramir.ports.fetching import Fetcher, HttpCache, RateLimiter, RobotsPolicy
 from faramir.ports.memory import SiteMemoryStore
 from faramir.ports.quality import AlertSink
 from faramir.ports.repositories import (
+    ChangeEventRepository,
     CheckpointRepository,
     MentionRepository,
     QuarantineRepository,
@@ -367,6 +370,7 @@ class DbReadContainer:
     run_repo: RunRepository
     selector_repo: SelectorRepository
     quarantine_repo: QuarantineRepository
+    change_repo: ChangeEventRepository | None = None
     _closed: bool = field(default=False, init=False, repr=False)
 
     def __enter__(self) -> DbReadContainer:
@@ -396,6 +400,7 @@ def build_db_container(config: AppConfig) -> DbReadContainer:
         run_repo: RunRepository
         selector_repo: SelectorRepository
         quarantine_repo: QuarantineRepository
+        change_repo: ChangeEventRepository
         if is_sqlite_url(config.database_url):
             sqlite_db = SqliteDatabase(config.database_url)
             pool = sqlite_db
@@ -403,12 +408,14 @@ def build_db_container(config: AppConfig) -> DbReadContainer:
             run_repo = SqliteRunRepository(sqlite_db)
             selector_repo = SqliteSelectorRepository(sqlite_db)
             quarantine_repo = SqliteQuarantineRepository(sqlite_db)
+            change_repo = SqliteChangeEventRepository(sqlite_db)
         else:
             pool = create_pool(config.database_url, min_size=1, max_size=3)
             mention_repo = PostgresMentionRepository(pool)
             run_repo = PostgresRunRepository(pool)
             selector_repo = PostgresSelectorRepository(pool)
             quarantine_repo = PostgresQuarantineRepository(pool)
+            change_repo = PostgresChangeEventRepository(pool)
         return DbReadContainer(
             config=config,
             pool=pool,
@@ -416,6 +423,7 @@ def build_db_container(config: AppConfig) -> DbReadContainer:
             run_repo=run_repo,
             selector_repo=selector_repo,
             quarantine_repo=quarantine_repo,
+            change_repo=change_repo,
         )
     except Exception:
         _close_quietly(pool, "pool")
@@ -1221,6 +1229,7 @@ class AppContainer:
     memory_store: SiteMemoryStore | None = None
     browser_renderer: BrowserRenderer | None = None
     config_dir: Path | None = None
+    change_repo: ChangeEventRepository | None = None
     _closed: bool = field(default=False, init=False, repr=False)
 
     def __enter__(self) -> AppContainer:
@@ -1271,6 +1280,7 @@ def build_container(
         checkpoint_repo: CheckpointRepository
         selector_repo: SelectorRepository
         quarantine_repo: QuarantineRepository
+        change_repo: ChangeEventRepository
         http_cache: HttpCache
         if is_sqlite_url(config.database_url):
             sqlite_db = SqliteDatabase(config.database_url)
@@ -1280,6 +1290,7 @@ def build_container(
             checkpoint_repo = SqliteCheckpointRepository(sqlite_db)
             selector_repo = SqliteSelectorRepository(sqlite_db)
             quarantine_repo = SqliteQuarantineRepository(sqlite_db)
+            change_repo = SqliteChangeEventRepository(sqlite_db)
             http_cache = SqliteHttpCache(sqlite_db)
         else:
             pool_max_size = max(5, len(config.sources) + 2)
@@ -1289,6 +1300,7 @@ def build_container(
             checkpoint_repo = PostgresCheckpointRepository(pool)
             selector_repo = PostgresSelectorRepository(pool)
             quarantine_repo = PostgresQuarantineRepository(pool)
+            change_repo = PostgresChangeEventRepository(pool)
             http_cache = PostgresHttpCache(pool)
 
         http_client = httpx.Client(timeout=30.0)
@@ -1338,6 +1350,7 @@ def build_container(
             tagger=tagger,
             alert_sink=alert_sink,
             memory_store=memory_store,
+            change_repo=change_repo,
         )
 
         healing_engine: SelfHealingEngine | None = None
@@ -1433,6 +1446,7 @@ def build_container(
             memory_store=memory_store,
             browser_renderer=PlaywrightBrowserRenderer(),
             config_dir=config_dir,
+            change_repo=change_repo,
         )
     except Exception:
         if cancel_token is not None:
