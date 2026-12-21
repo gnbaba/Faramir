@@ -22,7 +22,7 @@ Scrape deterministically at **$0 LLM cost**, catch breakage before it pollutes y
   <img src="https://img.shields.io/badge/storage-SQLite%20%7C%20PostgreSQL-bb9af7?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite and PostgreSQL">
   <img src="https://img.shields.io/badge/MCP-stdio%20ready-e0af68?style=flat-square" alt="MCP Ready">
   <img src="https://img.shields.io/badge/lint-ruff%20%2B%20mypy-2ac3de?style=flat-square" alt="Ruff and Mypy">
-  <img src="https://img.shields.io/badge/version-v0.2.0-565f89?style=flat-square" alt="Version v0.2.0">
+  <img src="https://img.shields.io/badge/version-v0.2.5-565f89?style=flat-square" alt="Version v0.2.5">
 </p>
 
 </div>
