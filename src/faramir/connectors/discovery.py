@@ -40,7 +40,7 @@ from faramir.domain.schemas import (
     resolve_extraction_schema,
 )
 from faramir.domain.selectors import DetailPageSpec, SelectorConfig
-from faramir.ports.fetching import Fetcher
+from faramir.ports.fetching import Fetcher, RobotsPolicy
 from faramir.ports.memory import SiteMemoryStore
 from faramir.ports.quality import ContractValidator
 
@@ -312,6 +312,7 @@ class SourceDiscoveryService:
         default_spec_loader: DefaultSpecLoader,
         selector_drafter: SelectorDrafter | _LegacySelectorDrafter | None = None,
         memory_store: SiteMemoryStore | None = None,
+        robots_policy: RobotsPolicy | None = None,
     ) -> None:
         self._fetcher = fetcher
         self._registry = registry
@@ -319,6 +320,7 @@ class SourceDiscoveryService:
         self._default_spec_loader = default_spec_loader
         self._selector_drafter = selector_drafter
         self._memory_store = memory_store
+        self._robots_policy = robots_policy
 
     def discover(
         self,
@@ -343,7 +345,31 @@ class SourceDiscoveryService:
             allow_browser_fallback=allow_browser_fallback,
             crawl_details=crawl_details,
         )
+        robots_notes = self._collect_robots_notes(preview.base_url)
+        if robots_notes:
+            preview = replace(preview, notes=(*preview.notes, *robots_notes))
         return _with_custom_url_warning(preview)
+
+    def _collect_robots_notes(self, url: str) -> tuple[str, ...]:
+        if self._robots_policy is None:
+            return ()
+        notes: list[str] = []
+        try:
+            signals = self._robots_policy.content_signals(url)
+        except Exception:
+            signals = {}
+        if signals:
+            formatted = ", ".join(f"{k}={v}" for k, v in sorted(signals.items()))
+            notes.append(f"Advisory robots.txt Content-Signal: {formatted}")
+        try:
+            sitemaps = self._robots_policy.sitemaps(url)
+        except Exception:
+            sitemaps = ()
+        if sitemaps:
+            shown = ", ".join(sitemaps[:3])
+            suffix = f" (+{len(sitemaps) - 3} more)" if len(sitemaps) > 3 else ""
+            notes.append(f"Discovered Sitemap: {shown}{suffix}")
+        return tuple(notes)
 
     def _discover_without_warnings(
         self,
