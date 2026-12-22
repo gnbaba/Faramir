@@ -1843,5 +1843,108 @@ def test_healing_supersedes_degraded_lesson_and_includes_rejected_selector_in_fe
     assert pb.superseded_lessons[0].failure_reason == "zero_items"
 
 
+def test_validate_repair_boundaries_locks_sitemap_and_load_more_and_normalizes_button() -> None:
+    from faramir.domain.selectors import LoadMoreSpec, SitemapSpec
+    from faramir.infrastructure.llm.openai_repairer import _normalize_llm_selector_yaml
+
+    base = parse_selector_yaml(_spec_yaml(version="1.0.0", item_selector="css:article.card"))
+    with_sitemap = base.model_copy(
+        update={
+            "sitemap": SitemapSpec(
+                sitemap_url="https://example.com/sitemap.xml",
+                max_urls=20,
+                max_index_depth=2,
+                max_child_sitemaps=5,
+                url_pattern=r"/posts/",
+                same_origin_only=True,
+                skip_known_urls=True,
+                use_lastmod_checkpoint=True,
+            )
+        }
+    )
+    with_load_more = base.model_copy(
+        update={
+            "load_more": LoadMoreSpec(
+                mode="click",
+                button_selector="css:button.more",
+                max_steps=3,
+                wait_ms=1000,
+            )
+        }
+    )
+
+    # Toggling sitemap or load_more on/off is rejected
+    assert validate_repair_boundaries(base, with_sitemap) is not None
+    assert validate_repair_boundaries(with_sitemap, base) is not None
+    assert validate_repair_boundaries(base, with_load_more) is not None
+    assert validate_repair_boundaries(with_load_more, base) is not None
+
+    # Tampering with sitemap fields or raising caps is rejected
+    assert with_sitemap.sitemap is not None
+    for tampered_sm in (
+        with_sitemap.sitemap.model_copy(update={"sitemap_url": "https://evil.example/s.xml"}),
+        with_sitemap.sitemap.model_copy(update={"max_urls": 25}),
+        with_sitemap.sitemap.model_copy(update={"max_child_sitemaps": 6}),
+        with_sitemap.sitemap.model_copy(update={"same_origin_only": False}),
+        with_sitemap.sitemap.model_copy(update={"skip_known_urls": False}),
+        with_sitemap.sitemap.model_copy(update={"use_lastmod_checkpoint": False}),
+        with_sitemap.sitemap.model_copy(update={"url_pattern": r"/other/"}),
+    ):
+        err = validate_repair_boundaries(
+            with_sitemap, with_sitemap.model_copy(update={"sitemap": tampered_sm})
+        )
+        assert err is not None
+
+    # Lowering sitemap max_urls is allowed
+    smaller_sm = with_sitemap.sitemap.model_copy(update={"max_urls": 10})
+    assert (
+        validate_repair_boundaries(
+            with_sitemap, with_sitemap.model_copy(update={"sitemap": smaller_sm})
+        )
+        is None
+    )
+
+    # Tampering with load_more mode or raising max_steps/wait_ms is rejected
+    assert with_load_more.load_more is not None
+    for tampered_lm in (
+        LoadMoreSpec(mode="scroll", max_steps=3, wait_ms=1000),
+        with_load_more.load_more.model_copy(update={"max_steps": 4}),
+        with_load_more.load_more.model_copy(update={"wait_ms": 1500}),
+    ):
+        err = validate_repair_boundaries(
+            with_load_more, with_load_more.model_copy(update={"load_more": tampered_lm})
+        )
+        assert err is not None
+
+    # Changing button_selector while preserving mode/caps is allowed
+    repaired_lm = with_load_more.load_more.model_copy(
+        update={"button_selector": "css:button.load-more-v2"}
+    )
+    assert (
+        validate_repair_boundaries(
+            with_load_more, with_load_more.model_copy(update={"load_more": repaired_lm})
+        )
+        is None
+    )
+
+    # _normalize_llm_selector_yaml adds css:/xpath: prefix to load_more.button_selector
+    raw_yaml = (
+        "version: '1.0.0'\n"
+        "connector_type: static_html\n"
+        "tier: 2\n"
+        "engine: parsel_html\n"
+        "item_selector: 'article.card'\n"
+        "load_more:\n"
+        "  mode: click\n"
+        "  button_selector: 'button.load-more'\n"
+        "  max_steps: 3\n"
+    )
+    normalized = _normalize_llm_selector_yaml(raw_yaml)
+    parsed = parse_selector_yaml(normalized)
+    assert parsed.load_more is not None
+    assert parsed.load_more.button_selector == "css:button.load-more"
+
+
+
 
 

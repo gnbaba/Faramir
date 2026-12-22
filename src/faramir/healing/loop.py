@@ -134,6 +134,79 @@ def validate_repair_boundaries(
             except re.error as exc:
                 return f"detail_page.url_pattern has invalid regex pattern: {exc}"
 
+    if (candidate_spec.sitemap is None) != (current_spec.sitemap is None):
+        return "sitemap tampered: cannot enable or disable sitemap crawling"
+    if current_spec.sitemap is not None and candidate_spec.sitemap is not None:
+        cur_sm = current_spec.sitemap
+        cand_sm = candidate_spec.sitemap
+        sitemap_checks = (
+            (
+                cand_sm.sitemap_url != cur_sm.sitemap_url,
+                f"sitemap.sitemap_url tampered: {cand_sm.sitemap_url!r} "
+                f"!= {cur_sm.sitemap_url!r}",
+            ),
+            (
+                cand_sm.max_urls > cur_sm.max_urls,
+                f"sitemap.max_urls increased: {cand_sm.max_urls} > {cur_sm.max_urls}",
+            ),
+            (
+                cand_sm.max_index_depth > cur_sm.max_index_depth,
+                f"sitemap.max_index_depth increased: {cand_sm.max_index_depth} "
+                f"> {cur_sm.max_index_depth}",
+            ),
+            (
+                cand_sm.max_child_sitemaps > cur_sm.max_child_sitemaps,
+                f"sitemap.max_child_sitemaps increased: {cand_sm.max_child_sitemaps} "
+                f"> {cur_sm.max_child_sitemaps}",
+            ),
+            (
+                cand_sm.same_origin_only != cur_sm.same_origin_only,
+                f"sitemap.same_origin_only tampered: {cand_sm.same_origin_only} "
+                f"!= {cur_sm.same_origin_only}",
+            ),
+            (
+                cand_sm.skip_known_urls != cur_sm.skip_known_urls,
+                f"sitemap.skip_known_urls tampered: {cand_sm.skip_known_urls} "
+                f"!= {cur_sm.skip_known_urls}",
+            ),
+            (
+                cand_sm.use_lastmod_checkpoint != cur_sm.use_lastmod_checkpoint,
+                f"sitemap.use_lastmod_checkpoint tampered: {cand_sm.use_lastmod_checkpoint} "
+                f"!= {cur_sm.use_lastmod_checkpoint}",
+            ),
+            (
+                cand_sm.url_pattern != cur_sm.url_pattern,
+                f"sitemap.url_pattern tampered: {cand_sm.url_pattern!r} "
+                f"!= {cur_sm.url_pattern!r}",
+            ),
+        )
+        for violated, message in sitemap_checks:
+            if violated:
+                return message
+
+    if (candidate_spec.load_more is None) != (current_spec.load_more is None):
+        return "load_more tampered: cannot enable or disable load_more expansion"
+    if current_spec.load_more is not None and candidate_spec.load_more is not None:
+        cur_lm = current_spec.load_more
+        cand_lm = candidate_spec.load_more
+        load_more_checks = (
+            (
+                cand_lm.mode != cur_lm.mode,
+                f"load_more.mode tampered: {cand_lm.mode!r} != {cur_lm.mode!r}",
+            ),
+            (
+                cand_lm.max_steps > cur_lm.max_steps,
+                f"load_more.max_steps increased: {cand_lm.max_steps} > {cur_lm.max_steps}",
+            ),
+            (
+                cand_lm.wait_ms > cur_lm.wait_ms,
+                f"load_more.wait_ms increased: {cand_lm.wait_ms} > {cur_lm.wait_ms}",
+            ),
+        )
+        for violated, message in load_more_checks:
+            if violated:
+                return message
+
     all_field_selectors = (
         *((name, sel) for name, sel in candidate_spec.fields.items()),
         *((f"extra_fields.{name}", sel) for name, sel in candidate_spec.extra_fields.items()),
