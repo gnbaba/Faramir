@@ -1567,7 +1567,7 @@ def compile_mentions(
         str | None,
         typer.Option(
             "--format",
-            help="Output format: csv, jsonl, markdown, obsidian, or obsidian_vault.",
+            help="Output format: csv, jsonl, markdown, obsidian, obsidian_vault, xlsx, or rss.",
         ),
     ] = None,
     output: Annotated[
@@ -1582,7 +1582,7 @@ def compile_mentions(
         typer.Option("--save-recipe", help="Save effective settings as recipes/<slug>.yaml."),
     ] = None,
 ) -> None:
-    """Compile multi-source mentions into CSV, JSONL, Markdown, or Obsidian Digest."""
+    """Compile multi-source mentions into CSV, JSONL, Markdown, Obsidian, Excel, or RSS."""
     resolved_config = resolve_config_path(config)
     recipes_dir = recipes_dir_for_config(resolved_config)
     if list_recipes_flag:
@@ -1619,7 +1619,8 @@ def compile_mentions(
         )
     except ValueError as exc:
         raise typer.BadParameter(
-            "Expected --format to be 'csv', 'jsonl', 'markdown', 'obsidian', or 'obsidian_vault'."
+            "Expected --format to be 'csv', 'jsonl', 'markdown', 'obsidian', "
+            "'obsidian_vault', 'xlsx', or 'rss'."
         ) from exc
 
     try:

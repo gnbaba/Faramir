@@ -122,6 +122,8 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
             ("Format: Markdown (.md)", CompileFormat.MARKDOWN.value),
             ("Format: Obsidian (.md)", CompileFormat.OBSIDIAN.value),
             ("Obsidian Vault (folder)", CompileFormat.OBSIDIAN_VAULT.value),
+            ("Excel (.xlsx)", CompileFormat.XLSX.value),
+            ("RSS 2.0 Feed (.xml)", CompileFormat.RSS.value),
         )
         dedupe_options: tuple[tuple[str, str], ...] = (
             ("Dedupe: Canonical URL", CompileDedupeMode.CANONICAL_URL.value),

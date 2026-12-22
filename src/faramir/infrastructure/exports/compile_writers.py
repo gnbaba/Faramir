@@ -19,10 +19,13 @@ from faramir.domain.compile import (
     ResolvedColumn,
 )
 from faramir.infrastructure.exports.file_exporter import (
+    atomic_write_bytes,
     atomic_write_file,
     format_csv_cell_value,
 )
 from faramir.infrastructure.exports.obsidian_vault import write_obsidian_vault
+from faramir.infrastructure.exports.rss_writer import render_compiled_rss_xml
+from faramir.infrastructure.exports.xlsx_writer import render_compiled_xlsx_bytes
 
 _LINE_BREAK_RE = re.compile(r"[\r\n]+")
 
@@ -213,16 +216,24 @@ def write_compiled_dataset(
     timestamp = compiled_at or datetime.now(UTC)
     if recipe.format == CompileFormat.OBSIDIAN_VAULT:
         return write_obsidian_vault(dataset, recipe, destination, compiled_at=timestamp)
-    if recipe.format == CompileFormat.CSV:
-        content = _render_csv(dataset)
-    elif recipe.format == CompileFormat.JSONL:
-        content = _render_jsonl(dataset)
-    elif recipe.format == CompileFormat.MARKDOWN:
-        content = _render_markdown(dataset, recipe)
+    if recipe.format == CompileFormat.XLSX:
+        written_path = atomic_write_bytes(
+            destination, render_compiled_xlsx_bytes(dataset, recipe)
+        )
     else:
-        content = _render_obsidian(dataset, recipe, compiled_at=timestamp)
-
-    written_path = atomic_write_file(destination, content)
+        if recipe.format == CompileFormat.CSV:
+            content = _render_csv(dataset)
+        elif recipe.format == CompileFormat.JSONL:
+            content = _render_jsonl(dataset)
+        elif recipe.format == CompileFormat.MARKDOWN:
+            content = _render_markdown(dataset, recipe)
+        elif recipe.format == CompileFormat.OBSIDIAN:
+            content = _render_obsidian(dataset, recipe, compiled_at=timestamp)
+        elif recipe.format == CompileFormat.RSS:
+            content = render_compiled_rss_xml(dataset, recipe, compiled_at=timestamp)
+        else:
+            raise ValueError(f"Unsupported compile format: {recipe.format}")
+        written_path = atomic_write_file(destination, content)
     return CompileResult(
         output_path=str(written_path),
         format=recipe.format,
