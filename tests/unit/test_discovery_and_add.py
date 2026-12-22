@@ -1798,6 +1798,41 @@ def test_evaluate_detail_draft_rejects_unmodified_generic_link_selector(
     ) in preview.notes
 
 
+def test_discovery_surfaces_advisory_content_signal_and_sitemap_notes() -> None:
+    page_url = "https://blog.example.com/posts"
+
+    class _RobotsStub:
+        def is_allowed(self, url: str, user_agent: str) -> bool:
+            return True
+
+        def crawl_delay(self, url: str, user_agent: str) -> float | None:
+            return None
+
+        def sitemaps(self, url: str) -> tuple[str, ...]:
+            return ("https://blog.example.com/sitemap.xml",)
+
+        def content_signals(self, url: str) -> Mapping[str, str]:
+            return {"ai-train": "no", "search": "yes"}
+
+    service = SourceDiscoveryService(
+        fetcher=_FakeFetcher({page_url: _doc(page_url, _CUSTOM_HTML)}),
+        registry=build_default_registry(),
+        validator=DataContractValidator(),
+        default_spec_loader=_default_spec_loader,
+        robots_policy=_RobotsStub(),
+    )
+    preview = service.discover(page_url)
+    assert any(
+        "Content-Signal" in note and "ai-train=no" in note and "search=yes" in note
+        for note in preview.notes
+    )
+    assert any(
+        "Sitemap:" in note and "https://blog.example.com/sitemap.xml" in note
+        for note in preview.notes
+    )
+
+
+
 
 
 
