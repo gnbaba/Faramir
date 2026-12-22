@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import gzip
+import io
 import math
 import random
 import time
+import zlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -66,6 +69,41 @@ def _build_doc(
     )
 
 
+def _is_gzip_payload(url: str, content_type: str, raw_bytes: bytes) -> bool:
+    if len(raw_bytes) < 2 or raw_bytes[:2] != b"\x1f\x8b":
+        return False
+    return "gzip" in content_type.lower() or urlsplit(url).path.lower().endswith(".gz")
+
+
+def _decompress_gzip_capped(
+    url: str, raw_bytes: bytes, max_bytes: int, status_code: int
+) -> bytes:
+    out = bytearray()
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes), mode="rb") as gz:
+            while True:
+                remaining = max_bytes - len(out) + 1
+                chunk = gz.read(min(65_536, remaining))
+                if not chunk:
+                    break
+                out.extend(chunk)
+                if len(out) > max_bytes:
+                    raise d.FetchError(
+                        url,
+                        "Decompressed gzip response exceeds size limit",
+                        status_code=status_code,
+                        retryable=False,
+                    )
+    except (gzip.BadGzipFile, EOFError, zlib.error, OSError) as exc:
+        raise d.FetchError(
+            url,
+            f"Invalid gzip payload: {exc}",
+            status_code=status_code,
+            retryable=False,
+        ) from exc
+    return bytes(out)
+
+
 def _read_capped_body(url: str, resp: httpx.Response, max_bytes: int) -> str:
     msg = "Response exceeds max_response_bytes"
     raw_len = resp.headers.get("content-length")
@@ -77,10 +115,15 @@ def _read_capped_body(url: str, resp: httpx.Response, max_bytes: int) -> str:
         buf.extend(chunk)
         if len(buf) > max_bytes:
             raise d.FetchError(url, msg, status_code=resp.status_code, retryable=False)
+    raw_bytes = bytes(buf)
+    content_type = resp.headers.get("content-type", "")
+    if _is_gzip_payload(url, content_type, raw_bytes):
+        decompressed = _decompress_gzip_capped(url, raw_bytes, max_bytes, resp.status_code)
+        return decompressed.decode("utf-8", errors="replace")
     try:
-        return bytes(buf).decode(resp.encoding or "utf-8", errors="replace")
+        return raw_bytes.decode(resp.encoding or "utf-8", errors="replace")
     except LookupError:
-        return bytes(buf).decode("utf-8", errors="replace")
+        return raw_bytes.decode("utf-8", errors="replace")
 
 
 def _raise_err(exc: Exception) -> d.RawDocument:
