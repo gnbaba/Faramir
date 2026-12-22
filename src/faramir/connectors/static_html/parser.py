@@ -370,7 +370,9 @@ class StaticHtmlParser:
                 canonical_url = coerced_url if isinstance(coerced_url, str) else None
             else:
                 canonical_url = as_optional_str(raw_url)
-            if canonical_url is None and selector_config.detail_page is not None:
+            if canonical_url is None and (
+                selector_config.detail_page is not None or doc.crawl_stage == "detail"
+            ):
                 canonical_url = _fallback_detail_url(doc.url)
 
             extra_fields: dict[str, Any] = {}

@@ -10,6 +10,7 @@ from faramir.connectors.static_html.detail_crawler import (
     strip_fragment,
 )
 from faramir.connectors.static_html.parser import StaticHtmlParser, extract_next_page_url
+from faramir.connectors.static_html.sitemap import collect_sitemap_pages
 from faramir.domain.enums import ConnectorTier, ConnectorType, PaginationMode
 from faramir.domain.models import (
     CrawlContext,
@@ -71,6 +72,17 @@ class StaticHtmlConnector:
         context: CrawlContext | None = None,
     ) -> Iterator[RawDocument]:
         """Collect documents with optional cancellation and known-URL skip hooks."""
+        if selector_config.sitemap is not None:
+            yield from collect_sitemap_pages(
+                self._fetcher,
+                source,
+                selector_config,
+                checkpoint,
+                context,
+                _HTML_ACCEPT_HEADERS,
+            )
+            return
+
         if selector_config.detail_page is not None:
             yield from collect_detail_pages(
                 self._fetcher,
