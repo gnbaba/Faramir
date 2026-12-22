@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 import httpx
 import protego
+
+from faramir.domain.models import validate_http_url
 
 
 @dataclass(frozen=True)
@@ -15,6 +17,48 @@ class _RobotsEntry:
     expires_at: float
     parser: protego.Protego | None
     static_allowed: bool
+    sitemaps: tuple[str, ...] = ()
+    content_signals: Mapping[str, str] = field(default_factory=dict)
+
+
+def _extract_sitemaps(parser: protego.Protego) -> tuple[str, ...]:
+    valid: list[str] = []
+    seen: set[str] = set()
+    for raw in parser.sitemaps:
+        candidate = str(raw).strip()
+        if not candidate or candidate in seen:
+            continue
+        try:
+            validate_http_url(candidate)
+            parsed = urlsplit(candidate)
+            _ = parsed.port
+        except ValueError:
+            continue
+        if parsed.username is not None or parsed.password is not None:
+            continue
+        seen.add(candidate)
+        valid.append(candidate)
+    return tuple(valid)
+
+
+def _parse_content_signals(text: str) -> dict[str, str]:
+    signals: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        cleaned = raw_line.split("#", 1)[0].strip()
+        if not cleaned:
+            continue
+        directive, sep, value = cleaned.partition(":")
+        if sep != ":" or directive.strip().lower() != "content-signal":
+            continue
+        for part in value.split(","):
+            key_raw, eq, val_raw = part.partition("=")
+            if eq != "=":
+                continue
+            key = key_raw.strip().lower()
+            val = val_raw.strip().lower()
+            if key and val:
+                signals[key] = val
+    return signals
 
 
 def _extract_origin(url: str) -> tuple[str, str] | None:
@@ -79,6 +123,14 @@ class ProtegoRobotsPolicy:
         delay = entry.parser.crawl_delay(effective_ua)
         return float(delay) if delay is not None else None
 
+    def sitemaps(self, url: str) -> tuple[str, ...]:
+        """Return deduplicated Sitemap URLs declared in robots.txt for url's origin."""
+        return self._get_entry(url).sitemaps
+
+    def content_signals(self, url: str) -> Mapping[str, str]:
+        """Return advisory Content-Signal key/value directives from robots.txt."""
+        return dict(self._get_entry(url).content_signals)
+
     def _get_entry(self, url: str) -> _RobotsEntry:
         origin = _extract_origin(url)
         if origin is None:
@@ -111,6 +163,8 @@ class ProtegoRobotsPolicy:
                         expires_at=self._clock() + self._cache_ttl_seconds,
                         parser=parser,
                         static_allowed=True,
+                        sitemaps=_extract_sitemaps(parser),
+                        content_signals=_parse_content_signals(text),
                     )
                     return entry, True
                 allowed, should_cache = _classify_non_200(resp.status_code)
