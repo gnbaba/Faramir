@@ -5,6 +5,7 @@ from typing import Protocol, runtime_checkable
 
 from faramir.domain.cancellation import CancellationToken
 from faramir.domain.models import RawDocument
+from faramir.domain.selectors import LoadMoreSpec
 
 
 @runtime_checkable
@@ -19,6 +20,7 @@ class BrowserRenderer(Protocol):
         headers: Mapping[str, str] | None = None,
         cancel_token: CancellationToken | None = None,
         is_url_allowed: Callable[[str], bool] | None = None,
+        load_more: LoadMoreSpec | None = None,
     ) -> RawDocument:
         """Render url in a headless browser and return a RawDocument."""
         ...

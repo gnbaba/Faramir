@@ -18,6 +18,14 @@ class RobotsPolicy(Protocol):
         """Return configured crawl-delay in seconds for url, if any."""
         ...
 
+    def sitemaps(self, url: str) -> tuple[str, ...]:
+        """Return deduplicated Sitemap URLs declared in robots.txt for url's origin."""
+        ...
+
+    def content_signals(self, url: str) -> Mapping[str, str]:
+        """Return advisory Content-Signal key/value directives from robots.txt."""
+        ...
+
 
 @runtime_checkable
 class RateLimiter(Protocol):
