@@ -20,6 +20,10 @@ class FakeRobotsPolicy:
         return True
     def crawl_delay(self, url: str, user_agent: str) -> float | None:
         return None
+    def sitemaps(self, url: str) -> tuple[str, ...]:
+        return ()
+    def content_signals(self, url: str) -> Mapping[str, str]:
+        return {}
 
 class FakeRateLimiter:
     def acquire(self, key: str, min_interval_seconds: float = 0.0) -> None:
@@ -44,6 +48,7 @@ class FakeBrowserRenderer:
         headers: Mapping[str, str] | None = None,
         cancel_token: CancellationToken | None = None,
         is_url_allowed: Callable[[str], bool] | None = None,
+        load_more: d.LoadMoreSpec | None = None,
     ) -> d.RawDocument:
         raise NotImplementedError
 
