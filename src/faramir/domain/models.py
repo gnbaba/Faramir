@@ -111,6 +111,7 @@ class RawDocument(BaseModel):
     next_cursor: str | None = None
     rendered_by_browser: bool = False
     crawl_stage: Literal["single", "detail", "listing_no_links"] = "single"
+    crawl_capped: bool = False
 
 
 class RawMention(BaseModel):
@@ -207,3 +208,5 @@ class CrawlContext:
     cancel_token: CancellationToken | None = None
     find_existing_urls: Callable[[Sequence[str]], Mapping[str, tuple[str, str]]] | None = None
     record_partial_crawl: Callable[[str], None] | None = None
+    url_validator: Callable[[str], object] | None = None
+    sitemaps_lookup: Callable[[str], tuple[str, ...]] | None = None

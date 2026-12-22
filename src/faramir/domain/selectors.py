@@ -4,7 +4,8 @@ import hashlib
 import re
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
@@ -15,7 +16,7 @@ from faramir.domain.enums import (
     ParserEngine,
     SelectorOrigin,
 )
-from faramir.domain.models import ContentHashStr, SlugStr, UtcDatetime
+from faramir.domain.models import ContentHashStr, HttpUrlStr, SlugStr, UtcDatetime
 
 _VALID_SELECTOR_PREFIXES = frozenset({"css", "xpath", "json"})
 ALLOWED_TRANSFORMS: frozenset[str] = frozenset(
@@ -126,6 +127,23 @@ def _coerce_extra_fields(value: Any) -> Any:
     return normalized
 
 
+def _validate_url_regex_pattern(url_pattern: str) -> None:
+    if not url_pattern.strip():
+        raise ValueError("url_pattern must not be blank when provided")
+    if len(url_pattern) > _MAX_URL_PATTERN_LENGTH:
+        raise ValueError(
+            f"url_pattern length exceeds {_MAX_URL_PATTERN_LENGTH} chars"
+        )
+    if _NESTED_QUANTIFIER_RE.search(url_pattern) is not None:
+        raise ValueError("url_pattern contains nested quantifier (ReDoS risk)")
+    try:
+        re.compile(url_pattern)
+    except re.error as exc:
+        raise ValueError(
+            f"Invalid url_pattern regex {url_pattern!r}: {exc}"
+        ) from exc
+
+
 class DetailPageSpec(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -137,22 +155,52 @@ class DetailPageSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_url_pattern(self) -> DetailPageSpec:
-        if self.url_pattern is None:
-            return self
-        if not self.url_pattern.strip():
-            raise ValueError("url_pattern must not be blank when provided")
-        if len(self.url_pattern) > _MAX_URL_PATTERN_LENGTH:
-            raise ValueError(
-                f"url_pattern length exceeds {_MAX_URL_PATTERN_LENGTH} chars"
-            )
-        if _NESTED_QUANTIFIER_RE.search(self.url_pattern) is not None:
-            raise ValueError("url_pattern contains nested quantifier (ReDoS risk)")
-        try:
-            re.compile(self.url_pattern)
-        except re.error as exc:
-            raise ValueError(
-                f"Invalid url_pattern regex {self.url_pattern!r}: {exc}"
-            ) from exc
+        if self.url_pattern is not None:
+            _validate_url_regex_pattern(self.url_pattern)
+        return self
+
+
+class SitemapSpec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    sitemap_url: HttpUrlStr | None = None
+    max_urls: int = Field(default=20, ge=1, le=500)
+    max_index_depth: int = Field(default=2, ge=1, le=2)
+    max_child_sitemaps: int = Field(default=5, ge=1, le=20)
+    url_pattern: str | None = None
+    same_origin_only: bool = True
+    skip_known_urls: bool = True
+    use_lastmod_checkpoint: bool = True
+
+    @model_validator(mode="after")
+    def _validate_sitemap(self) -> SitemapSpec:
+        if self.sitemap_url is not None:
+            parsed = urlsplit(self.sitemap_url)
+            if parsed.username is not None or parsed.password is not None:
+                raise ValueError("sitemap_url must not contain embedded credentials")
+        if self.url_pattern is not None:
+            _validate_url_regex_pattern(self.url_pattern)
+        return self
+
+
+class LoadMoreSpec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mode: Literal["click", "scroll"] = "click"
+    button_selector: PrefixedSelector | None = None
+    max_steps: int = Field(default=3, ge=1, le=10)
+    wait_ms: int = Field(default=1000, ge=100, le=5000)
+
+    @model_validator(mode="after")
+    def _validate_load_more(self) -> LoadMoreSpec:
+        if self.mode == "click" and self.button_selector is None:
+            raise ValueError("button_selector is required when load_more mode is 'click'")
+        if self.button_selector is not None:
+            prefix = self.button_selector.partition(":")[0]
+            if prefix not in {"css", "xpath"}:
+                raise ValueError(
+                    "load_more.button_selector must start with 'css:' or 'xpath:'"
+                )
         return self
 
 
@@ -169,7 +217,17 @@ class SelectorConfig(BaseModel):
     ] = Field(default_factory=dict)
     pagination: PaginationSpec = Field(default_factory=PaginationSpec)
     detail_page: DetailPageSpec | None = None
+    sitemap: SitemapSpec | None = None
+    load_more: LoadMoreSpec | None = None
     tier: ConnectorTier = ConnectorTier.API_FEED
+
+    @model_validator(mode="after")
+    def _validate_mode_combinations(self) -> SelectorConfig:
+        if self.sitemap is not None and self.detail_page is not None:
+            raise ValueError("sitemap cannot be combined with detail_page")
+        if self.sitemap is not None and self.load_more is not None:
+            raise ValueError("sitemap cannot be combined with load_more")
+        return self
 
 
 class SelectorVersionRecord(BaseModel):
