@@ -529,6 +529,43 @@ def _check_browser_playwright(app_config: AppConfig | None) -> DoctorCheck:
     )
 
 
+def _check_alerts_apprise(app_config: AppConfig | None) -> DoctorCheck:
+    installed = importlib.util.find_spec("apprise") is not None
+    configured_count = (
+        len(app_config.alert_apprise_urls) if app_config is not None else 0
+    )
+    if not installed:
+        if configured_count > 0:
+            return DoctorCheck(
+                name="alerts_apprise",
+                status="warn",
+                summary=(
+                    f"{configured_count} Apprise URL(s) configured, "
+                    "but apprise is not installed."
+                ),
+                remediation=(
+                    "Run: uv tool install --with apprise faramir-cli "
+                    '(or pip install "faramir-cli[alerts]")'
+                ),
+            )
+        return DoctorCheck(
+            name="alerts_apprise",
+            status="skip",
+            summary="Optional Apprise alerts extra not installed.",
+        )
+    if configured_count > 0:
+        return DoctorCheck(
+            name="alerts_apprise",
+            status="pass",
+            summary=f"Apprise installed ({configured_count} alert target(s) configured).",
+        )
+    return DoctorCheck(
+        name="alerts_apprise",
+        status="pass",
+        summary="Apprise installed (no alert_apprise_urls configured).",
+    )
+
+
 def _safe_host_label(base_url: str) -> str:
     redacted = redact_database_url(base_url)
     parsed = urlsplit(redacted)
@@ -616,7 +653,7 @@ def run_doctor(
     probe_completion: bool = False,
     environ: Mapping[str, str] | None = None,
 ) -> DoctorReport:
-    """Run all 6 strictly read-only environment, workspace, DB, and LLM diagnostics."""
+    """Run all 7 strictly read-only environment, workspace, DB, alerts, and LLM diagnostics."""
     base_env: Mapping[str, str] = os.environ if environ is None else environ
     resolved_config = resolve_config_path(config, environ=base_env)
     config_source = _describe_config_source(config, base_env)
@@ -635,6 +672,7 @@ def run_doctor(
         _check_database(app_config, active_env),
         _check_golden_fixtures(active_env),
         _check_browser_playwright(app_config),
+        _check_alerts_apprise(app_config),
         _check_llm_byok(
             active_env,
             offline=offline,

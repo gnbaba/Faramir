@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.resources
+import importlib.util
 import json
 import logging
 import math
@@ -34,7 +35,12 @@ from faramir.harness.validator import DataContractValidator
 from faramir.healing.loop import SelfHealingEngine, validate_repair_boundaries
 from faramir.healing.memory import FixtureCaseSpec, SelectorMemoryReplayer
 from faramir.healing.replay import QuarantineReplayer
-from faramir.infrastructure.alerts import LoggingAlertSink, WebhookAlertSink
+from faramir.infrastructure.alerts import (
+    AppriseAlertSink,
+    CompositeAlertSink,
+    LoggingAlertSink,
+    WebhookAlertSink,
+)
 from faramir.infrastructure.browser import PlaywrightBrowserRenderer
 from faramir.infrastructure.config import (
     AppConfig,
@@ -1323,15 +1329,34 @@ def build_container(
             user_agent=config.user_agent,
         )
 
-        alert_sink: AlertSink
+        sinks: list[AlertSink] = []
         if config.alert_webhook_url is not None and webhook_client is not None:
-            alert_sink = WebhookAlertSink(
-                config.alert_webhook_url,
-                client=webhook_client,
-                payload_format=config.alert_webhook_format,
+            sinks.append(
+                WebhookAlertSink(
+                    config.alert_webhook_url,
+                    client=webhook_client,
+                    payload_format=config.alert_webhook_format,
+                )
             )
-        else:
+        if config.alert_apprise_urls:
+            if importlib.util.find_spec("apprise") is not None:
+                sinks.append(AppriseAlertSink(config.alert_apprise_urls))
+            else:
+                logger.warning(
+                    "%d Apprise alert URL(s) configured, but 'apprise' is not installed. "
+                    "Install optional alerts support with: "
+                    "uv tool install --with apprise faramir-cli "
+                    "(or pip install 'faramir-cli[alerts]').",
+                    len(config.alert_apprise_urls),
+                )
+
+        alert_sink: AlertSink
+        if not sinks:
             alert_sink = LoggingAlertSink()
+        elif len(sinks) == 1:
+            alert_sink = sinks[0]
+        else:
+            alert_sink = CompositeAlertSink(sinks)
 
         validator = DataContractValidator()
         fixture_runner = GoldenFixtureRunner(validator=validator)

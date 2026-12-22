@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID, uuid4
 
 from faramir.domain import changes as dch
@@ -108,6 +109,16 @@ def _max_published_at(
     return max(stamps) if stamps else None
 
 
+def _format_change_event_line(event: dch.ChangeEvent) -> str:
+    if event.event_type == dch.ChangeEventType.ADDED:
+        return f"+ {event.title or event.external_id}"
+    if event.event_type == dch.ChangeEventType.REMOVED:
+        return f"- {event.title or event.old_value or event.external_id}"
+    field_label = event.field_name or "value"
+    pct_suffix = f" ({event.delta_pct:+.1f}%)" if event.delta_pct is not None else ""
+    return f"~ {field_label}: {event.old_value} -> {event.new_value}{pct_suffix}"
+
+
 class PipelineOrchestrator:
     """Coordinates collect, contract validation, processing, and persistence stages."""
 
@@ -198,7 +209,7 @@ class PipelineOrchestrator:
         matched = [m for m in norm.mentions if matches_source_keywords(m, source)]
         dedupe = self._dedupe(matched)
         tagged = tuple(self._tagger.tag(m, source) for m in dedupe.unique_mentions)
-        upserted, change_meta = self._persist_and_detect_changes(
+        upserted, change_meta, change_events, change_summary = self._persist_and_detect_changes(
             run=run,
             source=source,
             raw=raw,
@@ -233,6 +244,18 @@ class PipelineOrchestrator:
                 last_verified_at=finished.finished_at,
                 last_status="succeeded",
             )
+        if (
+            source.alert_on_changes
+            and change_summary is not None
+            and not change_summary.baseline_indexed
+            and len(change_events) > 0
+        ):
+            self._emit_change_alert(
+                source=source,
+                run_id=run.run_id,
+                events=change_events,
+                summary=change_summary,
+            )
         return finished
 
     def _find_existing_canonical(
@@ -258,10 +281,10 @@ class PipelineOrchestrator:
         tagged: Sequence[dm.Mention],
         all_304: bool,
         partial_reasons: tuple[str, ...],
-    ) -> tuple[int, dict[str, object]]:
+    ) -> tuple[int, dict[str, object], tuple[dch.ChangeEvent, ...], dch.ChangeSummary | None]:
         if self._change_repo is None:
             upserted = self._mention_repo.upsert_batch(tagged, run.run_id) if tagged else 0
-            return upserted, {}
+            return upserted, {}, (), None
 
         detected_at = self._clock()
         prior_count = self._mention_repo.count_by_source(source.source_id).get(
@@ -347,14 +370,20 @@ class PipelineOrchestrator:
         if all_events:
             self._change_repo.record_batch(all_events)
 
+        final_summary = diff_summary.model_copy(
+            update={
+                "removed": len(removed_events),
+                "removal_check_skipped_reason": skip_reason,
+            }
+        )
         change_meta: dict[str, object] = {
-            "changes_added": diff_summary.added,
-            "changes_changed": diff_summary.changed,
-            "changes_removed": len(removed_events),
-            "baseline_indexed": diff_summary.baseline_indexed,
-            "removal_check_skipped_reason": skip_reason,
+            "changes_added": final_summary.added,
+            "changes_changed": final_summary.changed,
+            "changes_removed": final_summary.removed,
+            "baseline_indexed": final_summary.baseline_indexed,
+            "removal_check_skipped_reason": final_summary.removal_check_skipped_reason,
         }
-        return upserted, change_meta
+        return upserted, change_meta, all_events, final_summary
 
     def _collect(
         self, source: dm.SourceConfig, connector: Connector,
@@ -586,9 +615,39 @@ class PipelineOrchestrator:
         except Exception as exc:
             _LOGGER.warning("Failed to record site memory drift for %s: %s", domain, exc)
 
+    def _emit_change_alert(
+        self,
+        *,
+        source: dm.SourceConfig,
+        run_id: UUID,
+        events: Sequence[dch.ChangeEvent],
+        summary: dch.ChangeSummary,
+    ) -> None:
+        title = (
+            f"[{source.source_id}] {len(events)} change(s) detected "
+            f"(+{summary.added}/~{summary.changed}/-{summary.removed})"
+        )
+        lines = [_format_change_event_line(event) for event in events[:10]]
+        if len(events) > 10:
+            lines.append(f"... and {len(events) - 10} more")
+        self._emit_alert(
+            source.source_id,
+            de.AlertSeverity.INFO,
+            title,
+            "\n".join(lines),
+            run_id,
+            {
+                "added": summary.added,
+                "changed": summary.changed,
+                "removed": summary.removed,
+                "total": len(events),
+                "run_id": str(run_id),
+            },
+        )
+
     def _emit_alert(
         self, source_id: str, severity: de.AlertSeverity, title: str, message: str,
-        run_id: UUID, details: dict[str, str] | None = None,
+        run_id: UUID, details: Mapping[str, Any] | None = None,
     ) -> None:
         try:
             self._alert_sink.send(dc.HealthAlert(
