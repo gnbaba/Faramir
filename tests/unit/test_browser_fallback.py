@@ -22,6 +22,7 @@ from faramir.domain.exceptions import (
 )
 from faramir.domain.memory import SitePlaybook
 from faramir.domain.models import RawDocument, SourceConfig
+from faramir.domain.selectors import LoadMoreSpec
 from faramir.infrastructure.browser import PlaywrightBrowserRenderer, _validate_browser_url
 from faramir.infrastructure.config import AppConfig
 from faramir.infrastructure.http import FallbackBrowserFetcher
@@ -492,6 +493,7 @@ class _StubBrowserRenderer:
         headers: Mapping[str, str] | None = None,
         cancel_token: CancellationToken | None = None,
         is_url_allowed: Callable[[str], bool] | None = None,
+        load_more: LoadMoreSpec | None = None,
     ) -> RawDocument:
         self.calls.append(
             {
@@ -500,6 +502,7 @@ class _StubBrowserRenderer:
                 "headers": headers,
                 "cancel_token": cancel_token,
                 "is_url_allowed": is_url_allowed,
+                "load_more": load_more,
             }
         )
         return self._doc
@@ -517,6 +520,12 @@ class _StubRobotsPolicy:
 
     def crawl_delay(self, url: str, user_agent: str) -> float | None:
         return self.delay
+
+    def sitemaps(self, url: str) -> tuple[str, ...]:
+        return ()
+
+    def content_signals(self, url: str) -> Mapping[str, str]:
+        return {}
 
 
 class _StubRateLimiter:

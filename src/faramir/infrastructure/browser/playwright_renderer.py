@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import ipaddress
-import socket
 import threading
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -18,6 +16,8 @@ from faramir.domain.exceptions import (
     PolicyBlockedError,
 )
 from faramir.domain.models import RawDocument, validate_http_url
+from faramir.domain.selectors import LoadMoreSpec
+from faramir.infrastructure.http.ssrf import is_unsafe_ip, validate_public_http_url
 
 _BLOCKED_RESOURCE_TYPES: frozenset[str] = frozenset({"image", "media", "font", "stylesheet"})
 _STRIPPED_EXTRA_HEADERS: frozenset[str] = frozenset(
@@ -41,76 +41,25 @@ def _origin(url: str) -> tuple[str, str, int]:
 
 
 def _is_unsafe_ip(raw_ip: str) -> bool:
-    clean = raw_ip.split("%", 1)[0]
-    ip = ipaddress.ip_address(clean)
-    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip]
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        candidates.append(ip.ipv4_mapped)
-    return any(
-        addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_multicast
-        or addr.is_reserved
-        or addr.is_unspecified
-        for addr in candidates
-    )
+    return is_unsafe_ip(raw_ip)
 
 
 def _validate_browser_url(url: str, *, allow_private_hosts: bool = False) -> None:
     """Reject non-HTTP(S), credentialed, or private/loopback/link-local browser targets."""
-    try:
-        validate_http_url(url)
-    except ValueError as exc:
-        raise PolicyBlockedError(url, str(exc)) from exc
+    validate_public_http_url(url, allow_private_hosts=allow_private_hosts)
 
-    parsed = urlsplit(url)
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"}:
-        raise PolicyBlockedError(url, f"Disallowed URL scheme: {scheme or 'unknown'}")
-    if parsed.username is not None or parsed.password is not None:
-        raise PolicyBlockedError(url, "Embedded URL credentials are not permitted")
 
-    hostname = parsed.hostname
-    if not hostname:
-        raise PolicyBlockedError(url, "URL is missing a hostname")
-
-    try:
-        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
-    except ValueError as exc:
-        raise PolicyBlockedError(url, f"Invalid URL port: {exc}") from exc
-
-    if allow_private_hosts:
-        return
-
-    try:
-        if _is_unsafe_ip(hostname):
-            raise PolicyBlockedError(url, f"Blocked private or non-public IP: {hostname}")
-        return
-    except ValueError:
-        pass
-
-    try:
-        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise FetchError(
-            url, f"DNS resolution failed for {hostname}: {exc}", retryable=True
-        ) from exc
-
-    if not infos:
-        raise PolicyBlockedError(url, f"Host resolved to no addresses: {hostname}")
-
-    for info in infos:
-        sockaddr = info[4]
-        resolved_ip = str(sockaddr[0])
-        try:
-            if _is_unsafe_ip(resolved_ip):
-                raise PolicyBlockedError(
-                    url,
-                    f"Blocked private or non-public IP {resolved_ip} for host {hostname}",
-                )
-        except ValueError as exc:
-            raise PolicyBlockedError(url, f"Invalid resolved IP: {resolved_ip}") from exc
+def _to_playwright_selector(expr: str) -> str:
+    """Translate a prefixed Faramir HTML selector into Playwright's selector syntax."""
+    prefix, sep, body = expr.partition(":")
+    query = body.strip()
+    if sep != ":" or not query:
+        return expr.strip()
+    if prefix == "xpath":
+        return f"xpath={query}"
+    if prefix == "css":
+        return query
+    return expr.strip()
 
 
 def _filter_extra_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
@@ -178,6 +127,7 @@ class PlaywrightBrowserRenderer:
         headers: Mapping[str, str] | None = None,
         cancel_token: CancellationToken | None = None,
         is_url_allowed: Callable[[str], bool] | None = None,
+        load_more: LoadMoreSpec | None = None,
     ) -> RawDocument:
         """Render url in an isolated headless Chromium context on the caller thread."""
         if cancel_token is not None:
@@ -205,9 +155,57 @@ class PlaywrightBrowserRenderer:
                 initial_origin=initial_origin,
                 cancel_token=cancel_token,
                 is_url_allowed=is_url_allowed,
+                load_more=load_more,
             )
         finally:
             self._semaphore.release()
+
+    def _run_load_more(
+        self,
+        *,
+        page: Any,
+        load_more: LoadMoreSpec,
+        cancel_token: CancellationToken | None,
+    ) -> bool:
+        steps_completed = 0
+        last_grew = False
+        pw_selector = (
+            _to_playwright_selector(load_more.button_selector)
+            if load_more.button_selector is not None
+            else None
+        )
+        for _ in range(load_more.max_steps):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            before_len = len(str(page.content()))
+            if load_more.mode == "click":
+                if pw_selector is None:
+                    break
+                locator = page.locator(pw_selector).first
+                if int(locator.count()) == 0 or not bool(locator.is_visible()):
+                    last_grew = False
+                    break
+                try:
+                    locator.click(timeout=5_000)
+                except Exception:
+                    if cancel_token is not None and cancel_token.is_cancelled:
+                        raise JobCancelledError("Cancelled by operator") from None
+                    last_grew = False
+                    break
+                page.wait_for_timeout(load_more.wait_ms)
+            else:
+                page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                page.wait_for_timeout(load_more.wait_ms)
+
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            after_len = len(str(page.content()))
+            steps_completed += 1
+            last_grew = after_len > before_len
+            if not last_grew:
+                break
+
+        return steps_completed == load_more.max_steps and last_grew
 
     def _render_with_playwright(
         self,
@@ -219,6 +217,7 @@ class PlaywrightBrowserRenderer:
         initial_origin: tuple[str, str, int],
         cancel_token: CancellationToken | None,
         is_url_allowed: Callable[[str], bool] | None,
+        load_more: LoadMoreSpec | None = None,
     ) -> RawDocument:
         blocked_errors: list[PolicyBlockedError] = []
 
@@ -332,6 +331,14 @@ class PlaywrightBrowserRenderer:
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()
 
+                crawl_capped = False
+                if load_more is not None:
+                    crawl_capped = self._run_load_more(
+                        page=page,
+                        load_more=load_more,
+                        cancel_token=cancel_token,
+                    )
+
                 html = str(page.content())
                 if len(html.encode("utf-8")) > self._max_response_bytes:
                     raise FetchError(
@@ -348,6 +355,7 @@ class PlaywrightBrowserRenderer:
                     body=html,
                     fetched_at=self._clock(),
                     rendered_by_browser=True,
+                    crawl_capped=crawl_capped,
                 )
             finally:
                 if page is not None:
