@@ -131,6 +131,8 @@ class PipelineOrchestrator:
         memory_store: SiteMemoryStore | None = None,
         change_repo: repos.ChangeEventRepository | None = None,
         differ: ChangeDiffer | None = None,
+        url_validator: Callable[[str], object] | None = None,
+        sitemaps_lookup: Callable[[str], tuple[str, ...]] | None = None,
     ) -> None:
         self._run_repo, self._mention_repo = run_repo, mention_repo
         self._checkpoint_repo, self._quarantine_repo = checkpoint_repo, quarantine_repo
@@ -141,6 +143,8 @@ class PipelineOrchestrator:
         self._memory_store = memory_store
         self._change_repo = change_repo
         self._differ = differ or ChangeDiffer()
+        self._url_validator = url_validator
+        self._sitemaps_lookup = sitemaps_lookup
 
     def run_source(
         self, *, source: dm.SourceConfig, connector: Connector,
@@ -402,6 +406,8 @@ class PipelineOrchestrator:
                 cancel_token=cancel_token,
                 find_existing_urls=self._find_existing_canonical,
                 record_partial_crawl=partial_reasons.append,
+                url_validator=self._url_validator,
+                sitemaps_lookup=self._sitemaps_lookup,
             )
             doc_stream = collect_with_context(
                 source, selector_config, checkpoint, context=crawl_context
@@ -414,6 +420,8 @@ class PipelineOrchestrator:
             docs += 1
             if doc.rendered_by_browser:
                 used_browser = True
+            if doc.crawl_capped:
+                partial_reasons.append("load_more_capped")
             cursor = doc.next_cursor if doc.next_cursor is not None else cursor
             if doc.not_modified:
                 not_mod += 1

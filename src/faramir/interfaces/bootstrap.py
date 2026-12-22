@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import importlib.resources
 import importlib.util
 import json
@@ -26,7 +27,7 @@ from faramir.connectors.registry import ConnectorRegistry, build_default_registr
 from faramir.domain.cancellation import CancellationToken
 from faramir.domain.contracts import DataContract
 from faramir.domain.enums import ConnectorType, SelectorOrigin
-from faramir.domain.exceptions import SelectorConfigError
+from faramir.domain.exceptions import BrowserUnavailableError, SelectorConfigError
 from faramir.domain.models import RawDocument, ScrapeRun, SourceConfig
 from faramir.domain.schemas import ExtractionPreset, ExtractionSchema
 from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord, build_versioned_id
@@ -77,6 +78,7 @@ from faramir.infrastructure.http import (
     DomainRateLimiter,
     FallbackBrowserFetcher,
     ProtegoRobotsPolicy,
+    validate_public_http_url,
 )
 from faramir.infrastructure.llm import OpenAICompatibleRepairer
 from faramir.infrastructure.memory_store import FileSiteMemoryStore
@@ -1075,6 +1077,8 @@ def build_discovery_service(
     http_client: httpx.Client | None = None
     llm_client: httpx.Client | None = None
     try:
+        env = os.environ if environ is None else environ
+        allow_private_hosts = _parse_bool_env(env, "FARAMIR_ALLOW_PRIVATE_HOSTS", False)
         http_client = httpx.Client(timeout=30.0)
         if cancel_token is not None:
             cancel_token.register(http_client)
@@ -1091,7 +1095,9 @@ def build_discovery_service(
         fetcher: Fetcher = (
             FallbackBrowserFetcher(
                 primary=http_fetcher,
-                browser_renderer=PlaywrightBrowserRenderer(),
+                browser_renderer=PlaywrightBrowserRenderer(
+                    allow_private_hosts=allow_private_hosts
+                ),
                 robots_policy=robots,
                 rate_limiter=rate_limiter,
                 user_agent=user_agent,
@@ -1186,6 +1192,7 @@ def build_discovery_service(
             default_spec_loader=_default_spec_loader,
             selector_drafter=selector_drafter,
             memory_store=memory_store,
+            robots_policy=robots,
         )
         return DiscoveryContainer(
             service=service,
@@ -1364,6 +1371,12 @@ def build_container(
         deduplicator = TwoStageDeduplicator(mention_repo)
         tagger = RuleBasedTagger(tuple(rule.to_tag_rule() for rule in config.tag_rules))
         memory_store = FileSiteMemoryStore(memory_dir) if memory_dir is not None else None
+        active_env = os.environ if environ is None else environ
+        allow_private_hosts = _parse_bool_env(active_env, "FARAMIR_ALLOW_PRIVATE_HOSTS", False)
+        url_validator = functools.partial(
+            validate_public_http_url,
+            allow_private_hosts=allow_private_hosts,
+        )
         orchestrator = PipelineOrchestrator(
             run_repo=run_repo,
             mention_repo=mention_repo,
@@ -1376,6 +1389,8 @@ def build_container(
             alert_sink=alert_sink,
             memory_store=memory_store,
             change_repo=change_repo,
+            url_validator=url_validator,
+            sitemaps_lookup=robots.sitemaps,
         )
 
         healing_engine: SelfHealingEngine | None = None
@@ -1469,7 +1484,7 @@ def build_container(
             robots=robots,
             rate_limiter=rate_limiter,
             memory_store=memory_store,
-            browser_renderer=PlaywrightBrowserRenderer(),
+            browser_renderer=PlaywrightBrowserRenderer(allow_private_hosts=allow_private_hosts),
             config_dir=config_dir,
             change_repo=change_repo,
         )
@@ -1568,6 +1583,11 @@ def run_single_source(
     active_spec = parse_selector_yaml(active_record.spec_yaml)
     selector_version = format_selector_version(active_record)
     effective_spec = active_spec.model_copy(update={"version": selector_version})
+    if effective_spec.load_more is not None and not source.allow_browser_fallback:
+        raise BrowserUnavailableError(
+            source.base_url,
+            "load_more requires allow_browser_fallback: true in source config",
+        )
     effective_fetcher: Fetcher = container.fetcher
     if (
         source.allow_browser_fallback
@@ -1583,6 +1603,10 @@ def run_single_source(
             user_agent=container.config.user_agent,
             memory_store=container.memory_store,
             cancel_token=effective_token,
+            load_more=effective_spec.load_more,
+            load_more_url=(
+                source.base_url if effective_spec.load_more is not None else None
+            ),
         )
     connector = container.registry.create(source.connector_type, effective_fetcher)
     return container.orchestrator.run_source(
