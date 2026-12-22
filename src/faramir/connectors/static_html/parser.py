@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -230,13 +232,33 @@ def _clean_html_candidate(expr: str, raw: str, transform: str | None) -> str | N
     return raw
 
 
+def _coerce_undeclared_extra_value(
+    raw_value: Any,
+    *,
+    base_url: str | None = None,
+) -> str | int | float | bool | list[str] | None:
+    """Preserve typed transform scalars on undeclared extra_fields; else coerce as STRING."""
+    if isinstance(raw_value, bool):
+        return raw_value
+    if isinstance(raw_value, (int, float)):
+        return raw_value if math.isfinite(raw_value) else None
+    if isinstance(raw_value, datetime):
+        dt_utc = (
+            raw_value.replace(tzinfo=UTC)
+            if raw_value.tzinfo is None or raw_value.utcoffset() is None
+            else raw_value.astimezone(UTC)
+        )
+        return dt_utc.isoformat()
+    return coerce_extracted_field(raw_value, ExtractionFieldType.STRING, base_url=base_url)
+
+
 def extract_extra_field_from_node(
     node: Selector,
     field_selector: FieldSelector,
-    field_type: ExtractionFieldType,
+    field_type: ExtractionFieldType | None = None,
     *,
     base_url: str | None = None,
-) -> str | float | bool | list[str] | None:
+) -> str | int | float | bool | list[str] | None:
     """Extract, clean, transform, and coerce one extra_fields value across fallback selectors."""
     for expr in field_selector.expr:
         raw_values = extract_values(node, expr)
@@ -283,7 +305,11 @@ def extract_extra_field_from_node(
             pattern=field_selector.pattern,
             base_url=base_url,
         )
-        coerced = coerce_extracted_field(out, field_type, base_url=base_url)
+        coerced = (
+            coerce_extracted_field(out, field_type, base_url=base_url)
+            if field_type is not None
+            else _coerce_undeclared_extra_value(out, base_url=base_url)
+        )
         if coerced is not None:
             return coerced
     return None
@@ -351,7 +377,7 @@ class StaticHtmlParser:
             for extra_name, extra_selector in selector_config.extra_fields.items():
                 if resolve_core_field(extra_name) is not None:
                     continue
-                extra_type = field_types.get(extra_name, ExtractionFieldType.STRING)
+                extra_type = field_types.get(extra_name)
                 extra_fields[extra_name] = extract_extra_field_from_node(
                     node,
                     extra_selector,
