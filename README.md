@@ -22,7 +22,7 @@ Scrape deterministically at **$0 LLM cost**, catch breakage before it pollutes y
   <img src="https://img.shields.io/badge/storage-SQLite%20%7C%20PostgreSQL-bb9af7?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite and PostgreSQL">
   <img src="https://img.shields.io/badge/MCP-stdio%20ready-e0af68?style=flat-square" alt="MCP Ready">
   <img src="https://img.shields.io/badge/lint-ruff%20%2B%20mypy-2ac3de?style=flat-square" alt="Ruff and Mypy">
-  <img src="https://img.shields.io/badge/version-v0.2.5-565f89?style=flat-square" alt="Version v0.2.5">
+  <img src="https://img.shields.io/badge/version-v0.3.0-565f89?style=flat-square" alt="Version v0.3.0">
 </p>
 
 </div>
@@ -36,7 +36,9 @@ Scrape deterministically at **$0 LLM cost**, catch breakage before it pollutes y
 - **Auto-Discovery & 2-Level Spidering (`faramir add`)** — Point Faramir at a public URL to auto-detect Discourse, Hacker News, RSS/Atom, or static HTML (with optional `--crawl-details` / TUI `Follow detail links` 2-level detail-page extraction) and preview parsed items before saving.
 - **Zero-LLM Default Path** — Routine runs execute deterministically through a 6-stage pipeline with `robots.txt` compliance, rate limiting, conditional `ETag`/`Last-Modified`, and SimHash deduplication.
 - **Self-Superseding Per-Domain Memory & Scheduled Auto-Heal** — Tracks verified strategies and retired selectors in human-editable `memory/<domain>.md` playbooks (`faramir memory list` / `show`), replays historical selector memory first ($0), supports opt-in unattended recovery (`faramir schedule --auto-heal`) with runaway-token guards, and verifies environment health offline (`faramir doctor`).
-- **AI-Native via MCP** — Built-in read-only stdio MCP server (`faramir mcp`) so Claude, Cursor, or OpenCode can query your scraped mentions directly.
+- **Field-Level Change Detection & Consolidated Alerts** — Tracks added, changed (with numeric `delta_pct`), and removed items after contract validation passes (`faramir changes`, `detect_removals`, MCP `list_changes`). Opt in to one consolidated `INFO` summary alert per run with `alert_on_changes: true` (suppressed on cold-start baselines and quarantines).
+- **Compile Studio & Open Destinations** — Compile multi-source datasets into CSV, JSONL, Markdown, Obsidian Digest/Vault, formula-safe Excel (`.xlsx`), or stdlib RSS 2.0 (`.xml`). Fan out alerts across webhooks and optional Apprise targets (`faramir-cli[alerts]`) via `CompositeAlertSink`.
+- **AI-Native via MCP** — Built-in read-only stdio MCP server (`faramir mcp`) so Claude, Cursor, or OpenCode can query scraped mentions and change events (`list_changes`) directly.
 
 ---
 
@@ -69,6 +71,13 @@ Scrape deterministically at **$0 LLM cost**, catch breakage before it pollutes y
   ```bash
   curl -LsSf https://astral.sh/uv/install.sh | sh
   ```
+
+**Optional multi-channel alerts (Apprise):**
+
+```bash
+uv tool install --with apprise faramir-cli
+# or: pip install "faramir-cli[alerts]"
+```
 
 **Optional JS browser support (Playwright):**
 
@@ -141,6 +150,8 @@ Faramir enforces strict Clean / Layered Architecture (domain, ports, pipeline, c
 | `faramir heal [--config FILE] [--source SOURCE_ID] [--fixtures-dir DIR] [--use-llm/--no-llm] [--replay] [--allow-truncated]` | Attempt $0 selector memory recovery, then optional bounded BYOK LLM repair gated by golden fixtures. |
 | `faramir replay [--config FILE] [--source SOURCE_ID] [--status healed\|pending_review] [--allow-truncated]` | Replay quarantined payloads offline against the active selector version. |
 | `faramir memory list\|show [DOMAIN] [--config FILE]` | Inspect offline per-domain scraping memory playbooks (`memory/<domain>.md`), strategy health, and retired selectors. |
+| `faramir compile [--config FILE] [--recipe SLUG] [--format csv\|jsonl\|markdown\|obsidian\|obsidian_vault\|xlsx\|rss] [--columns COLS] [--output PATH]` | Compile multi-source datasets into CSV, JSONL, Markdown, Obsidian, formula-safe Excel (`.xlsx`), or RSS 2.0 (`.xml`). |
+| `faramir changes [--config FILE] [--source SOURCE_ID] [--type added\|changed\|removed] [--since ISO8601] [--limit N]` | Inspect post-contract field-level additions, modifications (with `delta_pct`), and removals. |
 | `faramir export --output PATH [--format jsonl\|csv] [--config FILE] [--source SOURCE_ID] [--since ISO8601] [--limit N]` | Export persisted mentions to JSONL or formula-safe CSV. |
 | `faramir migrate [--config FILE] [--database-url URL] [--migrations-dir DIR]` | Apply pending SQL migrations idempotently (SQLite or PostgreSQL). |
 | `faramir schedule [--config FILE] [--health-host HOST] [--health-port PORT] [--run-on-start] [--auto-heal]` | Run the unattended synchronous APScheduler loop alongside `/health` (with optional `--auto-heal`). |
@@ -199,6 +210,7 @@ Faramir automatically loads a local `.env` file beside `config.yaml` (never comm
 | --- | --- | --- |
 | `DATABASE_URL` | PostgreSQL only | Connection URL referenced by `${DATABASE_URL}` in `config.yaml` (not required for default SQLite mode). |
 | `ALERT_WEBHOOK_URL` | No | Optional webhook destination (`generic`, `slack`, or `discord` format). |
+| `alert_apprise_urls` *(config.yaml)* | No | Optional list of Apprise URLs (supports `${ENV_VAR}` expansion) when `faramir-cli[alerts]` is installed; fans out alongside `alert_webhook_url` via `CompositeAlertSink`. |
 | `FARAMIR_HOME` | No | Override the global workspace directory (defaults to `~/.faramir`). |
 | `FARAMIR_CONFIG` / `FARAMIR_CONFIG_PATH` | No | Fallback config path checked when `--config` is omitted. |
 | `FARAMIR_FIXTURES_DIR` | No | Override directory for golden fixtures (`tests/fixtures` locally, `/app/fixtures` in Docker). |
