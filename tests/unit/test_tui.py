@@ -1579,6 +1579,17 @@ def test_tui_compile_studio_modal_compile_save_and_80x24_visibility(tmp_path: Pa
             await pilot.pause()
             assert isinstance(app.screen, CompileStudioModal)
             fmt_select: Select[str] = app.screen.query_one("#compile-format-select", Select)
+            filename_input = app.screen.query_one("#compile-output-filename", Input)
+            filename_input.value = "report.csv"
+            fmt_select.value = "xlsx"
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert filename_input.value == "report.xlsx"
+            fmt_select.value = "rss"
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert filename_input.value == "report.xml"
+
             fmt_select.value = "obsidian_vault"
             app.screen.query_one("#compile-recipe-name", Input).value = "tui-vault"
             app.screen.query_one("#compile-output-filename", Input).value = ""

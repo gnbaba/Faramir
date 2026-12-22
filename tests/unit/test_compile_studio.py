@@ -836,3 +836,55 @@ def test_cli_compile_end_to_end_recipes_offline_and_lightweight_db(
     )
     assert res_list.exit_code == 0, res_list.output
     assert "book-prices" in res_list.output
+
+
+def test_cli_compile_xlsx_and_rss_round_trip(tmp_path: Path) -> None:
+    import io
+
+    import feedparser
+    import openpyxl
+
+    config_path, _ = _seed_cli_sqlite_workspace(tmp_path)
+
+    xlsx_out = tmp_path / "books.xlsx"
+    res_xlsx = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "compile",
+            "--config",
+            str(config_path),
+            "--sources",
+            "shop-a,shop-b",
+            "--format",
+            "xlsx",
+            "--output",
+            str(xlsx_out),
+        ],
+    )
+    assert res_xlsx.exit_code == 0, res_xlsx.output
+    assert xlsx_out.is_file()
+    wb = openpyxl.load_workbook(xlsx_out)
+    ws = wb.active
+    assert ws is not None
+    assert ws.max_row == 3  # 1 header + 2 deduped items
+
+    rss_out = tmp_path / "books.xml"
+    res_rss = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "compile",
+            "--config",
+            str(config_path),
+            "--sources",
+            "shop-a,shop-b",
+            "--format",
+            "rss",
+            "--output",
+            str(rss_out),
+        ],
+    )
+    assert res_rss.exit_code == 0, res_rss.output
+    assert rss_out.is_file()
+    parsed = feedparser.parse(io.BytesIO(rss_out.read_bytes()))
+    assert parsed.bozo is False
+    assert len(parsed.entries) == 2

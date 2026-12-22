@@ -483,3 +483,143 @@ def test_static_html_extra_fields_shorthand_strip_html_and_schema_coercion() -> 
     assert second.extra_fields["price"] is None
     assert second.extra_fields["availability"] is None
 
+
+def test_undeclared_extra_fields_preserve_typed_transforms_diff_and_xlsx() -> None:
+    import io
+    from uuid import uuid4
+
+    import openpyxl
+
+    from faramir.connectors.static_html import parser as static_parser_mod
+    from faramir.domain.compile import (
+        CompiledDataset,
+        CompileFormat,
+        CompileRecipe,
+        resolve_compile_columns,
+    )
+    from faramir.infrastructure.exports.xlsx_writer import render_compiled_xlsx_bytes
+    from faramir.pipeline.differ import ChangeDiffer
+    from faramir.pipeline.normalizer import MentionNormalizer
+
+    spec = SelectorConfig.model_validate(
+        {
+            "version": "1.0.0",
+            "connector_type": "static_html",
+            "tier": 2,
+            "engine": "parsel_html",
+            "item_selector": "css:article.product",
+            "fields": {
+                "external_id": {"expr": ["xpath:./@data-id"]},
+                "canonical_url": {
+                    "expr": ["css:a::attr(href)"],
+                    "transform": "resolve_relative_url",
+                },
+                "title": {"expr": ["css:h2::text"], "transform": "strip"},
+                "body": {"expr": ["css:p.desc::text"], "transform": "strip"},
+            },
+            "extra_fields": {
+                "delta": {"expr": ["css:span.delta::text"], "transform": "to_float"},
+                "formula_note": {"expr": ["css:span.note::text"], "transform": "strip"},
+                "nan_num": {"expr": ["css:span.nan::text"], "transform": "to_float"},
+                "inf_num": {"expr": ["css:span.inf::text"], "transform": "to_float"},
+                "updated_at": {
+                    "expr": ["css:time.upd::attr(datetime)"],
+                    "transform": "parse_iso_or_fuzzy_utc",
+                },
+                "code": {"expr": ["css:span.code::text"], "transform": "to_float"},
+            },
+        }
+    )
+
+    # `delta`, `formula_note`, `nan_num`, `inf_num`, `updated_at` are UNDECLARED;
+    # `code` is EXPLICITLY declared as STRING so schema coercion must win over `to_float`.
+    source = SourceConfig(
+        source_id="typed-shop",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://shop.example.com/catalog",
+        preset=ExtractionPreset.PRODUCT,
+        fields=(ExtractionFieldSpec(name="code", field_type=ExtractionFieldType.STRING),),
+    )
+
+    html_v1 = (
+        '<article class="product" data-id="p-1">'
+        '<a href="/p-1"><h2>Widget</h2></a>'
+        '<p class="desc">Body</p>'
+        '<span class="delta">-15.5</span>'
+        '<span class="note">-2+3</span>'
+        '<span class="nan">NaN</span>'
+        '<span class="inf">inf</span>'
+        '<time class="upd" datetime="2026-12-20T12:00:00Z">Dec 20</time>'
+        '<span class="code">42.5</span>'
+        "</article>"
+    )
+    html_v2 = html_v1.replace("-15.5", "-31.0")
+
+    parser = StaticHtmlParser()
+    raw_v1 = list(parser.parse(_doc(source.base_url, html_v1), source, spec))
+    raw_v2 = list(parser.parse(_doc(source.base_url, html_v2), source, spec))
+    assert len(raw_v1) == 1
+    ef1 = raw_v1[0].extra_fields
+
+    # 1. Undeclared to_float stays native float; date transform becomes ISO-8601 UTC string.
+    assert isinstance(ef1["delta"], float) and ef1["delta"] == -15.5
+    assert ef1["updated_at"] == "2026-12-20T12:00:00+00:00"
+    # 2. Raw string "-2+3" stays str.
+    assert ef1["formula_note"] == "-2+3"
+    # 3. Non-finite floats ("NaN" / "inf") coerce safely to None.
+    assert ef1["nan_num"] is None
+    assert ef1["inf_num"] is None
+    # 4. Explicit STRING schema spec wins over to_float transform.
+    assert isinstance(ef1["code"], str) and ef1["code"] == "42.5"
+
+    # Also verify non-finite float returned directly by a transform safely coerces to None.
+    assert static_parser_mod._coerce_undeclared_extra_value(float("nan")) is None
+    assert static_parser_mod._coerce_undeclared_extra_value(float("inf")) is None
+    assert static_parser_mod._coerce_undeclared_extra_value(True) is True
+
+    # Verify ChangeDiffer computes accurate delta_pct on undeclared numeric extra_fields.delta.
+    normalizer = MentionNormalizer()
+    m1 = normalizer.normalize(raw_v1, source).mentions[0]
+    m2 = normalizer.normalize(raw_v2, source).mentions[0]
+    events, summary = ChangeDiffer().diff_batch(
+        source=source,
+        incoming=[m2],
+        existing_by_id={m1.external_id: m1},
+        prior_source_mention_count=1,
+        run_id=uuid4(),
+        detected_at=_FIXED_NOW,
+    )
+    assert summary.changed == 1
+    delta_ev = next(ev for ev in events if ev.field_name == "extra_fields.delta")
+    assert delta_ev.old_value == "-15.5"
+    assert delta_ev.new_value == "-31.0"
+    assert delta_ev.delta_pct == pytest.approx(-100.0)
+
+    # Verify render_compiled_xlsx_bytes writes native float -15.5 while escaping "-2+3".
+    cols = resolve_compile_columns(["title", "extra.delta", "extra.formula_note", "extra.code"])
+    dataset = CompiledDataset(
+        rows=(
+            {
+                "title": m1.title,
+                "delta": m1.extra_fields["delta"],
+                "formula_note": m1.extra_fields["formula_note"],
+                "code": m1.extra_fields["code"],
+            },
+        ),
+        columns=cols,
+        sources_included=(source.source_id,),
+        duplicates_removed=0,
+        total_matched=1,
+        mentions=(m1,),
+    )
+    xlsx_bytes = render_compiled_xlsx_bytes(
+        dataset, CompileRecipe(name="typed-test", format=CompileFormat.XLSX)
+    )
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+    ws = wb.active
+    assert ws is not None
+    assert isinstance(ws.cell(row=2, column=2).value, float)
+    assert ws.cell(row=2, column=2).value == -15.5
+    assert ws.cell(row=2, column=3).value == "'-2+3"
+    assert ws.cell(row=2, column=4).value == "42.5"
+

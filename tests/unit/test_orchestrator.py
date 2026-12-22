@@ -928,3 +928,118 @@ def test_orchestrator_records_spider_strategy_on_success_and_drift_on_non_js_qua
     assert pb_links.strategy_health == "degraded"
     assert pb_links.superseded_lessons[0].failure_reason == "listing_no_links"
 
+
+def test_orchestrator_consolidated_change_alerts_opt_in_cold_start_quarantine_and_truncation(
+    tmp_path: Path,
+) -> None:
+    from faramir.infrastructure.db.sqlite import (
+        SqliteChangeEventRepository,
+        SqliteDatabase,
+        SqliteMentionRepository,
+        SqliteRunRepository,
+    )
+    from faramir.interfaces.bootstrap import ensure_migrations_applied
+
+    db_url = f"sqlite:///{(tmp_path / 'changes.db').as_posix()}"
+    with SqliteDatabase(db_url) as db:
+        ensure_migrations_applied(db)
+        run_repo = SqliteRunRepository(db)
+        mention_repo = SqliteMentionRepository(db)
+        change_repo = SqliteChangeEventRepository(db)
+        sink = FakeAlertSink()
+        orch = PipelineOrchestrator(
+            run_repo=run_repo,
+            mention_repo=mention_repo,
+            checkpoint_repo=FakeCheckpointRepo(),
+            quarantine_repo=FakeQuarantineRepo(),
+            contract_validator=DataContractValidator(clock=lambda: NOW),
+            normalizer=MentionNormalizer(),
+            deduplicator=TwoStageDeduplicator(clock=lambda: NOW),
+            tagger=RuleBasedTagger(),
+            alert_sink=sink,
+            clock=lambda: NOW,
+            change_repo=change_repo,
+        )
+
+        def _raw_item(ext_id: str, title: str, price: float) -> RawMention:
+            return RawMention(
+                source_id="hn-main",
+                selector_version="1.0.0+12345678",
+                fetched_at=NOW,
+                external_id=ext_id,
+                canonical_url=f"https://news.ycombinator.com/item?id={ext_id}",
+                published_at=NOW,
+                title=title,
+                body="Tracked body",
+                extra_fields={"price": price},
+            )
+
+        doc = _doc()
+
+        # 1. Cold-start baseline with alert_on_changes=True -> suppressed (anti-spam)
+        src_alert = _source().model_copy(update={"alert_on_changes": True})
+        r1 = orch.run_source(
+            source=src_alert,
+            connector=FakeConnector(
+                [doc], FakeParser({doc.url: [_raw_item("1", "Item 1", 100.0)]})
+            ),
+            selector_config=_selector(),
+            selector_version="1.0.0+12345678",
+            contract=_contract(),
+        )
+        assert r1.status == RunStatus.SUCCEEDED
+        assert r1.run_meta.get("baseline_indexed") is True
+        assert sink.alerts == []
+
+        # 2. Subsequent change with alert_on_changes=False -> suppressed
+        src_quiet = _source().model_copy(update={"alert_on_changes": False})
+        r2 = orch.run_source(
+            source=src_quiet,
+            connector=FakeConnector(
+                [doc], FakeParser({doc.url: [_raw_item("1", "Item 1", 90.0)]})
+            ),
+            selector_config=_selector(),
+            selector_version="1.0.0+12345678",
+            contract=_contract(),
+        )
+        assert r2.status == RunStatus.SUCCEEDED
+        assert r2.run_meta.get("changes_changed") == 1
+        assert sink.alerts == []
+
+        # 3. QUARANTINED run with alert_on_changes=True -> emits CRITICAL quarantine alert only
+        r_quar = orch.run_source(
+            source=src_alert,
+            connector=FakeConnector([doc], FakeParser({doc.url: []})),
+            selector_config=_selector(),
+            selector_version="1.0.0+12345678",
+            contract=_contract(allow_zero_items=False),
+        )
+        assert r_quar.status == RunStatus.QUARANTINED
+        assert len(sink.alerts) == 1
+        assert sink.alerts[0].severity == AlertSeverity.CRITICAL
+        sink.alerts.clear()
+
+        # 4. SUCCEEDED run with alert_on_changes=True and >10 changes -> 1 consolidated INFO alert
+        batch_items = [
+            _raw_item("1", "Item 1", 72.0),  # -20.0% price change
+            *(_raw_item(f"new-{i}", f"New Item {i}", 10.0) for i in range(11)),
+        ]
+        r3 = orch.run_source(
+            source=src_alert,
+            connector=FakeConnector([doc], FakeParser({doc.url: batch_items})),
+            selector_config=_selector(),
+            selector_version="1.0.0+12345678",
+            contract=_contract(),
+        )
+        assert r3.status == RunStatus.SUCCEEDED
+        assert len(sink.alerts) == 1
+        alert = sink.alerts[0]
+        assert alert.severity == AlertSeverity.INFO
+        assert alert.title == "[hn-main] 12 change(s) detected (+11/~1/-0)"
+        assert "~ extra_fields.price: 90.0 -> 72.0 (-20.0%)" in alert.message
+        assert "... and 2 more" in alert.message
+        assert alert.details["added"] == 11
+        assert alert.details["changed"] == 1
+        assert alert.details["removed"] == 0
+        assert alert.details["run_id"] == str(r3.run_id)
+

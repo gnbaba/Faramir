@@ -89,7 +89,11 @@ def test_packaging_metadata_license_readme_and_packaged_fixtures(
     assert project["license-files"] == ["LICENSE"]
     assert project["scripts"] == {"faramir": "faramir.interfaces.cli:app"}
     assert any(dep.startswith("textual") for dep in project["dependencies"])
+    assert any(dep.startswith("openpyxl") for dep in project["dependencies"])
     assert "tui" in project["optional-dependencies"]
+    assert "alerts" in project["optional-dependencies"]
+    assert any(dep.startswith("apprise") for dep in project["optional-dependencies"]["alerts"])
+    assert not any(dep.startswith("apprise") for dep in project["optional-dependencies"]["dev"])
     assert project["authors"] == [{"name": "Gian Baba"}]
     assert project["urls"]["Homepage"] == "https://github.com/gnbaba/Faramir"
     assert project["urls"]["Repository"] == "https://github.com/gnbaba/Faramir"
@@ -415,7 +419,7 @@ def test_doctor_cp1252_rendering_and_cli_json_output(tmp_path: Path) -> None:
     data = json.loads(res.stdout)
     assert data["version"] == "0.2.5"
     assert data["ok"] is True
-    assert len(data["checks"]) == 6
+    assert len(data["checks"]) == 7
 
 
 def test_doctor_missing_selector_path_db_fallback_warn_and_space_path_readonly(
@@ -583,4 +587,57 @@ def test_doctor_selector_path_guardrails_missing_no_db_dir_corrupt_and_pg_offlin
         offline=True,
     )
     assert pg_check.status == "fail"
+
+
+def test_doctor_alerts_apprise_skip_warn_no_secret_leak_and_pass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+
+    real_find_spec = importlib.util.find_spec
+    env = {"FARAMIR_MIGRATIONS_DIR": str(_SQLITE_MIGRATIONS), "FARAMIR_NO_DOTENV": "1"}
+
+    # 1. Missing apprise + no alert_apprise_urls -> skip
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **kw: None if name == "apprise" else real_find_spec(name, *a, **kw),
+    )
+    cfg_none = _write_minimal_config(tmp_path / "none.yaml")
+    rep_skip = run_doctor(config=cfg_none, offline=True, environ=env)
+    chk_skip = _check_by_name(rep_skip, "alerts_apprise")
+    assert chk_skip.status == "skip"
+
+    # 2. Missing apprise + configured alert_apprise_urls -> warn with ZERO secret leakage
+    secret_url = "tgram://DOCTOR_SECRET_TOKEN/98765"
+    cfg_urls = tmp_path / "apprise.yaml"
+    cfg_urls.write_text(
+        "database_url: sqlite:///faramir.db\n"
+        "alert_apprise_urls:\n"
+        f'  - "{secret_url}"\n'
+        "sources:\n"
+        "  - source_id: hn-test\n"
+        "    connector_type: hacker_news\n"
+        "    base_url: https://hn.algolia.com/api/v1/search_by_date\n",
+        encoding="utf-8",
+    )
+    rep_warn = run_doctor(config=cfg_urls, offline=True, environ=env)
+    chk_warn = _check_by_name(rep_warn, "alerts_apprise")
+    assert chk_warn.status == "warn"
+    assert "1 Apprise URL(s) configured" in chk_warn.summary
+    assert chk_warn.remediation is not None and "faramir-cli[alerts]" in chk_warn.remediation
+    assert secret_url not in json.dumps(rep_warn.to_dict())
+    assert "DOCTOR_SECRET_TOKEN" not in json.dumps(rep_warn.to_dict())
+
+    # 3. Apprise installed -> pass (still zero secret leakage)
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **kw: object() if name == "apprise" else real_find_spec(name, *a, **kw),
+    )
+    rep_pass = run_doctor(config=cfg_urls, offline=True, environ=env)
+    chk_pass = _check_by_name(rep_pass, "alerts_apprise")
+    assert chk_pass.status == "pass"
+    assert "DOCTOR_SECRET_TOKEN" not in json.dumps(rep_pass.to_dict())
 
