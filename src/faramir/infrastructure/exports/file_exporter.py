@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import os
+import re
 import tempfile
 from collections.abc import Sequence
 from datetime import datetime
@@ -33,6 +34,37 @@ CSV_HEADERS: tuple[str, ...] = (
 
 _FIXED_HEADERS_LOWER: frozenset[str] = frozenset(h.lower() for h in CSV_HEADERS)
 _FORMULA_PREFIXES: frozenset[str] = frozenset({"=", "+", "-", "@", "\t", "\r"})
+_ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def strip_illegal_xml_chars(value: str) -> str:
+    """Remove ASCII control characters illegal in XML 1.0 / OpenXML."""
+    return _ILLEGAL_XML_CHARS_RE.sub("", value)
+
+
+def atomic_write_bytes(destination: Path, content: bytes) -> Path:
+    """Write binary bytes atomically to destination in a Windows-safe way."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, destination)
+        return destination
+    except Exception:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        raise
 
 
 def atomic_write_file(destination: Path, content: str, *, encoding: str = "utf-8") -> Path:

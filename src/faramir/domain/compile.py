@@ -32,6 +32,8 @@ class CompileFormat(StrEnum):
     MARKDOWN = "markdown"
     OBSIDIAN = "obsidian"
     OBSIDIAN_VAULT = "obsidian_vault"
+    XLSX = "xlsx"
+    RSS = "rss"
 
 
 class CompileDedupeMode(StrEnum):
@@ -86,6 +88,8 @@ _FORMAT_EXTENSIONS: dict[CompileFormat, str] = {
     CompileFormat.MARKDOWN: ".md",
     CompileFormat.OBSIDIAN: ".md",
     CompileFormat.OBSIDIAN_VAULT: "",
+    CompileFormat.XLSX: ".xlsx",
+    CompileFormat.RSS: ".xml",
 }
 
 

@@ -74,6 +74,7 @@ class SourceConfig(BaseModel):
     removal_miss_threshold: int = Field(default=2, ge=1, le=20)
     change_ignore_fields: tuple[str, ...] = ()
     change_numeric_threshold_pct: float | None = Field(default=None, ge=0.0, le=10000.0)
+    alert_on_changes: bool = False
     extra_params: dict[str, JsonValue] = Field(default_factory=dict)
 
 

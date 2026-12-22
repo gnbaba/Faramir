@@ -151,12 +151,24 @@ class AppConfig(BaseModel):
     schedule_interval_minutes: int = Field(default=360, ge=1)
     alert_webhook_url: HttpUrlStr | None = None
     alert_webhook_format: Literal["generic", "slack", "discord"] = "generic"
+    alert_apprise_urls: tuple[str, ...] = ()
     user_agent: str = "FaramirBot/0.1"
     default_rate_limit_seconds: float = Field(default=1.0, ge=0.0)
     health_host: str = "127.0.0.1"
     health_port: int = Field(default=8080, ge=1, le=65535)
     tag_rules: tuple[TagRuleConfig, ...] = ()
     sources: tuple[SourceConfig, ...] = ()
+
+    @field_validator("alert_apprise_urls")
+    @classmethod
+    def _validate_alert_apprise_urls(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned: list[str] = []
+        for item in value:
+            trimmed = item.strip()
+            if not trimmed:
+                raise ValueError("alert_apprise_urls must not contain blank entries")
+            cleaned.append(trimmed)
+        return tuple(cleaned)
 
     @field_validator("database_url")
     @classmethod

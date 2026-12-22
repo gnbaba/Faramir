@@ -47,6 +47,7 @@ dependencies = [
     "textual>=8.0,<9.0",
     "apscheduler>=3.10,<4.0",
     "python-dotenv>=1.2,<2.0",
+    "openpyxl>=3.1,<4.0",
 ]
 
 [project.urls]
@@ -61,6 +62,9 @@ mcp = [
 tui = []
 browser = [
     "playwright>=1.49,<2.0",
+]
+alerts = [
+    "apprise>=1.9,<2.0",
 ]
 dev = [
     "pytest>=8.2",
@@ -100,5 +104,16 @@ mypy_path = "src"
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["protego", "feedparser", "apscheduler", "apscheduler.*", "playwright", "playwright.*"]
+module = [
+    "protego",
+    "feedparser",
+    "apscheduler",
+    "apscheduler.*",
+    "playwright",
+    "playwright.*",
+    "openpyxl",
+    "openpyxl.*",
+    "apprise",
+    "apprise.*",
+]
 ignore_missing_imports = true
