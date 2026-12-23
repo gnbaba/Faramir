@@ -84,6 +84,7 @@ class _JsShellDetector(HTMLParser):
         self._in_noscript = 0
         self.script_count = 0
         self.script_chars = 0
+        self.has_module_script = False
         self.has_spa_marker = False
         self._visible_chunks: list[str] = []
         self._content_stack: list[tuple[str, list[str]]] = []
@@ -106,12 +107,21 @@ class _JsShellDetector(HTMLParser):
         if len(collapsed) >= _MIN_ELEMENT_TEXT_CHARS:
             self.rich_content_count += 1
 
+    @staticmethod
+    def _is_module_script(attrs: list[tuple[str, str | None]]) -> bool:
+        return any(
+            name.lower() == "type" and value is not None and value.strip().lower() == "module"
+            for name, value in attrs
+        )
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         self._check_spa_attrs(attrs)
         if t == "script":
             self.script_count += 1
             self._in_script += 1
+            if not self.has_module_script and self._is_module_script(attrs):
+                self.has_module_script = True
         elif t == "noscript":
             self._in_noscript += 1
         if t in _IGNORED_VISIBLE_TAGS:
@@ -125,6 +135,8 @@ class _JsShellDetector(HTMLParser):
         self._check_spa_attrs(attrs)
         if t == "script":
             self.script_count += 1
+            if not self.has_module_script and self._is_module_script(attrs):
+                self.has_module_script = True
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -167,7 +179,9 @@ class _JsShellDetector(HTMLParser):
             and self.rich_content_count < _MIN_RICH_CONTENT_ELEMENTS
         )
         heavy_scripts = (
-            self.script_chars >= _MIN_SCRIPT_CHARS or self.script_count >= _MIN_SCRIPT_TAGS
+            self.script_chars >= _MIN_SCRIPT_CHARS
+            or self.script_count >= _MIN_SCRIPT_TAGS
+            or self.has_module_script
         )
         return low_content and heavy_scripts and self.has_spa_marker
 

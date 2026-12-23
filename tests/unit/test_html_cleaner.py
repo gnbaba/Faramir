@@ -215,6 +215,56 @@ def test_detect_js_rendered_shell_vanilla_js_render_markers_and_ssr_safety() -> 
     assert detect_js_rendered_shell("<html><body><p>Hello world</p></body></html>") is False
 
 
+def test_detect_js_rendered_shell_single_es_module_spa_and_guards() -> None:
+    # 1. Single double-quoted ES module script + #root + minimal text -> True
+    vite_shell = (
+        "<!DOCTYPE html><html><head><title>App</title>"
+        '<script type="module" src="/assets/index.js"></script>'
+        '</head><body><div id="root"></div></body></html>'
+    )
+    assert detect_js_rendered_shell(vite_shell) is True
+
+    # 2. Unquoted and single-quoted type=module + #app + minimal text -> True
+    unquoted_module = (
+        "<!DOCTYPE html><html><head>"
+        '<script type=module src="/app.js"></script>'
+        '</head><body><div id="app"></div></body></html>'
+    )
+    single_quoted_module = (
+        "<!DOCTYPE html><html><head>"
+        "<script type='module'>import '/main.js';</script>"
+        '</head><body><div id="app"></div></body></html>'
+    )
+    assert detect_js_rendered_shell(unquoted_module) is True
+    assert detect_js_rendered_shell(single_quoted_module) is True
+
+    # 3. Short static HTML with module script but NO SPA shell marker -> False
+    short_static_module = (
+        "<!DOCTYPE html><html><head>"
+        '<script type="module" src="/analytics.js"></script>'
+        "</head><body><h1>About</h1><p>Short static page.</p></body></html>"
+    )
+    assert detect_js_rendered_shell(short_static_module) is False
+
+    # 4. Normal server-rendered article HTML with #app and module script -> False
+    ssr_with_module = (
+        "<!DOCTYPE html><html><head>"
+        '<script type="module" src="/enhance.js"></script>'
+        '</head><body><div id="app"><main>'
+        "<article><p>First server-rendered article with real readable body content.</p></article>"
+        "<article><p>Second server-rendered article with real readable body content.</p></article>"
+        "<article><p>Third server-rendered article with real readable body content.</p></article>"
+        "</main></div></body></html>"
+    )
+    assert detect_js_rendered_shell(ssr_with_module) is False
+
+    # 5. Bare type=module text outside <script> never triggers module detection
+    fake_text_only = (
+        '<html><body><div id="root">type=module</div></body></html>'
+    )
+    assert detect_js_rendered_shell(fake_text_only) is False
+
+
 def test_html_cleaner_drops_prompt_delimiter_tags_while_preserving_html_and_custom_elements(
 ) -> None:
     hostile = (
