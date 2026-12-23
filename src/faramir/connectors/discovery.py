@@ -12,6 +12,13 @@ from urllib.parse import urljoin, urlsplit
 import feedparser
 from parsel import Selector
 
+from faramir.connectors.json_api.xhr_discovery import (
+    draft_json_api_selector,
+    is_promotable_xhr_url,
+    rank_xhr_candidates,
+    sanitize_url_for_note,
+    serialize_json_api_selector_yaml,
+)
 from faramir.connectors.registry import ConnectorRegistry
 from faramir.connectors.static_html.detail_crawler import strip_fragment
 from faramir.connectors.static_html.detail_link_heuristics import find_candidate_detail_urls
@@ -30,7 +37,13 @@ from faramir.domain.exceptions import (
 )
 from faramir.domain.html_cleaner import detect_js_rendered_shell, extract_llm_dom_snippet
 from faramir.domain.memory import format_playbook_for_llm, normalize_domain_key
-from faramir.domain.models import RawDocument, RawMention, SourceConfig, validate_http_url
+from faramir.domain.models import (
+    CapturedJsonResponse,
+    RawDocument,
+    RawMention,
+    SourceConfig,
+    validate_http_url,
+)
 from faramir.domain.schemas import (
     ExtractionFieldSpec,
     ExtractionPreset,
@@ -210,6 +223,11 @@ def _is_discourse_posts_json(body: str) -> bool:
     return isinstance(payload, dict) and isinstance(payload.get("latest_posts"), list)
 
 
+def _is_json_content_type(content_type: str) -> bool:
+    lowered = (content_type or "").lower()
+    return "application/json" in lowered or "+json" in lowered
+
+
 def _is_section_compatible_feed(page_url: str, feed_url: str) -> bool:
     page_segments = [seg.lower() for seg in urlsplit(page_url).path.split("/") if seg]
     feed_segments = [seg.lower() for seg in urlsplit(feed_url).path.split("/") if seg]
@@ -313,6 +331,9 @@ class SourceDiscoveryService:
         selector_drafter: SelectorDrafter | _LegacySelectorDrafter | None = None,
         memory_store: SiteMemoryStore | None = None,
         robots_policy: RobotsPolicy | None = None,
+        url_validator: Callable[[str], object] | None = None,
+        direct_http_fetcher: Fetcher | None = None,
+        user_agent: str = "FaramirBot/0.1",
     ) -> None:
         self._fetcher = fetcher
         self._registry = registry
@@ -321,6 +342,9 @@ class SourceDiscoveryService:
         self._selector_drafter = selector_drafter
         self._memory_store = memory_store
         self._robots_policy = robots_policy
+        self._url_validator = url_validator
+        self._direct_http_fetcher = direct_http_fetcher
+        self._user_agent = user_agent
 
     def discover(
         self,
@@ -430,6 +454,18 @@ class SourceDiscoveryService:
         if discourse_preview is not None:
             return discourse_preview
 
+        # 3b. Direct public JSON API endpoint
+        if _is_json_content_type(doc.content_type) and not doc.rendered_by_browser:
+            direct_json_preview = self._probe_direct_json(
+                doc=doc,
+                source_id=resolved_id,
+                keywords=cleaned_keywords,
+                preset=preset,
+                fields=cleaned_fields,
+            )
+            if direct_json_preview is not None:
+                return direct_json_preview
+
         # 4. HTML <link rel="alternate"> RSS/Atom Feed Discovery
         if not crawl_details:
             alt_preview = self._probe_alternate_feeds(
@@ -442,8 +478,21 @@ class SourceDiscoveryService:
             if alt_preview is not None:
                 return alt_preview
 
+        # 4b. Browser XHR -> Cookie-Free JSON API Promotion
+        xhr_notes: tuple[str, ...] = ()
+        if doc.rendered_by_browser and doc.captured_json_responses and not crawl_details:
+            promoted_preview, xhr_notes = self._probe_xhr_promotion(
+                doc=doc,
+                source_id=resolved_id,
+                keywords=cleaned_keywords,
+                preset=preset,
+                fields=cleaned_fields,
+            )
+            if promoted_preview is not None:
+                return promoted_preview
+
         # 5. Tier 2 static_html fallback (default selectors -> optional LLM drafter -> manual)
-        return self._fallback_static_html(
+        fallback_preview = self._fallback_static_html(
             doc=doc,
             source_id=resolved_id,
             keywords=cleaned_keywords,
@@ -452,6 +501,9 @@ class SourceDiscoveryService:
             allow_browser_fallback=allow_browser_fallback,
             crawl_details=crawl_details,
         )
+        if xhr_notes:
+            return replace(fallback_preview, notes=(*fallback_preview.notes, *xhr_notes))
+        return fallback_preview
 
     def _evaluate(
         self,
@@ -538,6 +590,184 @@ class SourceDiscoveryService:
             fields=fields,
         )
         return preview
+
+    def _probe_direct_json(
+        self,
+        *,
+        doc: RawDocument,
+        source_id: str,
+        keywords: tuple[str, ...],
+        preset: ExtractionPreset = ExtractionPreset.MENTION,
+        fields: tuple[ExtractionFieldSpec, ...] = (),
+    ) -> DiscoveryPreview | None:
+        if not (200 <= doc.status_code <= 299) or not doc.body.strip():
+            return None
+        try:
+            captured = CapturedJsonResponse(
+                url=doc.url,
+                status_code=doc.status_code,
+                content_type=doc.content_type,
+                body=doc.body,
+            )
+        except Exception:
+            return None
+        candidates = rank_xhr_candidates((captured,), page_url=doc.url, max_candidates=1)
+        if not candidates:
+            return None
+        candidate = candidates[0]
+        draft_spec, inferred_preset, inferred_fields = draft_json_api_selector(
+            candidate,
+            source_url=doc.url,
+        )
+        use_inferred = preset == ExtractionPreset.MENTION and not fields
+        effective_preset = inferred_preset if use_inferred else preset
+        effective_fields = inferred_fields if use_inferred else fields
+        draft_yaml = serialize_json_api_selector_yaml(draft_spec)
+        preview, parsed_count = self._evaluate(
+            connector_type=ConnectorType.JSON_API,
+            source_id=source_id,
+            base_url=doc.url,
+            keywords=keywords,
+            target_doc=doc,
+            selector_override=draft_spec,
+            custom_selector_yaml=draft_yaml,
+            notes=(f"Detected public JSON API ({candidate.item_selector}).",),
+            preset=effective_preset,
+            fields=effective_fields,
+        )
+        if parsed_count >= 2 and preview.contract_passed:
+            return preview
+        return None
+
+    def _probe_xhr_promotion(
+        self,
+        *,
+        doc: RawDocument,
+        source_id: str,
+        keywords: tuple[str, ...],
+        preset: ExtractionPreset = ExtractionPreset.MENTION,
+        fields: tuple[ExtractionFieldSpec, ...] = (),
+    ) -> tuple[DiscoveryPreview | None, tuple[str, ...]]:
+        notes: list[str] = []
+        seen_tokenized: set[str] = set()
+        for resp in doc.captured_json_responses:
+            ok, reason = is_promotable_xhr_url(resp.url)
+            if not ok and reason == "tokenized_query_params":
+                safe = sanitize_url_for_note(resp.url)
+                if safe not in seen_tokenized:
+                    seen_tokenized.add(safe)
+                    notes.append(
+                        f"Skipped XHR endpoint with tokenized query parameters: {safe}"
+                    )
+
+        candidates = rank_xhr_candidates(
+            doc.captured_json_responses,
+            page_url=doc.url,
+            max_candidates=3,
+        )
+        if not candidates or self._direct_http_fetcher is None:
+            return None, tuple(notes)
+
+        for candidate in candidates:
+            safe_url = sanitize_url_for_note(candidate.url)
+            if self._url_validator is not None:
+                try:
+                    self._url_validator(candidate.url)
+                except (PolicyBlockedError, FetchError, ValueError):
+                    notes.append(f"Skipped XHR endpoint blocked by URL policy: {safe_url}")
+                    continue
+
+            if self._robots_policy is not None:
+                try:
+                    allowed_by_robots = self._robots_policy.is_allowed(
+                        candidate.url, self._user_agent
+                    )
+                except Exception:
+                    allowed_by_robots = False
+                if not allowed_by_robots:
+                    notes.append(f"Skipped XHR endpoint blocked by robots.txt: {safe_url}")
+                    continue
+
+            try:
+                probe_doc = self._direct_http_fetcher.fetch(
+                    candidate.url,
+                    headers={"Accept": "application/json"},
+                )
+            except JobCancelledError:
+                raise
+            except PolicyBlockedError as exc:
+                status_label = f"HTTP {exc.status_code}" if exc.status_code else "policy"
+                notes.append(
+                    f"XHR endpoint requires auth or blocked ({status_label}): {safe_url}"
+                )
+                continue
+            except (NeedsPaidApiError, FetchError, BrowserUnavailableError) as exc:
+                notes.append(
+                    f"XHR cookie-free probe failed ({type(exc).__name__}): {safe_url}"
+                )
+                continue
+
+            safe_final_url = sanitize_url_for_note(probe_doc.url)
+            if self._url_validator is not None:
+                try:
+                    self._url_validator(probe_doc.url)
+                except (PolicyBlockedError, FetchError, ValueError):
+                    notes.append(
+                        f"Skipped XHR endpoint after unsafe redirect target: {safe_final_url}"
+                    )
+                    continue
+
+            final_ok, final_reason = is_promotable_xhr_url(probe_doc.url)
+            if not final_ok:
+                notes.append(
+                    f"Skipped XHR endpoint after non-promotable redirect "
+                    f"({final_reason}): {safe_final_url}"
+                )
+                continue
+
+            if probe_doc.status_code != 200 or not _is_json_content_type(probe_doc.content_type):
+                notes.append(
+                    f"XHR cookie-free probe returned non-JSON or HTTP "
+                    f"{probe_doc.status_code}: {safe_final_url}"
+                )
+                continue
+
+            try:
+                json.loads(probe_doc.body)
+            except json.JSONDecodeError:
+                notes.append(f"XHR cookie-free probe returned invalid JSON: {safe_final_url}")
+                continue
+
+            draft_spec, inferred_preset, inferred_fields = draft_json_api_selector(
+                candidate,
+                source_url=probe_doc.url,
+            )
+            use_inferred = preset == ExtractionPreset.MENTION and not fields
+            effective_preset = inferred_preset if use_inferred else preset
+            effective_fields = inferred_fields if use_inferred else fields
+            draft_yaml = serialize_json_api_selector_yaml(draft_spec)
+            preview, parsed_count = self._evaluate(
+                connector_type=ConnectorType.JSON_API,
+                source_id=source_id,
+                base_url=probe_doc.url,
+                keywords=keywords,
+                target_doc=probe_doc,
+                selector_override=draft_spec,
+                custom_selector_yaml=draft_yaml,
+                notes=(
+                    *notes,
+                    f"Promoted browser XHR endpoint to cookie-free json_api: {safe_final_url}",
+                ),
+                preset=effective_preset,
+                fields=effective_fields,
+            )
+            if parsed_count >= 2 and preview.contract_passed:
+                return preview, ()
+            notes.append(
+                f"XHR cookie-free probe failed contract validation: {safe_final_url}"
+            )
+
+        return None, tuple(notes)
 
     def _probe_alternate_feeds(
         self,
@@ -719,10 +949,22 @@ class SourceDiscoveryService:
             sample_detail_doc=sample_detail_doc,
             is_js_shell=is_js_shell,
         )
+        post_render_notes: tuple[str, ...] = (
+            (
+                "Browser-rendered page still had minimal visible HTML; "
+                "selectors or authentication may be required.",
+            )
+            if (
+                doc.rendered_by_browser
+                and is_js_shell
+                and (preview.needs_manual_selectors or not preview.contract_passed)
+            )
+            else ()
+        )
         notes = (
-            (*preview.notes, detail_hint_note)
+            (*post_render_notes, *preview.notes, detail_hint_note)
             if detail_hint_note is not None
-            else preview.notes
+            else (*post_render_notes, *preview.notes)
         )
         return replace(preview, suggested_presets=suggested_presets, notes=notes)
 
@@ -744,7 +986,9 @@ class SourceDiscoveryService:
         elif is_js_shell:
             self._record_js_fact(doc.url, last_status="js_shell")
         js_shell_notes: tuple[str, ...]
-        if is_js_shell and not allow_browser_fallback:
+        if doc.rendered_by_browser:
+            js_shell_notes = ()
+        elif is_js_shell and not allow_browser_fallback:
             js_shell_notes = (
                 "Page appears to be a client-side JS shell. Re-run with --allow-browser "
                 "(requires faramir[browser]).",

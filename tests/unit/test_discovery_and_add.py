@@ -1832,6 +1832,88 @@ def test_discovery_surfaces_advisory_content_signal_and_sitemap_notes() -> None:
     )
 
 
+def test_discovery_post_render_notes_only_on_failed_minimal_rendered_page() -> None:
+    from faramir.domain.html_cleaner import detect_js_rendered_shell
+
+    # 1. Browser-rendered page that still looks like an empty SPA shell -> needs_manual_selectors
+    spa_url = "https://spa.example.com/app"
+    empty_rendered_html = (
+        "<!DOCTYPE html><html><head>"
+        '<script type="module" src="/assets/index.js"></script>'
+        '</head><body><div id="root"></div></body></html>'
+    )
+    assert detect_js_rendered_shell(empty_rendered_html) is True
+
+    empty_rendered_doc = RawDocument(
+        url=spa_url,
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        body=empty_rendered_html,
+        fetched_at=_NOW,
+        rendered_by_browser=True,
+    )
+    service_fail, _ = _build_service({spa_url: empty_rendered_doc}, selector_drafter=None)
+    for allow_flag in (False, True):
+        failed_preview = service_fail.discover(spa_url, allow_browser_fallback=allow_flag)
+        assert failed_preview.needs_manual_selectors is True
+        assert any(
+            "Browser-rendered page still had minimal visible HTML" in note
+            for note in failed_preview.notes
+        )
+        assert not any("minimal static HTML" in note for note in failed_preview.notes)
+        assert not any("--allow-browser" in note for note in failed_preview.notes)
+
+    # 2. Browser-rendered short page where extraction succeeds cleanly -> NO post-render warning
+    short_rendered_url = "https://spa.example.com/feedback"
+    short_rendered_html = (
+        "<!doctype html><html><head>"
+        '<script type="module" src="/assets/index.js"></script>'
+        '</head><body><div id="root">'
+        '<section class="feedback-item" data-id="fb-1">'
+        '<a class="item-link" href="/items/fb-1">One</a>'
+        '<time class="item-date" datetime="2026-12-13T09:00:00Z">Dec 13</time>'
+        '<p class="item-text">Short item one.</p>'
+        "</section>"
+        '<section class="feedback-item" data-id="fb-2">'
+        '<a class="item-link" href="/items/fb-2">Two</a>'
+        '<time class="item-date" datetime="2026-12-13T08:00:00Z">Dec 13</time>'
+        '<p class="item-text">Short item two.</p>'
+        "</section>"
+        "</div></body></html>"
+    )
+    assert detect_js_rendered_shell(short_rendered_html) is True
+
+    short_rendered_doc = RawDocument(
+        url=short_rendered_url,
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        body=short_rendered_html,
+        fetched_at=_NOW,
+        rendered_by_browser=True,
+    )
+    valid_spec = parse_selector_yaml(_VALID_DRAFT_YAML)
+
+    def _drafter(
+        doc: RawDocument,
+        tmpl: SelectorConfig,
+        extraction_schema: ExtractionSchema | None = None,
+    ) -> tuple[SelectorConfig, str]:
+        return valid_spec, _VALID_DRAFT_YAML
+
+    service_ok, _ = _build_service(
+        {short_rendered_url: short_rendered_doc},
+        selector_drafter=_drafter,
+    )
+    ok_preview = service_ok.discover(short_rendered_url, allow_browser_fallback=True)
+    assert ok_preview.contract_passed is True
+    assert ok_preview.needs_manual_selectors is False
+    assert len(ok_preview.sample_mentions) == 2
+    assert not any("selectors or authentication may be required" in n for n in ok_preview.notes)
+    assert not any("minimal static HTML" in n for n in ok_preview.notes)
+    assert not any("--allow-browser" in n for n in ok_preview.notes)
+
+
+
 
 
 
