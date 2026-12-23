@@ -87,6 +87,7 @@ from faramir.interfaces.bootstrap import (
     build_mcp_client_config,
     derive_fixture_base_url,
     discover_fixture_cases,
+    ensure_mcp_workspace_initialized,
     ensure_migrations_applied,
     format_selector_version,
     is_sqlite_url,
@@ -1822,6 +1823,10 @@ def schedule(
         runner.start()
 
 
+def _parse_process_env_bool(env: dict[str, str], name: str) -> bool:
+    return env.get(name, "").strip().lower() in {"1", "true", "yes"}
+
+
 @app.command()
 def mcp(
     config: Annotated[
@@ -1835,11 +1840,57 @@ def mcp(
             help="Print a secret-free MCP client JSON config snippet and exit.",
         ),
     ] = False,
+    allow_writes: Annotated[
+        bool | None,
+        typer.Option(
+            "--allow-writes/--no-allow-writes",
+            help=(
+                "Enable guarded write-capable MCP tools "
+                "(propose_source, save_source, run_source, compile_export)."
+            ),
+        ),
+    ] = None,
+    auto_init: Annotated[
+        bool | None,
+        typer.Option(
+            "--auto-init/--no-auto-init",
+            help=(
+                "Auto-create starter SQLite config.yaml and apply pending migrations "
+                "on startup (requires --allow-writes)."
+            ),
+        ),
+    ] = None,
 ) -> None:
-    """Run the read-only Faramir MCP server over stdio (requires faramir[mcp])."""
+    """Run the Faramir MCP server over stdio (requires faramir[mcp])."""
+    # Resolve opt-in flags from CLI or process env BEFORE any .env file is loaded.
+    process_environ = dict(os.environ)
+    effective_allow_writes = (
+        allow_writes
+        if allow_writes is not None
+        else _parse_process_env_bool(process_environ, "FARAMIR_MCP_ALLOW_WRITES")
+    )
+    effective_auto_init = (
+        auto_init
+        if auto_init is not None
+        else _parse_process_env_bool(process_environ, "FARAMIR_MCP_AUTO_INIT")
+    )
+
+    if effective_auto_init and not effective_allow_writes:
+        typer.echo("--auto-init requires --allow-writes", err=True)
+        raise typer.Exit(code=2)
+
     resolved_config = resolve_config_path(config)
     if print_config:
-        typer.echo(json.dumps(build_mcp_client_config(resolved_config), indent=2))
+        typer.echo(
+            json.dumps(
+                build_mcp_client_config(
+                    resolved_config,
+                    allow_writes=effective_allow_writes,
+                    auto_init=effective_auto_init,
+                ),
+                indent=2,
+            )
+        )
         typer.echo(
             f"Note: Faramir auto-loads .env next to {resolved_config.resolve()} at runtime.",
             err=True,
@@ -1855,9 +1906,25 @@ def mcp(
         )
         raise typer.Exit(code=1) from exc
 
+    if effective_allow_writes and effective_auto_init:
+        try:
+            ensure_mcp_workspace_initialized(resolved_config)
+        except (OSError, ValueError, ValidationError) as exc:
+            typer.echo(f"Auto-init failed: {_sanitize_error(exc)}", err=True)
+            raise typer.Exit(code=1) from exc
+
     app_config = _load_config_or_exit(resolved_config)
     try:
-        run_mcp_stdio(app_config)
+        if effective_allow_writes:
+            run_mcp_stdio(
+                app_config,
+                config_path=resolved_config,
+                allow_writes=True,
+                auto_migrate=effective_auto_init,
+                environ=process_environ,
+            )
+        else:
+            run_mcp_stdio(app_config)
     except Exception as exc:
         typer.echo(f"MCP server failed: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
