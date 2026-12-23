@@ -1069,6 +1069,7 @@ def test_cli_bare_tty_existing_global_config_launches_from_unrelated_cwd(
     launched: list[tuple[Path, AppConfig]] = []
 
     monkeypatch.setenv("FARAMIR_HOME", str(global_home))
+    monkeypatch.delenv("FARAMIR_NO_DOTENV", raising=False)
     monkeypatch.chdir(empty_cwd)
     monkeypatch.delenv("FARAMIR_GLOBAL_ENV_CHECK", raising=False)
     monkeypatch.setattr(cli_mod, "_is_interactive_terminal", lambda: True)

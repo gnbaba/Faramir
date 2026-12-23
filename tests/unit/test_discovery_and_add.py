@@ -726,6 +726,7 @@ def test_migrations_dir_resolution_default_migrate_and_write_only_auto_migrate(
     )
 
     # Plain `faramir migrate` works with default --migrations-dir=None
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost:5432/faramir")
     monkeypatch.setenv("FARAMIR_MIGRATIONS_DIR", str(custom_mig))
     monkeypatch.setattr(cli_mod, "create_pool", lambda _url, **kw: _FakePool())
