@@ -49,6 +49,7 @@ class FakeBrowserRenderer:
         cancel_token: CancellationToken | None = None,
         is_url_allowed: Callable[[str], bool] | None = None,
         load_more: d.LoadMoreSpec | None = None,
+        capture_json_responses: bool = False,
     ) -> d.RawDocument:
         raise NotImplementedError
 
@@ -352,6 +353,17 @@ def test_domain_and_ports_import_no_infrastructure_packages() -> None:
     )
     subprocess.run(
         [sys.executable, "-c", script],
+        check=True,
+        env={**os.environ, "PYTHONPATH": str(src_root.parent)},
+    )
+    json_api_script = (
+        "import sys, faramir.connectors.json_api; "
+        "bad = [m for m in sys.modules if m == 'playwright' or m.startswith('playwright.') "
+        "or m.startswith('faramir.infrastructure')]; "
+        "assert not bad, f'Forbidden modules loaded by connectors.json_api: {bad}'"
+    )
+    subprocess.run(
+        [sys.executable, "-c", json_api_script],
         check=True,
         env={**os.environ, "PYTHONPATH": str(src_root.parent)},
     )

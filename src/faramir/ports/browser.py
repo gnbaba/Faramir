@@ -21,6 +21,7 @@ class BrowserRenderer(Protocol):
         cancel_token: CancellationToken | None = None,
         is_url_allowed: Callable[[str], bool] | None = None,
         load_more: LoadMoreSpec | None = None,
+        capture_json_responses: bool = False,
     ) -> RawDocument:
         """Render url in a headless browser and return a RawDocument."""
         ...
