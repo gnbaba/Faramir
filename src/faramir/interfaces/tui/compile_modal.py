@@ -11,6 +11,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Select, SelectionList, Static
 from textual.widgets.selection_list import Selection
+from textual.worker import Worker, WorkerState, get_current_worker
 
 from faramir.domain.compile import (
     CORE_COMPILE_COLUMNS,
@@ -61,6 +62,11 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
         self._extra_keys: tuple[str, ...] = ()
         self._saved_recipes: list[CompileRecipe] = []
         self._syncing_form = False
+        self._last_format_value: str = CompileFormat.CSV.value
+        self._last_preview_key: (
+            tuple[CompileFormat, tuple[str, ...], CompileFilter] | None
+        ) = None
+        self._preview_request_id = 0
 
     def _discover_options(self) -> None:
         counts = self._mention_repo.count_by_source()
@@ -244,22 +250,32 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
         self._syncing_form = True
         try:
             sources_list = self.query_one("#compile-sources-list", SelectionList)
-            sources_list.clear_options()
-            sources_list.add_options(
-                self._build_source_selections(recipe.filters.source_ids or None)
-            )
+            with sources_list.prevent(SelectionList.SelectedChanged):
+                sources_list.clear_options()
+                sources_list.add_options(
+                    self._build_source_selections(recipe.filters.source_ids or None)
+                )
 
             columns_list = self.query_one("#compile-columns-list", SelectionList)
-            columns_list.clear_options()
-            columns_list.add_options(
-                self._build_column_selections(recipe.columns or None)
-            )
+            with columns_list.prevent(SelectionList.SelectedChanged):
+                columns_list.clear_options()
+                columns_list.add_options(
+                    self._build_column_selections(recipe.columns or None)
+                )
 
-            self.query_one("#compile-format-select", Select).value = recipe.format.value
-            self.query_one("#compile-dedupe-select", Select).value = (
-                recipe.filters.deduplicate.value
-            )
-            self.query_one("#compile-sort-select", Select).value = recipe.filters.sort_order.value
+            fmt_select = self.query_one("#compile-format-select", Select)
+            with fmt_select.prevent(Select.Changed):
+                fmt_select.value = recipe.format.value
+            self._last_format_value = recipe.format.value
+
+            dedupe_select = self.query_one("#compile-dedupe-select", Select)
+            with dedupe_select.prevent(Select.Changed):
+                dedupe_select.value = recipe.filters.deduplicate.value
+
+            sort_select = self.query_one("#compile-sort-select", Select)
+            with sort_select.prevent(Select.Changed):
+                sort_select.value = recipe.filters.sort_order.value
+
             self.query_one("#compile-recipe-name", Input).value = recipe.name
             self.query_one("#compile-output-filename", Input).value = recipe.output_filename or ""
         finally:
@@ -280,10 +296,13 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
         if self._syncing_form:
             return
         fmt_val = str(event.value)
+        if fmt_val == self._last_format_value:
+            return
         try:
             fmt = CompileFormat(fmt_val)
         except ValueError:
             return
+        self._last_format_value = fmt_val
         filename_input = self.query_one("#compile-output-filename", Input)
         current = filename_input.value.strip()
         if current:
@@ -332,35 +351,70 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
         )
 
     def _set_status(self, message: str) -> None:
+        if not self.is_mounted:
+            return
         self.query_one("#compile-preview-status", Static).update(message)
 
     def _set_busy(self, busy: bool) -> None:
+        if not self.is_mounted:
+            return
         self.query_one("#btn-compile-run", Button).disabled = busy
         self.query_one("#btn-compile-save", Button).disabled = busy
 
     def _trigger_preview(self) -> None:
+        if not self.is_mounted:
+            return
         try:
             recipe = self._build_recipe_from_form(require_slug=False)
         except (ValueError, ValidationError) as exc:
             self._set_status(f"Validation: {exc}")
             return
-        self._preview_worker(recipe)
+        preview_key = (recipe.format, recipe.columns, recipe.filters)
+        if preview_key == self._last_preview_key:
+            return
+        self._last_preview_key = preview_key
+        self._preview_request_id += 1
+        self._preview_worker(recipe, self._preview_request_id)
 
     @work(thread=True, exclusive=True, group="compile-preview")
-    def _preview_worker(self, recipe: CompileRecipe) -> None:
+    def _preview_worker(self, recipe: CompileRecipe, request_id: int) -> None:
+        worker = get_current_worker()
+        if worker.is_cancelled or not self.is_mounted:
+            return
         try:
             dataset = MentionCompiler(self._mention_repo).preview(recipe)
         except Exception as exc:
-            self.app.call_from_thread(self._set_status, f"Preview failed: {exc}")
+            if worker.is_cancelled or not self.is_mounted:
+                return
+            self.app.call_from_thread(
+                self._apply_preview_error,
+                request_id,
+                f"Preview failed: {exc}",
+            )
             return
-        self.app.call_from_thread(self._apply_preview, dataset)
+        if worker.is_cancelled or not self.is_mounted:
+            return
+        self.app.call_from_thread(self._apply_preview, request_id, recipe.format, dataset)
 
-    def _apply_preview(self, dataset: CompiledDataset) -> None:
+    def _apply_preview(
+        self,
+        request_id: int,
+        fmt: CompileFormat,
+        dataset: CompiledDataset,
+    ) -> None:
+        if not self.is_mounted or request_id != self._preview_request_id:
+            return
         self._set_status(
-            f"Preview: {len(dataset.rows)} row(s) ready "
+            f"Preview: {len(dataset.rows)} row(s) ready [{fmt.value}] "
             f"(matched={dataset.total_matched}, dupes removed={dataset.duplicates_removed}, "
             f"cols={len(dataset.columns)})"
         )
+
+    def _apply_preview_error(self, request_id: int, message: str) -> None:
+        if not self.is_mounted or request_id != self._preview_request_id:
+            return
+        self._last_preview_key = None
+        self._set_status(message)
 
     @on(Button.Pressed, "#btn-compile-run")
     def _on_compile_pressed(self) -> None:
@@ -376,16 +430,27 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
 
     @work(thread=True, exclusive=True, group="compile-run")
     def _compile_worker(self, recipe: CompileRecipe) -> None:
+        worker = get_current_worker()
+        if worker.is_cancelled or not self.is_mounted:
+            return
         try:
             dataset = MentionCompiler(self._mention_repo).preview(recipe)
+            if worker.is_cancelled or not self.is_mounted:
+                return
             destination = resolve_recipe_output_path(self._exports_dir, recipe)
             result = write_compiled_dataset(dataset, recipe, destination)
         except Exception as exc:
+            if worker.is_cancelled or not self.is_mounted:
+                return
             self.app.call_from_thread(self._apply_action_error, f"Compile failed: {exc}")
+            return
+        if worker.is_cancelled or not self.is_mounted:
             return
         self.app.call_from_thread(self._apply_compile_success, result)
 
     def _apply_compile_success(self, result: CompileResult) -> None:
+        if not self.is_mounted:
+            return
         self._set_busy(False)
         vault_counts = (
             f" — written={result.notes_written}, unchanged={result.notes_unchanged}, "
@@ -415,14 +480,23 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
 
     @work(thread=True, exclusive=True, group="compile-save")
     def _save_recipe_worker(self, recipe: CompileRecipe) -> None:
+        worker = get_current_worker()
+        if worker.is_cancelled or not self.is_mounted:
+            return
         try:
             saved_path = save_recipe(self._recipes_dir, recipe)
         except Exception as exc:
+            if worker.is_cancelled or not self.is_mounted:
+                return
             self.app.call_from_thread(self._apply_action_error, f"Save recipe failed: {exc}")
+            return
+        if worker.is_cancelled or not self.is_mounted:
             return
         self.app.call_from_thread(self._apply_save_recipe_success, recipe, saved_path)
 
     def _apply_save_recipe_success(self, recipe: CompileRecipe, saved_path: Path) -> None:
+        if not self.is_mounted:
+            return
         self._set_busy(False)
         self._saved_recipes = list_recipes(self._recipes_dir)
         recipe_select = self.query_one("#compile-recipe-select", Select)
@@ -432,14 +506,21 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
         )
         self._syncing_form = True
         try:
-            recipe_select.set_options(options)
-            recipe_select.value = recipe.name
+            with recipe_select.prevent(Select.Changed):
+                recipe_select.set_options(options)
+                recipe_select.value = recipe.name
         finally:
             self._syncing_form = False
         self._set_status(f"Saved recipe '{recipe.name}' to {saved_path.name}")
         self.app.notify(f"Saved recipe '{recipe.name}'", severity="information", markup=False)
 
     def _apply_action_error(self, message: str) -> None:
+        if not self.is_mounted:
+            return
         self._set_busy(False)
         self._set_status(message)
         self.app.notify(message, severity="error", markup=False)
+
+    def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        if not self.is_mounted or event.state == WorkerState.CANCELLED:
+            return
