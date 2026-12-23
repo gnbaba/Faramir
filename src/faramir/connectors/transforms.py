@@ -181,7 +181,11 @@ def extract_field_from_mapping(
         out = apply_transform(
             raw, field_selector.transform, pattern=field_selector.pattern, base_url=base_url
         )
-        if out is not None and not (isinstance(out, str) and not out.strip()):
+        if (
+            out is not None
+            and not (isinstance(out, str) and not out.strip())
+            and not (isinstance(out, list) and len(out) == 0)
+        ):
             return out
     return None
 
