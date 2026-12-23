@@ -53,6 +53,7 @@ class FallbackBrowserFetcher:
         cancel_token: CancellationToken | None = None,
         load_more: LoadMoreSpec | None = None,
         load_more_url: str | None = None,
+        capture_json_responses: bool = False,
     ) -> None:
         self._primary = primary
         self._browser_renderer = browser_renderer
@@ -63,6 +64,7 @@ class FallbackBrowserFetcher:
         self._cancel_token = cancel_token
         self._load_more = load_more
         self._load_more_url = _strip_fragment(load_more_url) if load_more_url is not None else None
+        self._capture_json_responses = capture_json_responses
 
     def _effective_load_more(self, url: str) -> LoadMoreSpec | None:
         if self._load_more is None:
@@ -142,4 +144,5 @@ class FallbackBrowserFetcher:
                 candidate, effective_ua
             ),
             load_more=load_more,
+            capture_json_responses=self._capture_json_responses,
         )

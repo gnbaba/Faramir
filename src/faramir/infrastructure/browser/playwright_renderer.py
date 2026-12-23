@@ -15,10 +15,13 @@ from faramir.domain.exceptions import (
     NeedsPaidApiError,
     PolicyBlockedError,
 )
-from faramir.domain.models import RawDocument, validate_http_url
+from faramir.domain.models import CapturedJsonResponse, RawDocument, validate_http_url
 from faramir.domain.selectors import LoadMoreSpec
 from faramir.infrastructure.http.ssrf import is_unsafe_ip, validate_public_http_url
 
+_MAX_CAPTURED_JSON_RESPONSES = 15
+_MAX_CANDIDATE_JSON_HANDLES = 25
+_MAX_CAPTURED_JSON_BYTES = 524_288
 _BLOCKED_RESOURCE_TYPES: frozenset[str] = frozenset({"image", "media", "font", "stylesheet"})
 _STRIPPED_EXTRA_HEADERS: frozenset[str] = frozenset(
     {"user-agent", "if-none-match", "if-modified-since"}
@@ -91,6 +94,59 @@ def _is_missing_executable_error(exc: Exception) -> bool:
     return "executable doesn't exist" in text or "playwright install" in text
 
 
+def _is_json_content_type(content_type: str) -> bool:
+    lowered = content_type.lower()
+    return "application/json" in lowered or "+json" in lowered
+
+
+def _parse_optional_content_length(raw_value: str | None) -> int | None:
+    if not raw_value:
+        return None
+    stripped = raw_value.strip()
+    if stripped.isascii() and stripped.isdigit():
+        return int(stripped)
+    return None
+
+
+def _normalized_response_headers(response: Any) -> dict[str, str]:
+    raw_headers = getattr(response, "headers", None)
+    if not isinstance(raw_headers, Mapping):
+        return {}
+    return {str(k).strip().lower(): str(v) for k, v in raw_headers.items()}
+
+
+def _drain_captured_json_responses(
+    candidate_handles: list[tuple[Any, str, int, str]],
+    *,
+    cancel_token: CancellationToken | None,
+) -> tuple[CapturedJsonResponse, ...]:
+    captured: list[CapturedJsonResponse] = []
+    for resp_obj, resp_url, resp_status, resp_ctype in candidate_handles:
+        if len(captured) >= _MAX_CAPTURED_JSON_RESPONSES:
+            break
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        try:
+            raw_bytes = resp_obj.body()
+        except Exception:
+            continue
+        if not isinstance(raw_bytes, (bytes, bytearray)):
+            continue
+        if len(raw_bytes) == 0 or len(raw_bytes) > _MAX_CAPTURED_JSON_BYTES:
+            continue
+        body_text = bytes(raw_bytes).decode("utf-8", errors="replace")
+        with contextlib.suppress(Exception):
+            captured.append(
+                CapturedJsonResponse(
+                    url=resp_url,
+                    status_code=resp_status,
+                    content_type=resp_ctype,
+                    body=body_text,
+                )
+            )
+    return tuple(captured)
+
+
 class PlaywrightBrowserRenderer:
     """Lazy, SSRF-guarded synchronous Playwright Chromium renderer."""
 
@@ -128,6 +184,7 @@ class PlaywrightBrowserRenderer:
         cancel_token: CancellationToken | None = None,
         is_url_allowed: Callable[[str], bool] | None = None,
         load_more: LoadMoreSpec | None = None,
+        capture_json_responses: bool = False,
     ) -> RawDocument:
         """Render url in an isolated headless Chromium context on the caller thread."""
         if cancel_token is not None:
@@ -156,6 +213,7 @@ class PlaywrightBrowserRenderer:
                 cancel_token=cancel_token,
                 is_url_allowed=is_url_allowed,
                 load_more=load_more,
+                capture_json_responses=capture_json_responses,
             )
         finally:
             self._semaphore.release()
@@ -218,8 +276,36 @@ class PlaywrightBrowserRenderer:
         cancel_token: CancellationToken | None,
         is_url_allowed: Callable[[str], bool] | None,
         load_more: LoadMoreSpec | None = None,
+        capture_json_responses: bool = False,
     ) -> RawDocument:
         blocked_errors: list[PolicyBlockedError] = []
+        candidate_handles: list[tuple[Any, str, int, str]] = []
+
+        def _handle_response(response: Any) -> None:
+            if len(candidate_handles) >= _MAX_CANDIDATE_JSON_HANDLES:
+                return
+            try:
+                method = str(response.request.method).upper()
+                status_code = int(response.status)
+            except Exception:
+                return
+            if method != "GET" or not (200 <= status_code < 300):
+                return
+            resp_headers = _normalized_response_headers(response)
+            content_type = resp_headers.get("content-type", "")
+            if not _is_json_content_type(content_type):
+                return
+            content_length = _parse_optional_content_length(resp_headers.get("content-length"))
+            if content_length is not None and content_length > _MAX_CAPTURED_JSON_BYTES:
+                return
+            resp_url = str(getattr(response, "url", "") or "")
+            try:
+                validate_public_http_url(
+                    resp_url, allow_private_hosts=self._allow_private_hosts
+                )
+            except Exception:
+                return
+            candidate_handles.append((response, resp_url, status_code, content_type))
 
         def _handle_route(route: Any) -> None:
             request = route.request
@@ -290,6 +376,8 @@ class PlaywrightBrowserRenderer:
                 context = browser.new_context(**context_kwargs)
                 page = context.new_page()
                 page.route("**/*", _handle_route)
+                if capture_json_responses:
+                    page.on("response", _handle_response)
 
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()
@@ -339,6 +427,14 @@ class PlaywrightBrowserRenderer:
                         cancel_token=cancel_token,
                     )
 
+                captured_json: tuple[CapturedJsonResponse, ...] = (
+                    _drain_captured_json_responses(
+                        candidate_handles, cancel_token=cancel_token
+                    )
+                    if capture_json_responses
+                    else ()
+                )
+
                 html = str(page.content())
                 if len(html.encode("utf-8")) > self._max_response_bytes:
                     raise FetchError(
@@ -356,6 +452,7 @@ class PlaywrightBrowserRenderer:
                     fetched_at=self._clock(),
                     rendered_by_browser=True,
                     crawl_capped=crawl_capped,
+                    captured_json_responses=captured_json,
                 )
             finally:
                 if page is not None:
