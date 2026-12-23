@@ -1,13 +1,6 @@
 <div align="center">
 
-<pre>
-███████╗ █████╗ ██████╗  █████╗ ███╗   ███╗ ██╗ ██████╗ 
-██╔════╝██╔══██╗██╔══██╗██╔══██╗████╗ ████║ ██║ ██╔══██╗
-█████╗  ███████║██████╔╝███████║██╔████╔██║ ██║ ██████╔╝
-██╔══╝  ██╔══██║██╔══██╗██╔══██║██║╚██╔╝██║ ██║ ██╔══██╗
-██║     ██║  ██║██║  ██║██║  ██║██║ ╚═╝ ██║ ██║ ██║  ██║
-╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝ ╚═╝ ╚═╝  ╚═╝
-</pre>
+<img src="https://raw.githubusercontent.com/gnbaba/Faramir/main/docs/assets/banner.svg" alt="FARAMIR" width="560">
 
 <br>
 
@@ -22,7 +15,7 @@ Scrape deterministically at **$0 LLM cost**, catch breakage before it pollutes y
   <img src="https://img.shields.io/badge/storage-SQLite%20%7C%20PostgreSQL-bb9af7?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite and PostgreSQL">
   <img src="https://img.shields.io/badge/MCP-stdio%20ready-e0af68?style=flat-square" alt="MCP Ready">
   <img src="https://img.shields.io/badge/lint-ruff%20%2B%20mypy-2ac3de?style=flat-square" alt="Ruff and Mypy">
-  <img src="https://img.shields.io/badge/version-v0.3.0-565f89?style=flat-square" alt="Version v0.3.0">
+  <img src="https://img.shields.io/badge/version-v0.4.0-565f89?style=flat-square" alt="Version v0.4.0">
 </p>
 
 </div>
@@ -33,7 +26,7 @@ Scrape deterministically at **$0 LLM cost**, catch breakage before it pollutes y
 
 - **Zero-Config Local-First** — Defaults to local SQLite (WAL mode) with zero Docker or database setup; store your global workspace in `~/.faramir/` (`faramir init --global`) or per-project `./config.yaml`, and switch to PostgreSQL when deploying unattended.
 - **Built-In Interactive Terminal UI** — Launch directly with bare `faramir` for a 4-panel workspace (Status, Sources, Mentions, Quarantine), live activity log, command palette (`Ctrl+P`), and in-app BYOK LLM modal (`k`).
-- **Auto-Discovery & 2-Level Spidering (`faramir add`)** — Point Faramir at a public URL to auto-detect Discourse, Hacker News, RSS/Atom, or static HTML (with optional `--crawl-details` / TUI `Follow detail links` 2-level detail-page extraction) and preview parsed items before saving.
+- **Smart Discovery & 2-Level Spidering (`faramir add`)** — Auto-detects 5 bundled connectors (`discourse`, `hacker_news`, `json_api`, `rss_atom`, `static_html`) from a public URL, parses `robots.txt` `Sitemap:` entries and advisory `Content-Signal` directives, supports incremental `.xml`/`.xml.gz` sitemap crawling (use `preset: product`, `job`, or `custom` for dateless product, catalog, or docs pages), bounded Playwright `load_more` rendering, cookie-free XHR-to-`json_api` promotion, and optional `--crawl-details` / TUI `Follow detail links` 2-level extraction with preview before saving.
 - **Zero-LLM Default Path** — Routine runs execute deterministically through a 6-stage pipeline with `robots.txt` compliance, rate limiting, conditional `ETag`/`Last-Modified`, and SimHash deduplication.
 - **Self-Superseding Per-Domain Memory & Scheduled Auto-Heal** — Tracks verified strategies and retired selectors in human-editable `memory/<domain>.md` playbooks (`faramir memory list` / `show`), replays historical selector memory first ($0), supports opt-in unattended recovery (`faramir schedule --auto-heal`) with runaway-token guards, and verifies environment health offline (`faramir doctor`).
 - **Field-Level Change Detection & Consolidated Alerts** — Tracks added, changed (with numeric `delta_pct`), and removed items after contract validation passes (`faramir changes`, `detect_removals`, MCP `list_changes`). Opt in to one consolidated `INFO` summary alert per run with `alert_on_changes: true` (suppressed on cold-start baselines and quarantines).
@@ -125,7 +118,7 @@ Faramir resolves configuration in order: `--config` -> `FARAMIR_CONFIG` / `FARAM
 
 Faramir enforces strict Clean / Layered Architecture (domain, ports, pipeline, connectors, and infrastructure are fully decoupled; `textual` and `rich` remain isolated to the interface layer):
 
-1. **Collect** — Compliant HTTP fetching (`robots.txt`, per-domain rate limiting, conditional `ETag`/`Last-Modified`, and bounded retries) through pluggable connectors (`discourse`, `hacker_news`, `rss_atom`, `static_html`).
+1. **Collect** — Compliant HTTP fetching (`robots.txt` with `Sitemap:` and advisory `Content-Signal` parsing, shared SSRF guard, per-domain rate limiting, conditional `ETag`/`Last-Modified`, and bounded retries) through 5 bundled connectors (`discourse`, `hacker_news`, `json_api`, `rss_atom`, `static_html`), plus optional incremental `.xml`/`.xml.gz` sitemap crawling and bounded Playwright `load_more` fallback.
 2. **Parse** — Declarative YAML selectors (`css:`, `xpath:`, `json:`) emit lenient `RawMention` records without crashing on partial drift.
 3. **Contract Validate (Before Checkpoint)** — `DataContractValidator` checks field types, null rates, bounds, and 7-day healthy volume baselines *before* advancing source checkpoints. Failed batches are saved to `quarantined_batches` and trigger alerts.
 4. **Normalize** — Canonicalizes URLs (stripping tracking parameters), normalizes text, computes SHA-256 `content_hash` and unsigned 64-bit `simhash`, and enforces strict `Mention` invariants.
@@ -213,6 +206,8 @@ Faramir automatically loads a local `.env` file beside `config.yaml` (never comm
 | `alert_apprise_urls` *(config.yaml)* | No | Optional list of Apprise URLs (supports `${ENV_VAR}` expansion) when `faramir-cli[alerts]` is installed; fans out alongside `alert_webhook_url` via `CompositeAlertSink`. |
 | `FARAMIR_HOME` | No | Override the global workspace directory (defaults to `~/.faramir`). |
 | `FARAMIR_CONFIG` / `FARAMIR_CONFIG_PATH` | No | Fallback config path checked when `--config` is omitted. |
+| `FARAMIR_ALLOW_PRIVATE_HOSTS` | No | Set to `1` for local development to allow loopback/private targets past the shared SSRF guard (disabled by default). |
+| `FARAMIR_NO_DOTENV` | No | Set to `1` to disable automatic loading of sibling `.env` files (useful in CI and tests). |
 | `FARAMIR_FIXTURES_DIR` | No | Override directory for golden fixtures (`tests/fixtures` locally, `/app/fixtures` in Docker). |
 | `FARAMIR_LLM_BASE_URL` | Opt-in BYOK | OpenAI-compatible API base URL (OpenAI, OpenRouter, NVIDIA NIM, Groq, Gemini, Ollama) used by `heal --use-llm` and static HTML drafting. |
 | `FARAMIR_LLM_MODEL` | Opt-in BYOK | Model identifier for the configured OpenAI-compatible provider. |
