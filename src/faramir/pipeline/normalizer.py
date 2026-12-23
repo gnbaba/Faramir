@@ -230,6 +230,10 @@ def _normalize_single(raw: RawMention, source: SourceConfig) -> tuple[Mention | 
     if not _is_valid_rating(raw.rating):
         return None, "invalid_rating"
 
+    cleaned_tags = tuple(
+        dict.fromkeys(cleaned for tag in raw.tags if (cleaned := normalize_text(tag)))
+    )
+
     mention = Mention(
         source_id=source.source_id,
         external_id=external_id,
@@ -241,6 +245,7 @@ def _normalize_single(raw: RawMention, source: SourceConfig) -> tuple[Mention | 
         title=title,
         body=body,
         rating=raw.rating,
+        tags=cleaned_tags,
         content_hash=compute_content_hash(title, body, extra_fields),
         simhash=compute_simhash(f"{title or ''} {body}"),
         selector_version=raw.selector_version,
