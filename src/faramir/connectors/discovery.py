@@ -380,6 +380,8 @@ class SourceDiscoveryService:
         notes: list[str] = []
         try:
             signals = self._robots_policy.content_signals(url)
+        except JobCancelledError:
+            raise
         except Exception:
             signals = {}
         if signals:
@@ -387,6 +389,8 @@ class SourceDiscoveryService:
             notes.append(f"Advisory robots.txt Content-Signal: {formatted}")
         try:
             sitemaps = self._robots_policy.sitemaps(url)
+        except JobCancelledError:
+            raise
         except Exception:
             sitemaps = ()
         if sitemaps:
@@ -682,6 +686,8 @@ class SourceDiscoveryService:
                     allowed_by_robots = self._robots_policy.is_allowed(
                         candidate.url, self._user_agent
                     )
+                except JobCancelledError:
+                    raise
                 except Exception:
                     allowed_by_robots = False
                 if not allowed_by_robots:
