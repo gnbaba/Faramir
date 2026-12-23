@@ -494,6 +494,7 @@ class _StubBrowserRenderer:
         cancel_token: CancellationToken | None = None,
         is_url_allowed: Callable[[str], bool] | None = None,
         load_more: LoadMoreSpec | None = None,
+        capture_json_responses: bool = False,
     ) -> RawDocument:
         self.calls.append(
             {
@@ -503,6 +504,7 @@ class _StubBrowserRenderer:
                 "cancel_token": cancel_token,
                 "is_url_allowed": is_url_allowed,
                 "load_more": load_more,
+                "capture_json_responses": capture_json_responses,
             }
         )
         return self._doc

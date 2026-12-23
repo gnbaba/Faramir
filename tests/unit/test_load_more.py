@@ -279,6 +279,7 @@ def test_fallback_fetcher_scopes_load_more_strictly_to_listing_url() -> None:
             cancel_token: CancellationToken | None = None,
             is_url_allowed: Callable[[str], bool] | None = None,
             load_more: LoadMoreSpec | None = None,
+            capture_json_responses: bool = False,
         ) -> RawDocument:
             self.calls.append((url, load_more))
             return RawDocument(
