@@ -14,6 +14,8 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from faramir import domain as d
+from faramir.domain.cancellation import CancellationToken
+from faramir.domain.exceptions import JobCancelledError
 from faramir.ports import HttpCache, RateLimiter, RobotsPolicy
 
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
@@ -141,6 +143,7 @@ class CompliantHttpFetcher:
         sleep: Callable[[float], None] | None = None,
         jitter_fn: Callable[[float, float], float] | None = None,
         clock: Callable[[], datetime] | None = None,
+        cancel_token: CancellationToken | None = None,
     ) -> None:
         self._client, self._robots, self._rate_limiter = client, robots, rate_limiter
         self._http_cache, self._user_agent = http_cache, user_agent
@@ -150,6 +153,35 @@ class CompliantHttpFetcher:
         self._sleep = sleep or time.sleep
         self._jitter_fn = jitter_fn or random.uniform
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
+        self._cancel_token = cancel_token
+
+    def _is_cancelled(self) -> bool:
+        return (
+            (self._cancel_token is not None and self._cancel_token.is_cancelled)
+            or self._client.is_closed
+        )
+
+    def _check_cancelled(self) -> None:
+        if self._cancel_token is not None:
+            self._cancel_token.raise_if_cancelled()
+        if self._client.is_closed:
+            raise JobCancelledError("HTTP client was closed")
+
+    def _sleep_cancellable(self, seconds: float) -> None:
+        self._check_cancelled()
+        if seconds <= 0.0:
+            return
+        if self._sleep is not time.sleep or self._cancel_token is None:
+            self._sleep(seconds)
+            self._check_cancelled()
+            return
+        deadline = time.monotonic() + seconds
+        while True:
+            self._check_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return
+            self._sleep(min(0.05, remaining))
 
     def fetch(self, url: str, *, headers: Mapping[str, str] | None = None) -> d.RawDocument:
         """Fetch url synchronously with compliance checks, redirects, caching, and retries."""
@@ -169,11 +201,16 @@ class CompliantHttpFetcher:
         raise AssertionError("Unreachable redirect loop exit")
 
     def _enforce_compliance(self, url: str, effective_ua: str) -> None:
-        if not self._robots.is_allowed(url, effective_ua):
+        self._check_cancelled()
+        allowed = self._robots.is_allowed(url, effective_ua)
+        self._check_cancelled()
+        if not allowed:
             raise d.PolicyBlockedError(url, "Blocked by robots.txt")
         delay = self._robots.crawl_delay(url, effective_ua)
+        self._check_cancelled()
         domain = (urlsplit(url).hostname or "").lower()
         self._rate_limiter.acquire(domain, min_interval_seconds=delay if delay is not None else 0.0)
+        self._check_cancelled()
 
     def _build_hop_headers(
         self, base: httpx.Headers, current_url: str, initial_url: str,
@@ -210,16 +247,21 @@ class CompliantHttpFetcher:
 
     def _request_with_retries(self, url: str, headers: httpx.Headers) -> d.RawDocument | _Redirect:
         for attempt in range(self._max_retries + 1):
+            self._check_cancelled()
             try:
                 with self._client.stream("GET", url, headers=headers, follow_redirects=False) as r:
                     outcome = self._handle_response(url, r, attempt)
-            except httpx.TransportError as exc:
+            except (httpx.TransportError, RuntimeError) as exc:
+                if self._is_cancelled():
+                    raise JobCancelledError("HTTP request cancelled") from exc
+                if isinstance(exc, RuntimeError):
+                    raise
                 if attempt >= self._max_retries:
                     raise d.FetchError(url, str(exc), retryable=True) from exc
-                self._sleep(self._compute_backoff(attempt, None))
+                self._sleep_cancellable(self._compute_backoff(attempt, None))
                 continue
             if isinstance(outcome, float):
-                self._sleep(outcome)
+                self._sleep_cancellable(outcome)
                 continue
             return outcome
         raise AssertionError("Unreachable retry loop exit")

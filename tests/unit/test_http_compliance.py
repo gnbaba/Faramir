@@ -12,6 +12,8 @@ from faramir.domain import (
     NeedsPaidApiError,
     PolicyBlockedError,
 )
+from faramir.domain.cancellation import CancellationToken
+from faramir.domain.exceptions import JobCancelledError
 from faramir.infrastructure.http import (
     CompliantHttpFetcher,
     DomainRateLimiter,
@@ -651,4 +653,112 @@ def test_fetcher_cache_control_no_cache_bypasses_conditional_headers_across_redi
     assert "if-modified-since" not in seen_headers["/start"]
     assert "if-none-match" not in seen_headers["/final"]
     assert "if-modified-since" not in seen_headers["/final"]
+
+
+def test_fetcher_cancel_during_transport_error_aborts_with_zero_retries_and_zero_sleep() -> None:
+    token = CancellationToken()
+    attempts = 0
+    sleeps: list[float] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if req.url.path == "/robots.txt":
+            return httpx.Response(404)
+        attempts += 1
+        token.cancel()
+        raise httpx.ReadError("socket closed", request=req)
+
+    client = _make_client(handler)
+    fetcher = CompliantHttpFetcher(
+        client,
+        ProtegoRobotsPolicy(client),
+        _RecordingRateLimiter(),
+        max_retries=3,
+        sleep=sleeps.append,
+        cancel_token=token,
+    )
+
+    with pytest.raises(JobCancelledError):
+        fetcher.fetch("https://example.com/slow")
+
+    assert attempts == 1
+    assert sleeps == []
+
+
+def test_fetcher_closed_client_runtime_error_maps_to_cancelled_while_real_bugs_propagate() -> None:
+    # Case 1: token.cancel() closes client -> RuntimeError maps to JobCancelledError (0 retries)
+    token = CancellationToken()
+    attempts = 0
+    sleeps: list[float] = []
+
+    def handler_closed(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if req.url.path == "/robots.txt":
+            return httpx.Response(404)
+        attempts += 1
+        raise RuntimeError("Cannot send a request, as the client has been closed.")
+
+    client = _make_client(handler_closed)
+    token.register(client)
+    fetcher = CompliantHttpFetcher(
+        client,
+        ProtegoRobotsPolicy(client),
+        _RecordingRateLimiter(),
+        max_retries=3,
+        sleep=sleeps.append,
+        cancel_token=token,
+    )
+
+    # Pre-warm robots cache before cancelling
+    assert fetcher._robots.is_allowed("https://example.com/closed", "FaramirBot/0.1") is True
+    token.cancel()
+
+    with pytest.raises(JobCancelledError):
+        fetcher.fetch("https://example.com/closed")
+    assert attempts == 0
+    assert sleeps == []
+
+    # Case 2: RuntimeError raised mid-request after token.cancel() maps to JobCancelledError
+    token2 = CancellationToken()
+    attempts2 = 0
+
+    def handler_mid_cancel(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts2
+        if req.url.path == "/robots.txt":
+            return httpx.Response(404)
+        attempts2 += 1
+        token2.cancel()
+        raise RuntimeError("Cannot send a request, as the client has been closed.")
+
+    client2 = _make_client(handler_mid_cancel)
+    fetcher2 = CompliantHttpFetcher(
+        client2,
+        ProtegoRobotsPolicy(client2),
+        _RecordingRateLimiter(),
+        max_retries=3,
+        sleep=sleeps.append,
+        cancel_token=token2,
+    )
+    with pytest.raises(JobCancelledError):
+        fetcher2.fetch("https://example.com/mid")
+    assert attempts2 == 1
+    assert sleeps == []
+
+    # Case 3: Genuine RuntimeError when NOT cancelled must NOT be masked
+    client3 = _make_client(
+        lambda req: (
+            httpx.Response(404)
+            if req.url.path == "/robots.txt"
+            else (_ for _ in ()).throw(RuntimeError("unexpected transport bug"))
+        )
+    )
+    fetcher3 = CompliantHttpFetcher(
+        client3,
+        ProtegoRobotsPolicy(client3),
+        _RecordingRateLimiter(),
+        max_retries=3,
+        cancel_token=CancellationToken(),
+    )
+    with pytest.raises(RuntimeError, match="unexpected transport bug"):
+        fetcher3.fetch("https://example.com/bug")
 
