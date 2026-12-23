@@ -37,6 +37,12 @@ _LAUNCH_FIXTURES: tuple[tuple[ConnectorType, str, str, str], ...] = (
         "https://hn.algolia.com/api/v1/search_by_date",
     ),
     (
+        ConnectorType.JSON_API,
+        "json_api",
+        "json_api/items.json",
+        "https://api.example.com/v1/items",
+    ),
+    (
         ConnectorType.RSS_ATOM,
         "rss_atom",
         "rss_atom/sample_feed.xml",
@@ -51,7 +57,7 @@ _LAUNCH_FIXTURES: tuple[tuple[ConnectorType, str, str, str], ...] = (
 )
 
 
-def test_golden_fixture_suite_passes_all_four_launch_connectors() -> None:
+def test_golden_fixture_suite_passes_all_five_connectors() -> None:
     registry = build_default_registry()
     runner = GoldenFixtureRunner(clock=lambda: _FIXED_NOW)
     fetcher = _DummyFetcher()
@@ -84,7 +90,7 @@ def test_golden_fixture_suite_passes_all_four_launch_connectors() -> None:
 
     suite = runner.verify_suite(results)
     assert suite.passed is True
-    assert len(suite.results) == 4
+    assert len(suite.results) == 5
     assert runner.verify_suite(()).passed is False
 
 

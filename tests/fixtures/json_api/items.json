@@ -1,0 +1,38 @@
+{
+  "items": [
+    {
+      "id": 901,
+      "url": "/items/faramir-json-api",
+      "category": "releases",
+      "author": "elena_api",
+      "published_at": "2026-12-10T10:00:00Z",
+      "title": "Faramir JSON API Connector",
+      "description": "<p>Declarative <strong>JSONPath</strong> ingestion without custom code.</p>",
+      "rating": 4.8,
+      "tags": ["json", "api"]
+    },
+    {
+      "id": 902,
+      "url": "https://api.example.com/items/cookie-free-xhr",
+      "category": "releases",
+      "author": "sam_infra",
+      "published_at": "2026-12-09T15:30:00Z",
+      "title": "Cookie-Free XHR Promotion",
+      "description": "Promotes public SPA XHR endpoints to direct HTTP polling.",
+      "rating": 4.6,
+      "tags": ["xhr", "discovery"]
+    },
+    {
+      "id": 903,
+      "url": "/items/cursor-pagination",
+      "category": "guides",
+      "author": "priya_data",
+      "published_at": "2026-12-08T08:45:00Z",
+      "title": "Query-Safe Cursor Pagination",
+      "description": "Preserves existing query parameters across page and cursor hops.",
+      "rating": 5.0,
+      "tags": ["pagination"]
+    }
+  ],
+  "next_cursor": null
+}

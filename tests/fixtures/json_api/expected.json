@@ -1,0 +1,47 @@
+{
+  "source_url": "https://api.example.com/v1/items",
+  "content_type": "application/json",
+  "min_expected_items": 3,
+  "semantic_fields": [
+    "external_id",
+    "canonical_url",
+    "thread_id",
+    "author_handle",
+    "published_at",
+    "title",
+    "body",
+    "rating"
+  ],
+  "expected_items": [
+    {
+      "external_id": "901",
+      "canonical_url": "https://api.example.com/items/faramir-json-api",
+      "thread_id": "releases",
+      "author_handle": "elena_api",
+      "published_at": "2026-12-10T10:00:00Z",
+      "title": "Faramir JSON API Connector",
+      "body": "Declarative JSONPath ingestion without custom code.",
+      "rating": 4.8
+    },
+    {
+      "external_id": "902",
+      "canonical_url": "https://api.example.com/items/cookie-free-xhr",
+      "thread_id": "releases",
+      "author_handle": "sam_infra",
+      "published_at": "2026-12-09T15:30:00Z",
+      "title": "Cookie-Free XHR Promotion",
+      "body": "Promotes public SPA XHR endpoints to direct HTTP polling.",
+      "rating": 4.6
+    },
+    {
+      "external_id": "903",
+      "canonical_url": "https://api.example.com/items/cursor-pagination",
+      "thread_id": "guides",
+      "author_handle": "priya_data",
+      "published_at": "2026-12-08T08:45:00Z",
+      "title": "Query-Safe Cursor Pagination",
+      "body": "Preserves existing query parameters across page and cursor hops.",
+      "rating": 5.0
+    }
+  ]
+}
