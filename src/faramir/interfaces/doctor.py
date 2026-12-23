@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import logging
 import os
 import re
 import sqlite3
@@ -43,6 +44,7 @@ from faramir.interfaces.bootstrap import (
 
 CheckStatus = Literal["pass", "warn", "fail", "skip"]
 
+_LOGGER = logging.getLogger(__name__)
 _SECRET_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+@)")
 _BEARER_RE = re.compile(r"(Bearer\s+)\S+", re.IGNORECASE)
 _TRUTHY_FLAG_VALUES = frozenset({"1", "true", "yes"})
@@ -142,11 +144,19 @@ def _load_effective_environ(
 
     merged = dict(environ)
     no_dotenv = str(merged.get("FARAMIR_NO_DOTENV", "")).strip().lower() in _TRUTHY_FLAG_VALUES
-    candidate = resolved_config.resolve().parent / ".env"
-    if no_dotenv or not candidate.is_file():
+    if no_dotenv:
         return merged, False
 
-    for key, val in dotenv_values(candidate).items():
+    candidate = resolved_config.resolve().parent / ".env"
+    try:
+        if not candidate.is_file():
+            return merged, False
+        parsed_values = dotenv_values(candidate)
+    except OSError as exc:
+        _LOGGER.warning("Skipping unreadable .env file %s (%s)", candidate, type(exc).__name__)
+        return merged, False
+
+    for key, val in parsed_values.items():
         if val is not None and key not in merged:
             merged[key] = val
     return merged, True

@@ -644,3 +644,48 @@ def test_doctor_alerts_apprise_skip_warn_no_secret_leak_and_pass(
     assert chk_pass.status == "pass"
     assert "DOCTOR_SECRET_TOKEN" not in json.dumps(rep_pass.to_dict())
 
+
+def test_doctor_dotenv_respects_kill_switch_and_handles_os_error_safely(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    secret_val = "sk-doctor-secret-never-logged"
+    cfg = _write_minimal_config(tmp_path / "config.yaml")
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"FARAMIR_DOCTOR_DOTENV_TEST={secret_val}\n", encoding="utf-8")
+
+    # 1. FARAMIR_NO_DOTENV=1 skips reading .env even when explicit environ is provided
+    merged_skip, loaded_skip = doctor_mod._load_effective_environ(
+        cfg,
+        {"FARAMIR_NO_DOTENV": "1"},
+    )
+    assert loaded_skip is False
+    assert "FARAMIR_DOCTOR_DOTENV_TEST" not in merged_skip
+
+    # 2. PermissionError during dotenv_values logs WARNING without secret and returns cleanly
+    def _deny_dotenv_values(*_args: object, **_kwargs: object) -> dict[str, str | None]:
+        raise PermissionError(f"cannot read {secret_val}")
+
+    monkeypatch.setattr(doctor_mod, "dotenv_values", _deny_dotenv_values)
+    with caplog.at_level(logging.WARNING, logger="faramir.interfaces.doctor"):
+        merged_err, loaded_err = doctor_mod._load_effective_environ(cfg, {})
+    assert loaded_err is False
+    assert "FARAMIR_DOCTOR_DOTENV_TEST" not in merged_err
+    assert len(caplog.records) == 1
+    warn_msg = caplog.records[0].getMessage()
+    assert str(env_file.resolve()) in warn_msg
+    assert "PermissionError" in warn_msg
+    assert secret_val not in warn_msg
+
+    # run_doctor itself completes cleanly without crashing when .env raises PermissionError
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="faramir.interfaces.doctor"):
+        report = run_doctor(config=cfg, offline=True, environ={})
+    assert not report.has_failures
+    assert _check_by_name(report, "workspace_config").status == "pass"
+    assert secret_val not in json.dumps(report.to_dict())
+
+
