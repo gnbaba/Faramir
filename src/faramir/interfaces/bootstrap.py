@@ -22,14 +22,18 @@ from urllib.parse import urlsplit
 import httpx
 import yaml
 
-from faramir.connectors.discovery import SelectorDrafter, SourceDiscoveryService
+from faramir.connectors.discovery import (
+    DiscoveryPreview,
+    SelectorDrafter,
+    SourceDiscoveryService,
+)
 from faramir.connectors.registry import ConnectorRegistry, build_default_registry
 from faramir.domain.cancellation import CancellationToken
 from faramir.domain.contracts import DataContract
 from faramir.domain.enums import ConnectorType, SelectorOrigin
 from faramir.domain.exceptions import BrowserUnavailableError, SelectorConfigError
 from faramir.domain.models import RawDocument, ScrapeRun, SourceConfig
-from faramir.domain.schemas import ExtractionPreset, ExtractionSchema
+from faramir.domain.schemas import ExtractionFieldSpec, ExtractionPreset, ExtractionSchema
 from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord, build_versioned_id
 from faramir.harness.fixture_runner import GoldenFixtureRunner
 from faramir.harness.validator import DataContractValidator
@@ -1066,7 +1070,104 @@ def save_llm_env_settings(
     return env_path
 
 
-def build_mcp_client_config(config_path: Path) -> dict[str, Any]:
+def build_source_config_from_preview(
+    preview: DiscoveryPreview,
+    *,
+    keywords: Sequence[str] = (),
+    preset: ExtractionPreset = ExtractionPreset.MENTION,
+    fields: Sequence[ExtractionFieldSpec] = (),
+    allow_browser_fallback: bool = False,
+    selector_yaml_override: str | None = None,
+) -> tuple[SourceConfig, str | None]:
+    """Build a validated SourceConfig and optional custom selector YAML from a DiscoveryPreview."""
+    selector_yaml = (
+        selector_yaml_override
+        if selector_yaml_override is not None
+        else preview.custom_selector_yaml
+    )
+    effective_allow_browser = (
+        False if preview.connector_type == ConnectorType.JSON_API else allow_browser_fallback
+    )
+    use_inferred = (
+        preview.connector_type == ConnectorType.JSON_API
+        and preset == ExtractionPreset.MENTION
+        and not fields
+    )
+    effective_preset = preview.preset if use_inferred else preset
+    effective_fields = preview.fields if use_inferred else tuple(fields)
+    cleaned_keywords = tuple(kw.strip() for kw in keywords if kw.strip())
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=preview.connector_type,
+        base_url=preview.base_url,
+        keywords=cleaned_keywords,
+        preset=effective_preset,
+        fields=effective_fields,
+        allow_browser_fallback=effective_allow_browser,
+        selector_path=(
+            f"selectors/{preview.source_id}.yaml" if selector_yaml is not None else None
+        ),
+    )
+    return source, selector_yaml
+
+
+_MCP_STARTER_CONFIG_YAML = (
+    "# Faramir configuration (auto-initialized by `faramir mcp --allow-writes --auto-init`)\n"
+    "# Uses local SQLite (faramir.db) by default; set DATABASE_URL for PostgreSQL 16.\n"
+    "\n"
+    'database_url: "${DATABASE_URL:-sqlite:///faramir.db}"\n'
+    "schedule_interval_minutes: 360\n"
+    'user_agent: "FaramirBot/0.1 (+https://example.org/faramir)"\n'
+    "default_rate_limit_seconds: 1.0\n"
+    'health_host: "127.0.0.1"\n'
+    "health_port: 8080\n"
+    "tag_rules: []\n"
+    "sources: []\n"
+)
+
+
+def ensure_mcp_workspace_initialized(config_path: Path) -> bool:
+    """Create a minimal SQLite starter config.yaml if absent without overwriting existing files."""
+    if config_path.exists():
+        return False
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        check_path = Path(tmp_dir) / "config.yaml"
+        check_path.write_text(_MCP_STARTER_CONFIG_YAML, encoding="utf-8")
+        load_app_config(check_path, environ={})
+
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=config_path.parent,
+        prefix=f".{config_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(_MCP_STARTER_CONFIG_YAML)
+        try:
+            os.link(tmp_path, config_path)
+            return True
+        except FileExistsError:
+            return False
+        except OSError:
+            if config_path.exists():
+                return False
+            os.replace(tmp_path, config_path)
+            return True
+    finally:
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+
+
+def build_mcp_client_config(
+    config_path: Path,
+    *,
+    allow_writes: bool = False,
+    auto_init: bool = False,
+) -> dict[str, Any]:
     """Build a secret-free MCP client config snippet with Windows .venv shim resolution."""
     exe_name = "faramir.exe" if os.name == "nt" else "faramir"
     venv_shim = Path(sys.executable).with_name(exe_name)
@@ -1080,6 +1181,10 @@ def build_mcp_client_config(config_path: Path) -> dict[str, Any]:
     else:
         command = sys.executable
         args = ["-m", "faramir.interfaces.cli", "mcp", "--config", resolved_config]
+    if allow_writes:
+        args.append("--allow-writes")
+    if auto_init:
+        args.append("--auto-init")
     return {
         "mcpServers": {
             "faramir": {
