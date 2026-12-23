@@ -449,6 +449,11 @@ _STARTER_SOURCES: dict[ConnectorType, tuple[str, str, dict[str, str]]] = {
         "https://hn.algolia.com/api/v1/search_by_date",
         {"tags": "(story,comment)"},
     ),
+    ConnectorType.JSON_API: (
+        "public-json-api",
+        "https://api.example.com/v1/items",
+        {},
+    ),
     ConnectorType.RSS_ATOM: (
         "engineering-rss",
         "https://blog.example.com/feed.xml",
@@ -608,17 +613,64 @@ def _dummy_env_for_yaml(yaml_text: str) -> dict[str, str]:
     return dummy
 
 
-def _splice_source_block(raw_text: str, indented_block: str) -> str:
+def _indent_yaml_block(dumped_block: str, indent: int) -> str:
+    prefix = " " * indent
+    return (
+        "\n".join(f"{prefix}{line}" if line else "" for line in dumped_block.splitlines()).rstrip(
+            "\n"
+        )
+        + "\n"
+    )
+
+
+def _line_indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _is_sequence_item_line(stripped_line: str) -> bool:
+    return stripped_line == "-" or stripped_line.startswith(("- ", "-\t"))
+
+
+def _detect_sequence_indent(
+    lines: Sequence[str],
+    *,
+    start: int,
+    end: int,
+    default_indent: int,
+) -> int:
+    for line in lines[start:end]:
+        stripped_eol = line.rstrip("\r\n")
+        trimmed = stripped_eol.lstrip(" \t")
+        if not trimmed or trimmed.startswith("#"):
+            continue
+        indent = _line_indent(stripped_eol)
+        if _is_sequence_item_line(stripped_eol[indent:]):
+            return indent
+    return default_indent
+
+
+def _splice_source_block(raw_text: str, dumped_block: str) -> str:
     lines = raw_text.splitlines(keepends=True)
     for idx, line in enumerate(lines):
         stripped_eol = line.rstrip("\r\n")
         if _SOURCES_EMPTY_RE.match(stripped_eol):
-            lines[idx] = f"sources:\n{indented_block}"
+            sources_indent = _line_indent(stripped_eol)
+            indented_block = _indent_yaml_block(dumped_block, sources_indent + 2)
+            lines[idx] = f"{' ' * sources_indent}sources:\n{indented_block}"
             return "".join(lines)
         if _SOURCES_HEADER_RE.match(stripped_eol):
+            sources_indent = _line_indent(stripped_eol)
             end_idx = idx + 1
             while end_idx < len(lines):
-                if _TOP_LEVEL_KEY_RE.match(lines[end_idx].rstrip("\r\n")):
+                candidate = lines[end_idx].rstrip("\r\n")
+                trimmed = candidate.lstrip(" \t")
+                if not trimmed or trimmed.startswith("#"):
+                    end_idx += 1
+                    continue
+                indent = _line_indent(candidate)
+                if indent <= sources_indent and not (
+                    indent == sources_indent and _is_sequence_item_line(candidate[indent:])
+                ):
                     break
                 end_idx += 1
 
@@ -631,14 +683,27 @@ def _splice_source_block(raw_text: str, indented_block: str) -> str:
                     else:
                         break
 
+            item_indent = _detect_sequence_indent(
+                lines,
+                start=idx + 1,
+                end=insert_at,
+                default_indent=sources_indent + 2,
+            )
+            indented_block = _indent_yaml_block(dumped_block, item_indent)
+
             prefix = "".join(lines[:insert_at])
             suffix = "".join(lines[insert_at:])
             if prefix and not prefix.endswith("\n"):
                 prefix += "\n"
-            if suffix and not indented_block.endswith("\n\n") and not suffix.startswith("\n"):
+            if (
+                suffix
+                and not indented_block.endswith("\n\n")
+                and not suffix.startswith(("\n", "\r\n"))
+            ):
                 return f"{prefix}{indented_block}\n{suffix}"
             return f"{prefix}{indented_block}{suffix}"
 
+    indented_block = _indent_yaml_block(dumped_block, 2)
     prefix = raw_text
     if prefix and not prefix.endswith("\n"):
         prefix += "\n"
@@ -693,10 +758,7 @@ def append_source_to_config(
         source_dict["extra_params"] = dict(source.extra_params)
 
     dumped = yaml.safe_dump([source_dict], sort_keys=False, allow_unicode=True)
-    indented_block = (
-        "\n".join(f"  {line}" if line else "" for line in dumped.splitlines()).rstrip("\n") + "\n"
-    )
-    candidate_text = _splice_source_block(raw_text, indented_block)
+    candidate_text = _splice_source_block(raw_text, dumped)
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -1037,6 +1099,7 @@ class DiscoveryContainer:
     llm_client: httpx.Client | None
     llm_enabled: bool
     cancel_token: CancellationToken | None = None
+    probe_http_client: httpx.Client | None = None
     _closed: bool = field(default=False, init=False, repr=False)
 
     def __enter__(self) -> DiscoveryContainer:
@@ -1051,16 +1114,43 @@ class DiscoveryContainer:
         self.close()
 
     def close(self) -> None:
-        """Idempotently close both HTTP and optional LLM clients."""
+        """Idempotently close all HTTP and optional LLM clients."""
         if self._closed:
             return
         self._closed = True
         if self.cancel_token is not None:
             if self.llm_client is not None:
                 self.cancel_token.unregister(self.llm_client)
+            if self.probe_http_client is not None:
+                self.cancel_token.unregister(self.probe_http_client)
             self.cancel_token.unregister(self.http_client)
         _close_quietly(self.llm_client, "llm_client")
+        _close_quietly(self.probe_http_client, "probe_http_client")
         _close_quietly(self.http_client, "http_client")
+
+
+def _build_cookie_free_probe_client(*, timeout: float = 30.0) -> httpx.Client:
+    """Create an isolated httpx.Client that never sends or retains cookies/auth headers."""
+
+    def _strip_auth_headers(request: httpx.Request) -> None:
+        request.headers.pop("cookie", None)
+        request.headers.pop("authorization", None)
+        request.headers.pop("proxy-authorization", None)
+
+    client: httpx.Client | None = None
+
+    def _clear_cookies(_response: httpx.Response) -> None:
+        if client is not None:
+            client.cookies.clear()
+
+    client = httpx.Client(
+        timeout=timeout,
+        event_hooks={
+            "request": [_strip_auth_headers],
+            "response": [_clear_cookies],
+        },
+    )
+    return client
 
 
 def build_discovery_service(
@@ -1075,6 +1165,7 @@ def build_discovery_service(
 ) -> DiscoveryContainer:
     """Wire an HTTP-only SourceDiscoveryService with optional boundary-guarded LLM drafting."""
     http_client: httpx.Client | None = None
+    probe_http_client: httpx.Client | None = None
     llm_client: httpx.Client | None = None
     try:
         env = os.environ if environ is None else environ
@@ -1082,11 +1173,21 @@ def build_discovery_service(
         http_client = httpx.Client(timeout=30.0)
         if cancel_token is not None:
             cancel_token.register(http_client)
+        probe_http_client = _build_cookie_free_probe_client(timeout=30.0)
+        if cancel_token is not None:
+            cancel_token.register(probe_http_client)
         robots = ProtegoRobotsPolicy(http_client, user_agent=user_agent)
         rate_limiter = DomainRateLimiter(default_interval_seconds=default_rate_limit_seconds)
         memory_store = FileSiteMemoryStore(memory_dir) if memory_dir is not None else None
         http_fetcher = CompliantHttpFetcher(
             http_client,
+            robots,
+            rate_limiter,
+            http_cache=None,
+            user_agent=user_agent,
+        )
+        direct_http_fetcher = CompliantHttpFetcher(
+            probe_http_client,
             robots,
             rate_limiter,
             http_cache=None,
@@ -1103,9 +1204,14 @@ def build_discovery_service(
                 user_agent=user_agent,
                 memory_store=memory_store,
                 cancel_token=cancel_token,
+                capture_json_responses=True,
             )
             if allow_browser_fallback
             else http_fetcher
+        )
+        url_validator = functools.partial(
+            validate_public_http_url,
+            allow_private_hosts=allow_private_hosts,
         )
         registry = build_default_registry()
         validator = DataContractValidator()
@@ -1193,6 +1299,9 @@ def build_discovery_service(
             selector_drafter=selector_drafter,
             memory_store=memory_store,
             robots_policy=robots,
+            url_validator=url_validator,
+            direct_http_fetcher=direct_http_fetcher,
+            user_agent=user_agent,
         )
         return DiscoveryContainer(
             service=service,
@@ -1200,14 +1309,18 @@ def build_discovery_service(
             llm_client=llm_client,
             llm_enabled=llm_enabled,
             cancel_token=cancel_token,
+            probe_http_client=probe_http_client,
         )
     except Exception:
         if cancel_token is not None:
             if llm_client is not None:
                 cancel_token.unregister(llm_client)
+            if probe_http_client is not None:
+                cancel_token.unregister(probe_http_client)
             if http_client is not None:
                 cancel_token.unregister(http_client)
         _close_quietly(llm_client, "llm_client")
+        _close_quietly(probe_http_client, "probe_http_client")
         _close_quietly(http_client, "http_client")
         raise
 

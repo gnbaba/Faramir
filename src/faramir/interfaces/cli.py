@@ -125,6 +125,7 @@ app.add_typer(memory_app, name="memory")
 _ALL_CONNECTOR_TYPES: tuple[ConnectorType, ...] = (
     ConnectorType.DISCOURSE,
     ConnectorType.HACKER_NEWS,
+    ConnectorType.JSON_API,
     ConnectorType.RSS_ATOM,
     ConnectorType.STATIC_HTML,
 )
@@ -416,7 +417,10 @@ def init(
         str | None,
         typer.Option(
             "--sources",
-            help="Comma-separated starter connectors (discourse,hacker_news,rss_atom,static_html).",
+            help=(
+                "Comma-separated starter connectors "
+                "(discourse,hacker_news,json_api,rss_atom,static_html)."
+            ),
         ),
     ] = None,
 ) -> None:
@@ -705,14 +709,35 @@ def add(
             return
 
     try:
+        effective_allow_browser = (
+            False if preview.connector_type == ConnectorType.JSON_API else allow_browser
+        )
+        effective_preset = (
+            preview.preset
+            if (
+                preview.connector_type == ConnectorType.JSON_API
+                and parsed_preset == ExtractionPreset.MENTION
+                and not parsed_fields
+            )
+            else parsed_preset
+        )
+        effective_fields = (
+            preview.fields
+            if (
+                preview.connector_type == ConnectorType.JSON_API
+                and parsed_preset == ExtractionPreset.MENTION
+                and not parsed_fields
+            )
+            else parsed_fields
+        )
         new_source = SourceConfig(
             source_id=preview.source_id,
             connector_type=preview.connector_type,
             base_url=preview.base_url,
             keywords=parsed_keywords,
-            preset=parsed_preset,
-            fields=parsed_fields,
-            allow_browser_fallback=allow_browser,
+            preset=effective_preset,
+            fields=effective_fields,
+            allow_browser_fallback=effective_allow_browser,
             selector_path=(
                 f"selectors/{preview.source_id}.yaml"
                 if selector_yaml_to_save is not None

@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+import yaml
 from typer.testing import CliRunner
 
 from faramir.connectors.registry import build_default_registry
@@ -28,6 +29,7 @@ from faramir.domain import (
     SelectorVersionRecord,
     SimHashCandidate,
     SourceCheckpoint,
+    SourceConfig,
     VolumeBaseline,
 )
 from faramir.harness.fixture_runner import GoldenFixtureRunner
@@ -40,6 +42,7 @@ from faramir.interfaces import bootstrap as bootstrap_mod
 from faramir.interfaces import cli as cli_mod
 from faramir.interfaces.bootstrap import (
     AppContainer,
+    append_source_to_config,
     build_container,
     derive_fixture_base_url,
     format_selector_version,
@@ -547,6 +550,12 @@ def test_fixture_helpers_discourse_origin_and_env_override(tmp_path: Path) -> No
         )
         == "https://blog.example.com/feed.xml"
     )
+    assert (
+        derive_fixture_base_url(
+            ConnectorType.JSON_API, "https://api.example.com/v1/items"
+        )
+        == "https://api.example.com/v1/items"
+    )
     assert resolve_default_fixtures_dir({"FARAMIR_FIXTURES_DIR": str(tmp_path)}) == tmp_path
 
 
@@ -566,6 +575,7 @@ def test_cli_verify_passes_offline_and_fails_on_missing_connector_dir(
     )
     assert ok_res.exit_code == 0, ok_res.output
     assert "[PASS] discourse" in ok_res.output
+    assert "[PASS] json_api" in ok_res.output
     assert "[PASS] static_html" in ok_res.output
 
     # Missing fixture directory for connectors must fail explicitly (exit 1)
@@ -1768,6 +1778,113 @@ def test_cli_heal_and_replay_missing_selector_path_scoped_seeding_and_clean_erro
     )
     assert replay_res.exit_code == 0, replay_res.output
     assert "replayed=True" in replay_res.output
+
+
+def test_append_source_to_config_zero_space_sources_before_following_section_and_eof(
+    tmp_path: Path,
+) -> None:
+    # 1. 0-space sources: items followed by comments and another top-level section
+    cfg_path = tmp_path / "zero_space_config.yaml"
+    cfg_path.write_text(
+        (
+            "# Header comment\n"
+            "sources:\n"
+            "- source_id: existing-rss\n"
+            "  connector_type: rss_atom\n"
+            '  base_url: "https://existing.example.com/feed.xml"\n'
+            "  extra_params:\n"
+            "    mode: fast\n"
+            "\n"
+            "# Database & rules section MUST stay after sources\n"
+            'database_url: "sqlite:///faramir.db"\n'
+            "tag_rules:\n"
+            "  - tag: bug_report\n"
+            '    keywords: ["bug"]\n'
+        ),
+        encoding="utf-8",
+    )
+
+    new_source = SourceConfig(
+        source_id="hn-nested",
+        connector_type=ConnectorType.HACKER_NEWS,
+        base_url="https://hn.algolia.com/api/v1/search_by_date",
+        keywords=("postgres", "sqlite"),
+        extra_params={"tags": "(story,comment)", "hitsPerPage": "20"},
+    )
+    append_source_to_config(config_path=cfg_path, source=new_source)
+
+    updated = cfg_path.read_text(encoding="utf-8")
+    assert "# Header comment" in updated
+    assert "# Database & rules section MUST stay after sources" in updated
+    assert updated.index("- source_id: hn-nested") < updated.index("database_url:")
+    assert "\n- source_id: hn-nested\n" in updated
+
+    parsed = yaml.safe_load(updated)
+    assert isinstance(parsed, dict)
+    assert [entry["source_id"] for entry in parsed["sources"]] == [
+        "existing-rss",
+        "hn-nested",
+    ]
+    assert parsed["sources"][1]["extra_params"] == {
+        "tags": "(story,comment)",
+        "hitsPerPage": "20",
+    }
+
+    app_cfg = load_app_config(cfg_path, environ={})
+    assert [s.source_id for s in app_cfg.sources] == ["existing-rss", "hn-nested"]
+    assert app_cfg.sources[1].extra_params == {
+        "tags": "(story,comment)",
+        "hitsPerPage": "20",
+    }
+    assert [r.tag for r in app_cfg.tag_rules] == ["bug_report"]
+
+    # 2. 0-space sources: at EOF with NO trailing newline
+    eof_cfg = tmp_path / "zero_space_eof.yaml"
+    eof_cfg.write_text(
+        (
+            'database_url: "sqlite:///faramir.db"\n'
+            "sources:\n"
+            "- source_id: eof-existing\n"
+            "  connector_type: rss_atom\n"
+            '  base_url: "https://eof.example.com/feed.xml"'
+        ),
+        encoding="utf-8",
+    )
+    assert not eof_cfg.read_text(encoding="utf-8").endswith("\n")
+
+    append_source_to_config(config_path=eof_cfg, source=new_source)
+    eof_text = eof_cfg.read_text(encoding="utf-8")
+    assert eof_text.endswith("\n")
+    eof_parsed = yaml.safe_load(eof_text)
+    assert [entry["source_id"] for entry in eof_parsed["sources"]] == [
+        "eof-existing",
+        "hn-nested",
+    ]
+    eof_app_cfg = load_app_config(eof_cfg, environ={})
+    assert [s.source_id for s in eof_app_cfg.sources] == ["eof-existing", "hn-nested"]
+    assert eof_app_cfg.sources[1].extra_params == {
+        "tags": "(story,comment)",
+        "hitsPerPage": "20",
+    }
+
+    # 3. 4-space indented sources: block preserves 4-space indent for new items
+    four_space_cfg = tmp_path / "four_space_config.yaml"
+    four_space_cfg.write_text(
+        (
+            'database_url: "sqlite:///faramir.db"\n'
+            "sources:\n"
+            "    - source_id: indented-four\n"
+            "      connector_type: rss_atom\n"
+            '      base_url: "https://four.example.com/feed.xml"\n'
+        ),
+        encoding="utf-8",
+    )
+    append_source_to_config(config_path=four_space_cfg, source=new_source)
+    four_text = four_space_cfg.read_text(encoding="utf-8")
+    assert "\n    - source_id: hn-nested\n" in four_text
+    four_app_cfg = load_app_config(four_space_cfg, environ={})
+    assert [s.source_id for s in four_app_cfg.sources] == ["indented-four", "hn-nested"]
+
 
 
 
