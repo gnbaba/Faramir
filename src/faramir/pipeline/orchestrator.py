@@ -430,7 +430,8 @@ class PipelineOrchestrator:
             all_raw.extend(connector.parser.parse(doc, source, selector_config))
         non_304_docs = docs - not_mod
         if (
-            connector.connector_type != de.ConnectorType.STATIC_HTML
+            connector.connector_type
+            not in (de.ConnectorType.STATIC_HTML, de.ConnectorType.JSON_API)
             and selector_config.pagination.mode != de.PaginationMode.NONE
             and non_304_docs >= selector_config.pagination.max_pages
         ):
