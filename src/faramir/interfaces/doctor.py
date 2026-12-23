@@ -49,6 +49,7 @@ _TRUTHY_FLAG_VALUES = frozenset({"1", "true", "yes"})
 _BUNDLED_CONNECTORS: tuple[ConnectorType, ...] = (
     ConnectorType.DISCOURSE,
     ConnectorType.HACKER_NEWS,
+    ConnectorType.JSON_API,
     ConnectorType.RSS_ATOM,
     ConnectorType.STATIC_HTML,
 )

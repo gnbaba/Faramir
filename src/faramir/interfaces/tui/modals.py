@@ -587,14 +587,37 @@ class AddSourceModal(ModalScreen[bool]):
                     f"# Starter selectors for {preview.source_id} (customize expressions below)\n"
                     f"{starter}"
                 )
+            effective_allow_browser = (
+                False
+                if preview.connector_type == ConnectorType.JSON_API
+                else allow_browser_fallback
+            )
+            effective_preset = (
+                preview.preset
+                if (
+                    preview.connector_type == ConnectorType.JSON_API
+                    and preset == ExtractionPreset.MENTION
+                    and not fields
+                )
+                else preset
+            )
+            effective_fields = (
+                preview.fields
+                if (
+                    preview.connector_type == ConnectorType.JSON_API
+                    and preset == ExtractionPreset.MENTION
+                    and not fields
+                )
+                else fields
+            )
             source = SourceConfig(
                 source_id=preview.source_id,
                 connector_type=preview.connector_type,
                 base_url=preview.base_url,
                 keywords=keywords,
-                preset=preset,
-                fields=fields,
-                allow_browser_fallback=allow_browser_fallback,
+                preset=effective_preset,
+                fields=effective_fields,
+                allow_browser_fallback=effective_allow_browser,
                 selector_path=(
                     f"selectors/{preview.source_id}.yaml"
                     if selector_yaml is not None

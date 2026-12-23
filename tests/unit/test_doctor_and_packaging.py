@@ -257,6 +257,9 @@ def test_sqlite_doctor_is_strictly_read_only_across_migration_states(
     report_ready = run_doctor(config=cfg, offline=True, environ=env)
     db_check_ready = _check_by_name(report_ready, "database")
     assert db_check_ready.status == "pass"
+    fixtures_check = _check_by_name(report_ready, "golden_fixtures")
+    assert fixtures_check.status == "pass"
+    assert "5/5" in fixtures_check.summary
 
 
 def test_doctor_fails_on_missing_config_and_missing_selector_spec(
