@@ -20,6 +20,7 @@ from dotenv import dotenv_values
 from textual.command import CommandPalette
 from textual.containers import Vertical
 from textual.content import Content
+from textual.pilot import Pilot
 from textual.widgets import (
     Button,
     Checkbox,
@@ -31,6 +32,7 @@ from textual.widgets import (
     SelectionList,
     Static,
 )
+from textual.worker import WorkerCancelled
 from typer.testing import CliRunner
 
 from faramir.connectors.discovery import DiscoveryPreview
@@ -83,6 +85,36 @@ from faramir.interfaces.tui.modals import (
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _RUNNER = CliRunner()
 _NOW = datetime(2026, 12, 14, 10, 0, tzinfo=UTC)
+
+
+async def _settle_workers(
+    pilot: Pilot[Any],
+    app: FaramirTuiApp,
+    *,
+    allow_cancelled: bool = False,
+) -> None:
+    """Drain queued UI messages so workers launch, then await all active workers.
+
+    When ``allow_cancelled=True``, ``WorkerCancelled`` from intentionally superseded
+    ``exclusive=True`` workers or dismissed modals is ignored while continuing to wait
+    for every remaining replacement worker to finish. ``WorkerFailed`` and all other
+    exceptions always propagate immediately.
+    """
+    while True:
+        await pilot.pause()
+        active_workers = list(app.workers)
+        if not active_workers:
+            await pilot.pause()
+            await pilot.pause()
+            if not list(app.workers):
+                return
+            continue
+        for worker in active_workers:
+            try:
+                await worker.wait()
+            except WorkerCancelled:
+                if not allow_cancelled:
+                    raise
 
 
 def _write_sqlite_config(tmp_path: Path) -> tuple[Path, AppConfig, Path]:
@@ -320,8 +352,7 @@ def test_tui_mount_multipane_inspector_search_export_and_quarantine(tmp_path: Pa
             export_path = tmp_path / "filtered_out.jsonl"
             app.screen.query_one("#export-path-input", Input).value = str(export_path)
             await pilot.click("#btn-export")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert export_path.is_file()
             assert "SQLite WAL mode tips" in export_path.read_text(encoding="utf-8")
 
@@ -445,6 +476,7 @@ def test_tui_dropdown_filters_source_enter_and_clear_button(tmp_path: Path) -> N
             # Select `bug_report` from dropdown without typing
             tag_select.value = "bug_report"
             await pilot.pause()
+            await pilot.pause()
             assert mentions_table.row_count == 1
             reading_text = str(app.query_one("#inspector-content", Static).content)
             assert "Postgres 17" in reading_text
@@ -501,8 +533,7 @@ def test_tui_remove_source_modal_and_config_helper(tmp_path: Path) -> None:
 
             # Confirm removal -> worker edits config.yaml atomically and refreshes table
             await pilot.click("#btn-confirm-remove")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             assert not isinstance(app.screen, ConfirmRemoveModal)
             assert sources_table.row_count == 1
@@ -521,8 +552,7 @@ def test_tui_remove_source_modal_and_config_helper(tmp_path: Path) -> None:
             await pilot.pause()
             assert isinstance(app.screen, ConfirmRemoveModal)
             await pilot.click("#btn-confirm-remove")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             assert sources_table.row_count == 0
             assert app.query_one("#pane-sources", Vertical).border_subtitle == "0 of 0"
@@ -596,8 +626,7 @@ def test_tui_add_source_modal_probes_and_saves_to_config(tmp_path: Path) -> None
             app.screen.query_one("#add-keywords-input", Input).value = "postgres, rust"
 
             await pilot.click("#btn-probe")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             assert len(fake_service.calls) == 1
             assert fake_service.calls[0]["existing_source_ids"] == ("eng-feed",)
@@ -609,8 +638,7 @@ def test_tui_add_source_modal_probes_and_saves_to_config(tmp_path: Path) -> None
             assert app.screen.query_one("#btn-save", Button).disabled is False
 
             await pilot.click("#btn-save")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             # Modal dismissed, config reloaded, and Sources table updated
             assert not isinstance(app.screen, AddSourceModal)
@@ -640,8 +668,7 @@ def test_tui_quarantine_heal_without_llm_notifies_byok_env_vars(tmp_path: Path) 
             await pilot.press("4")
             await pilot.pause()
             await pilot.press("h")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             joined = " ".join(app.recent_notifications)
             assert "FARAMIR_LLM_BASE_URL" in joined
@@ -736,8 +763,7 @@ def test_tui_llm_settings_modal_saves_masks_secret_and_clears(tmp_path: Path) ->
             key_input.value = secret_key
 
             await pilot.click("#btn-llm-save")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             assert not isinstance(app.screen, LlmSettingsModal)
             assert app._environ["FARAMIR_LLM_BASE_URL"] == "https://api.openai.com/v1"
@@ -767,8 +793,7 @@ def test_tui_llm_settings_modal_saves_masks_secret_and_clears(tmp_path: Path) ->
             await pilot.pause()
             assert isinstance(app.screen, LlmSettingsModal)
             await pilot.click("#btn-llm-clear")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             assert "FARAMIR_LLM_BASE_URL" not in app._environ
             assert "FARAMIR_LLM_MODEL" not in app._environ
@@ -1198,8 +1223,7 @@ def test_tui_byok_modal_test_button_success_failure_and_secret_hygiene(tmp_path:
 
             # 1) Blank password box falls back to saved key and shows inline success
             await pilot.click("#btn-byok-test")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert probe_calls[-1] == ("https://api.openai.com/v1", "gpt-4o-mini", secret_key)
             status_text = str(app.screen.query_one("#llm-status", Static).content)
             assert "Connected ✓" in status_text
@@ -1210,8 +1234,7 @@ def test_tui_byok_modal_test_button_success_failure_and_secret_hygiene(tmp_path:
             app.screen.query_one("#llm-api-key-input", Input).value = bad_key
             await pilot.pause(0.25)
             await pilot.click("#btn-byok-test")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert probe_calls[-1] == ("https://api.openai.com/v1", "gpt-4o-mini", bad_key)
             err_text = str(app.screen.query_one("#llm-status", Static).content)
             assert "401" in err_text
@@ -1263,8 +1286,7 @@ def test_tui_activity_log_surfaces_permanent_410_heal_action_hint(tmp_path: Path
             await pilot.press("4")
             await pilot.pause()
             await pilot.press("h")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             activity = str(app.query_one("#activity-log", Static).content)
             assert "[err]" in activity
@@ -1325,8 +1347,7 @@ def test_tui_active_job_cancellation_clears_progress_and_logs_cleanly(tmp_path: 
             assert "Ctrl+X" in tip_while_working
 
             await pilot.press("ctrl+x")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             tip_after = str(app.query_one("#activity-tip", Static).content)
             assert "Working:" not in tip_after
@@ -1453,8 +1474,7 @@ def test_tui_add_source_modal_preset_selector_and_extra_fields_safe_reader(
             assert browser_checkbox.value is False
             browser_checkbox.value = True
             await pilot.click("#btn-probe")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             assert len(fake_service.calls) == 1
             assert fake_service.calls[0]["preset"] == ExtractionPreset.PRODUCT
@@ -1462,8 +1482,7 @@ def test_tui_add_source_modal_preset_selector_and_extra_fields_safe_reader(
             assert factory_browser_flags == [True]
 
             await pilot.click("#btn-save")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert not isinstance(app.screen, AddSourceModal)
 
         reloaded = load_app_config(config_path, environ={})
@@ -1532,8 +1551,7 @@ def test_tui_compile_studio_modal_compile_save_and_80x24_visibility(tmp_path: Pa
 
             # Press uppercase `C` -> opens CompileStudioModal
             await pilot.press("C")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert isinstance(app.screen, CompileStudioModal)
 
             sources_list: SelectionList[str] = app.screen.query_one(
@@ -1553,13 +1571,11 @@ def test_tui_compile_studio_modal_compile_save_and_80x24_visibility(tmp_path: Pa
             app.screen.query_one("#compile-output-filename", Input).value = "tui-digest.csv"
             await pilot.pause()
             await pilot.click("#btn-compile-save")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert (tmp_path / "recipes" / "tui-digest.yaml").is_file()
 
             await pilot.click("#btn-compile-run")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             assert not isinstance(app.screen, CompileStudioModal)
             out_file = tmp_path / "exports" / "tui-digest.csv"
@@ -1576,29 +1592,24 @@ def test_tui_compile_studio_modal_compile_save_and_80x24_visibility(tmp_path: Pa
             app.clear_notifications()
             await pilot.pause()
             await pilot.press("C")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert isinstance(app.screen, CompileStudioModal)
             fmt_select: Select[str] = app.screen.query_one("#compile-format-select", Select)
             filename_input = app.screen.query_one("#compile-output-filename", Input)
             filename_input.value = "report.csv"
             fmt_select.value = "xlsx"
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert filename_input.value == "report.xlsx"
             fmt_select.value = "rss"
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert filename_input.value == "report.xml"
 
             fmt_select.value = "obsidian_vault"
             app.screen.query_one("#compile-recipe-name", Input).value = "tui-vault"
             app.screen.query_one("#compile-output-filename", Input).value = ""
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             await pilot.click("#btn-compile-run")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             assert not isinstance(app.screen, CompileStudioModal)
             vault_dir = tmp_path / "exports" / "tui-vault-vault"
@@ -1615,8 +1626,7 @@ def test_tui_compile_studio_modal_compile_save_and_80x24_visibility(tmp_path: Pa
         async with compact_app.run_test(size=(80, 24), notifications=True) as pilot:
             await pilot.pause()
             await pilot.press("C")
-            await compact_app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, compact_app)
             assert isinstance(compact_app.screen, CompileStudioModal)
             for btn_id in ("#btn-compile-run", "#btn-compile-save", "#btn-compile-cancel"):
                 btn = compact_app.screen.query_one(btn_id, Button)
@@ -1723,8 +1733,7 @@ def test_tui_add_source_modal_custom_preset_save_reload_and_80x24_layout(tmp_pat
             slug_input.value = "real-estate"
             await pilot.pause(0.25)
             await pilot.click("#btn-probe")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             assert len(fake_service.calls) == 1
             assert fake_service.calls[0]["preset"] == ExtractionPreset.CUSTOM
@@ -1738,8 +1747,7 @@ def test_tui_add_source_modal_custom_preset_save_reload_and_80x24_layout(tmp_pat
             assert "url:url:required" in status_ok
 
             await pilot.click("#btn-save")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert not isinstance(app.screen, AddSourceModal)
 
             # Verify persisted config.yaml and presets/real-estate.yaml
@@ -1855,8 +1863,7 @@ def test_tui_llm_presets_model_picker_tuning_and_validation(tmp_path: Path) -> N
             provider_select.value = "openrouter"
             await pilot.pause()
             await pilot.click("#btn-llm-browse")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert list_calls == [("https://openrouter.ai/api/v1", "sk-openrouter-test")]
             assert isinstance(app.screen, ModelPickerModal)
 
@@ -1900,8 +1907,7 @@ def test_tui_llm_presets_model_picker_tuning_and_validation(tmp_path: Path) -> N
             disable_thinking_cb.value = True
             await pilot.pause(0.25)
             await pilot.click("#btn-llm-save")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             assert not isinstance(app.screen, LlmSettingsModal)
             assert app._environ["FARAMIR_LLM_BASE_URL"] == "https://openrouter.ai/api/v1"
@@ -1946,8 +1952,7 @@ def test_tui_llm_settings_and_model_picker_80x24_pinned_footers(tmp_path: Path) 
                 assert btn.region.bottom <= 24
 
             await pilot.click("#btn-llm-browse")
-            await compact_app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, compact_app)
             assert isinstance(compact_app.screen, ModelPickerModal)
             for btn_id in ("#btn-picker-select", "#btn-picker-cancel"):
                 btn = compact_app.screen.query_one(btn_id, Button)
@@ -2183,8 +2188,7 @@ def test_tui_add_source_modal_ephemeral_preset_suggestions_reset_and_80x24(tmp_p
                 "https://events.example.com/upcoming"
             )
             await pilot.click("#btn-probe")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             assert suggestion_select.display is True
             assert suggestion_select.is_blank() is True
@@ -2220,8 +2224,7 @@ def test_tui_add_source_modal_ephemeral_preset_suggestions_reset_and_80x24(tmp_p
             # 4) Stale reset on probe error hides picker & clears stored suggestions
             await pilot.pause(0.25)
             await pilot.click("#btn-probe")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert len(seq_service.calls) == 2
             assert suggestion_select.display is False
             assert app.screen._suggested_presets == ()
@@ -2230,16 +2233,14 @@ def test_tui_add_source_modal_ephemeral_preset_suggestions_reset_and_80x24(tmp_p
             preset_select.value = ExtractionPreset.MENTION.value
             await pilot.pause(0.25)
             await pilot.click("#btn-probe")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert len(seq_service.calls) == 3
             assert suggestion_select.display is True
 
             app.screen.query_one("#add-url-input", Input).value = "https://plain.example.com/"
             await pilot.pause(0.25)
             await pilot.click("#btn-probe")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert len(seq_service.calls) == 4
             assert suggestion_select.display is False
             assert app.screen._suggested_presets == ()
@@ -2250,14 +2251,12 @@ def test_tui_add_source_modal_ephemeral_preset_suggestions_reset_and_80x24(tmp_p
             )
             await pilot.pause(0.25)
             await pilot.click("#btn-probe")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert len(seq_service.calls) == 5
             suggestion_select.value = "1"
             await pilot.pause()
             await pilot.click("#btn-save")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert not isinstance(app.screen, AddSourceModal)
 
             presets_dir = presets_dir_for_config(config_path)
@@ -2289,8 +2288,7 @@ def test_tui_add_source_modal_ephemeral_preset_suggestions_reset_and_80x24(tmp_p
                 "https://events.example.com/upcoming"
             )
             await pilot.click("#btn-probe")
-            await compact_app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, compact_app)
             compact_sugg: Select[str] = compact_app.screen.query_one(
                 "#add-suggestion-select", Select
             )
@@ -2423,8 +2421,7 @@ def test_tui_add_source_modal_blocks_stale_drafted_selector_drift(tmp_path: Path
             # 1) Probe under Mention (drafted Mention YAML) -> Save enabled
             app.screen.query_one("#add-url-input", Input).value = "https://shop.example.com/items"
             await pilot.click("#btn-probe")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert save_btn.disabled is False
 
             # 2) Apply Product suggestion -> drafted selectors stale -> Save disabled
@@ -2445,8 +2442,7 @@ def test_tui_add_source_modal_blocks_stale_drafted_selector_drift(tmp_path: Path
 
             await pilot.pause(0.25)
             await pilot.click("#btn-probe")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert save_btn.disabled is False
 
             # 4) Drafted CUSTOM probe -> editing custom fields disables Save; reverting re-enables
@@ -2455,8 +2451,7 @@ def test_tui_add_source_modal_blocks_stale_drafted_selector_drift(tmp_path: Path
             fields_input.value = "url:url:required, rent:price"
             await pilot.pause(0.25)
             await pilot.click("#btn-probe")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert save_btn.disabled is False
 
             fields_input.value = "url:url:required, rent:price, bedrooms:number"
@@ -2472,8 +2467,7 @@ def test_tui_add_source_modal_blocks_stale_drafted_selector_drift(tmp_path: Path
             preset_select.value = ExtractionPreset.MENTION.value
             await pilot.pause(0.25)
             await pilot.click("#btn-probe")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
             assert save_btn.disabled is False
 
             sugg_select.value = "0"
@@ -2570,8 +2564,7 @@ def test_tui_add_source_modal_crawl_details_forwarding_staleness_and_80x24(tmp_p
 
             app.screen.query_one("#add-url-input", Input).value = "https://books.example.com/"
             await pilot.click("#btn-probe")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             assert len(toggle_service.calls) == 1
             assert toggle_service.calls[0]["crawl_details"] is False
@@ -2594,8 +2587,7 @@ def test_tui_add_source_modal_crawl_details_forwarding_staleness_and_80x24(tmp_p
             crawl_cb.value = True
             await pilot.pause(0.25)
             await pilot.click("#btn-probe")
-            await app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, app)
 
             assert len(toggle_service.calls) == 2
             assert toggle_service.calls[1]["crawl_details"] is True
@@ -2619,8 +2611,7 @@ def test_tui_add_source_modal_crawl_details_forwarding_staleness_and_80x24(tmp_p
                 "https://books.example.com/"
             )
             await pilot.click("#btn-probe")
-            await compact_app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, compact_app)
 
             compact_preset: Select[str] = compact_app.screen.query_one(
                 "#add-preset-select", Select
@@ -2737,12 +2728,138 @@ def test_tui_heal_worker_succeeds_with_missing_selector_path_and_broken_sibling(
             await pilot.press("4")
             await pilot.pause()
             await pilot.press("h")
-            await tui_app.workers.wait_for_complete()
-            await pilot.pause()
+            await _settle_workers(pilot, tui_app)
 
             joined = " ".join(tui_app.recent_notifications)
             assert "SelectorConfigError" not in joined
             assert "FARAMIR_LLM_BASE_URL" in joined
+
+    asyncio.run(_run())
+
+
+def test_tui_compile_studio_rapid_format_switch_no_stale_overwrite_or_cancel_crash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from faramir.domain.compile import CompiledDataset, CompileFormat, CompileRecipe
+    from faramir.pipeline.compiler import MentionCompiler
+
+    config_path, app_config, db_path = _write_sqlite_config(tmp_path)
+    _seed_sample_data(db_path)
+
+    orig_preview = MentionCompiler.preview
+    seen_formats: list[CompileFormat] = []
+    xlsx_started = threading.Event()
+    release_xlsx = threading.Event()
+    markdown_done = threading.Event()
+
+    def _controlled_preview(
+        self: MentionCompiler,
+        recipe: CompileRecipe,
+    ) -> CompiledDataset:
+        seen_formats.append(recipe.format)
+        if recipe.format == CompileFormat.XLSX:
+            xlsx_started.set()
+            release_xlsx.wait(timeout=5.0)
+        dataset = orig_preview(self, recipe)
+        if recipe.format == CompileFormat.MARKDOWN:
+            markdown_done.set()
+        return dataset
+
+    monkeypatch.setattr(MentionCompiler, "preview", _controlled_preview)
+
+    async def _run() -> None:
+        app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        try:
+            async with app.run_test(size=(120, 36), notifications=True) as pilot:
+                await pilot.pause()
+                await pilot.press("C")
+                await _settle_workers(pilot, app)
+                assert isinstance(app.screen, CompileStudioModal)
+                # Opening CompileStudioModal must trigger exactly one initial preview
+                assert seen_formats == [CompileFormat.CSV]
+
+                fmt_select: Select[str] = app.screen.query_one("#compile-format-select", Select)
+                filename_input = app.screen.query_one("#compile-output-filename", Input)
+                filename_input.value = "report.csv"
+
+                # Start a slow xlsx preview, then supersede it rapidly with rss -> markdown
+                fmt_select.value = CompileFormat.XLSX.value
+                await pilot.pause()
+                await pilot.pause()
+                assert await asyncio.to_thread(xlsx_started.wait, 5.0)
+
+                fmt_select.value = CompileFormat.RSS.value
+                await pilot.pause()
+                await pilot.pause()
+                fmt_select.value = CompileFormat.MARKDOWN.value
+                await pilot.pause()
+                await pilot.pause()
+                assert await asyncio.to_thread(markdown_done.wait, 5.0)
+
+                # Release the superseded slower xlsx worker after markdown already finished
+                release_xlsx.set()
+                await _settle_workers(pilot, app, allow_cancelled=True)
+
+                assert filename_input.value == "report.md"
+                status_text = str(app.screen.query_one("#compile-preview-status", Static).content)
+                assert "[markdown]" in status_text
+                assert "[xlsx]" not in status_text
+                assert "row(s) ready" in status_text
+                assert "Preview failed" not in status_text
+                assert list(app.recent_notifications) == []
+        finally:
+            release_xlsx.set()
+
+    asyncio.run(_run())
+
+
+def test_tui_compile_studio_dismiss_mid_flight_preview_is_safe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from faramir.domain.compile import CompiledDataset, CompileRecipe
+    from faramir.pipeline.compiler import MentionCompiler
+
+    config_path, app_config, db_path = _write_sqlite_config(tmp_path)
+    _seed_sample_data(db_path)
+
+    orig_preview = MentionCompiler.preview
+    preview_started = threading.Event()
+    allow_finish = threading.Event()
+
+    def _blocking_preview(
+        self: MentionCompiler,
+        recipe: CompileRecipe,
+    ) -> CompiledDataset:
+        preview_started.set()
+        allow_finish.wait(timeout=5.0)
+        return orig_preview(self, recipe)
+
+    monkeypatch.setattr(MentionCompiler, "preview", _blocking_preview)
+
+    async def _run() -> None:
+        app = FaramirTuiApp(config_path=config_path, config=app_config, environ={})
+        try:
+            async with app.run_test(size=(120, 36), notifications=True) as pilot:
+                await pilot.pause()
+                await pilot.press("C")
+                await pilot.pause()
+                assert isinstance(app.screen, CompileStudioModal)
+                assert await asyncio.to_thread(preview_started.wait, 5.0)
+
+                # Dismiss modal via Esc while preview worker is actively running
+                await pilot.press("escape")
+                await pilot.pause()
+                assert not isinstance(app.screen, CompileStudioModal)
+
+                # Unblock cancelled preview thread after modal unmount and verify clean settle
+                allow_finish.set()
+                await _settle_workers(pilot, app, allow_cancelled=True)
+                assert not isinstance(app.screen, CompileStudioModal)
+                assert list(app.recent_notifications) == []
+        finally:
+            allow_finish.set()
 
     asyncio.run(_run())
 
