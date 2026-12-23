@@ -1,0 +1,35 @@
+source_id: json-api-default
+version: "1.0.0"
+field_rules:
+  - field_name: external_id
+    expected_type: str
+    required: true
+    max_null_rate: 0.0
+  - field_name: canonical_url
+    expected_type: url
+    required: true
+    max_null_rate: 0.0
+  - field_name: body
+    expected_type: str
+    required: true
+    max_null_rate: 0.0
+    min_value: 1
+  - field_name: published_at
+    expected_type: datetime_utc
+    required: false
+    max_null_rate: 1.0
+  - field_name: rating
+    expected_type: float
+    required: false
+    max_null_rate: 1.0
+    min_value: 0.0
+    max_value: 100.0
+volume_rule:
+  window_days: 7
+  min_baseline_runs: 3
+  min_ratio_to_baseline: 0.25
+  allow_zero_items: false
+quarantine_policy:
+  max_raw_payload_bytes: 262144
+  max_dom_snippet_bytes: 16384
+  sample_size: 10

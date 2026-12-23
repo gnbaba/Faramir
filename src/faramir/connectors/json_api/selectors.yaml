@@ -1,0 +1,65 @@
+version: "1.0.0"
+connector_type: json_api
+engine: json_path
+item_selector: "json:$.items"
+tier: 1
+pagination:
+  mode: none
+  max_pages: 1
+fields:
+  external_id:
+    expr:
+      - "json:$.id"
+      - "json:$.sku"
+      - "json:$.slug"
+    transform: to_str
+    required: true
+  canonical_url:
+    expr:
+      - "json:$.url"
+      - "json:$.canonical_url"
+      - "json:$.link"
+    transform: resolve_relative_url
+    required: false
+  thread_id:
+    expr:
+      - "json:$.thread_id"
+      - "json:$.category"
+    transform: to_str
+    required: false
+  author_handle:
+    expr:
+      - "json:$.author"
+      - "json:$.author_handle"
+    transform: strip
+    required: false
+  published_at:
+    expr:
+      - "json:$.published_at"
+      - "json:$.created_at"
+    transform: parse_iso_or_fuzzy_utc
+    required: false
+  title:
+    expr:
+      - "json:$.title"
+      - "json:$.name"
+    transform: strip
+    required: false
+  body:
+    expr:
+      - "json:$.body"
+      - "json:$.description"
+      - "json:$.summary"
+      - "json:$.title"
+    transform: strip_html
+    required: true
+  rating:
+    expr:
+      - "json:$.rating"
+      - "json:$.score"
+    transform: to_float
+    required: false
+  tags:
+    expr:
+      - "json:$.tags"
+    required: false
