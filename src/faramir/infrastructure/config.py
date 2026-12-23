@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import re
 from collections.abc import Mapping
@@ -17,6 +18,7 @@ from faramir.domain.selectors import SelectorConfig
 from faramir.infrastructure.db.sqlite.database import parse_sqlite_url
 from faramir.pipeline.tagger import TagRule
 
+_LOGGER = logging.getLogger(__name__)
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 _TRUTHY_FLAG_VALUES = frozenset({"1", "true", "yes"})
 
@@ -73,10 +75,13 @@ def load_dotenv_if_present(
         if config_path is not None
         else Path.cwd() / ".env"
     )
-    if not candidate.is_file():
+    try:
+        if not candidate.is_file():
+            return None
+        load_dotenv(dotenv_path=candidate, override=False)
+    except OSError as exc:
+        _LOGGER.warning("Skipping unreadable .env file %s (%s)", candidate, type(exc).__name__)
         return None
-
-    load_dotenv(dotenv_path=candidate, override=False)
     return candidate
 
 

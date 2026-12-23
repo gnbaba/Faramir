@@ -350,6 +350,56 @@ def test_load_dotenv_if_present_isolation_override_kill_switch_and_silent_stdout
     assert captured.out == ""
 
 
+def test_load_dotenv_if_present_handles_os_error_and_permission_error_safely(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    import faramir.infrastructure.config as cfg_mod
+
+    secret_val = "sk-never-log-this-secret"
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("database_url: sqlite:///faramir.db\n", encoding="utf-8")
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"FARAMIR_SECRET_TEST={secret_val}\n", encoding="utf-8")
+    monkeypatch.delenv("FARAMIR_NO_DOTENV", raising=False)
+
+    # 1. PermissionError during load_dotenv() logs WARNING (path + exception type), returns None
+    def _deny_load(*_args: object, **_kwargs: object) -> bool:
+        raise PermissionError(f"denied reading {secret_val}")
+
+    monkeypatch.setattr(cfg_mod, "load_dotenv", _deny_load)
+    with caplog.at_level(logging.WARNING, logger="faramir.infrastructure.config"):
+        result = load_dotenv_if_present(cfg_file)
+    assert result is None
+    assert len(caplog.records) == 1
+    msg = caplog.records[0].getMessage()
+    assert str(env_file.resolve()) in msg
+    assert "PermissionError" in msg
+    assert secret_val not in msg
+
+    # 2. OSError during candidate.is_file() also fails safely
+    caplog.clear()
+    orig_is_file = Path.is_file
+
+    def _boom_is_file(self: Path) -> bool:
+        if self.name == ".env":
+            raise OSError(f"stat failed {secret_val}")
+        return orig_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _boom_is_file)
+    with caplog.at_level(logging.WARNING, logger="faramir.infrastructure.config"):
+        result_stat = load_dotenv_if_present(cfg_file)
+    assert result_stat is None
+    assert len(caplog.records) == 1
+    stat_msg = caplog.records[0].getMessage()
+    assert str(env_file.resolve()) in stat_msg
+    assert "OSError" in stat_msg
+    assert secret_val not in stat_msg
+
+
 def test_gitignore_ignores_dotenv() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     gitignore_lines = {
