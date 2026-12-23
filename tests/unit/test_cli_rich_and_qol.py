@@ -833,3 +833,125 @@ def test_cli_init_global_workspace_mutual_exclusion_and_local_default(
     assert (work_dir / "config.yaml").is_file()
 
 
+def test_rich_renderers_preserve_literal_substrings_with_external_default_highlight_console(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from faramir.domain.memory import SitePlaybook, StrategyLesson
+    from faramir.interfaces.console import render_doctor_report, render_memory_show
+    from faramir.interfaces.doctor import DoctorCheck, DoctorReport
+
+    # 1. render_discovery_preview with external stock Console (default highlight=True)
+    preview = DiscoveryPreview(
+        source_id="events-example-com",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://events.example.com/list",
+        sample_mentions=(),
+        contract_passed=False,
+        contract_violations=("Field 'published_at' null rate 1.0 > 0.15",),
+        needs_manual_selectors=True,
+        notes=("Re-run with --allow-browser (requires faramir[browser]).",),
+        suggested_presets=(
+            PresetSuggestion(
+                label="Product Catalog",
+                preset=ExtractionPreset.PRODUCT,
+                detected_type="Product",
+            ),
+            PresetSuggestion(
+                label="Event",
+                preset=ExtractionPreset.CUSTOM,
+                fields=(
+                    ExtractionFieldSpec(
+                        name="title", field_type=ExtractionFieldType.STRING, required=True
+                    ),
+                    ExtractionFieldSpec(
+                        name="url", field_type=ExtractionFieldType.URL, required=True
+                    ),
+                ),
+                detected_type="Event",
+            ),
+        ),
+    )
+    disc_buf = io.StringIO()
+    stock_disc_console = Console(
+        file=disc_buf,
+        safe_box=True,
+        force_terminal=True,
+        color_system="standard",
+        width=160,
+    )
+    render_discovery_preview(preview, rich_enabled=True, console=stock_disc_console)
+    disc_rendered = disc_buf.getvalue()
+    assert "\x1b[" in disc_rendered  # intentional Rich markup still styled
+    assert "events-example-com (static_html) -> https://events.example.com/list" in disc_rendered
+    assert "Product Catalog (Product), Event (Event)" in disc_rendered
+    assert "(requires faramir[browser])" in disc_rendered
+    assert "Field 'published_at' null rate 1.0 > 0.15" in disc_rendered
+
+    # 2. render_memory_show with external stock Console (default highlight=True)
+    playbook = SitePlaybook(
+        domain="books.example.com",
+        requires_js=True,
+        strategy_health="degraded",
+        consecutive_failures=2,
+        verified_preset="product",
+        verified_item_selector="css:article.product_pod",
+        verified_detail_link_selector="css:h3 a::attr(href)",
+        verified_pagination_mode="next_link",
+        verified_extra_fields=("price", "rating"),
+        last_verified_at=_NOW,
+        last_status="succeeded",
+        superseded_lessons=(
+            StrategyLesson(
+                status="degraded",
+                item_selector="css:div.legacy",
+                detail_link_selector="css:a.old::attr(href)",
+                failure_reason="empty_batch",
+                recorded_at=_NOW,
+            ),
+        ),
+        operator_notes="Check https://books.example.com/catalogue (page 1).",
+    )
+    mem_buf = io.StringIO()
+    stock_mem_console = Console(
+        file=mem_buf,
+        safe_box=True,
+        force_terminal=True,
+        color_system="standard",
+        width=160,
+    )
+    render_memory_show(playbook, rich_enabled=True, console=stock_mem_console)
+    mem_rendered = mem_buf.getvalue()
+    assert "\x1b[" in mem_rendered
+    assert "requires_js: true" in mem_rendered
+    assert "consecutive_failures: 2" in mem_rendered
+    assert "verified_detail_link_selector: css:h3 a::attr(href)" in mem_rendered
+    assert "- [degraded] item=css:div.legacy detail=css:a.old::attr(href)" in mem_rendered
+    assert "reason=empty_batch" in mem_rendered
+    assert "Check https://books.example.com/catalogue (page 1)." in mem_rendered
+
+    # 3. render_doctor_report under forced ANSI color
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    doc_buf = io.StringIO()
+    report = DoctorReport(
+        version="0.3.0",
+        python_version="3.11.9",
+        config_path="/tmp/faramir/config.yaml",
+        config_source="explicit --config",
+        checks=(
+            DoctorCheck(
+                name="workspace_config",
+                status="pass",
+                summary="Loaded /tmp/faramir/config.yaml (explicit --config).",
+            ),
+        ),
+    )
+    render_doctor_report(report, use_rich=True, stream=doc_buf)
+    doc_rendered = doc_buf.getvalue()
+    assert "\x1b[" in doc_rendered
+    assert "v0.3.0 (Python 3.11.9)" in doc_rendered
+    assert "/tmp/faramir/config.yaml (explicit --config)" in doc_rendered
+
+
+

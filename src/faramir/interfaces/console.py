@@ -5,7 +5,7 @@ import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import IO, TextIO
+from typing import IO, Any, TextIO
 
 import typer
 from rich import box
@@ -72,6 +72,7 @@ def build_console(
         stderr=stderr,
         safe_box=True,
         no_color=not enabled,
+        highlight=False,
         file=file,
     )
 
@@ -106,7 +107,13 @@ def _truncate_excerpt(text: str, max_length: int = 100) -> str:
 def _resolve_rich_console(console: Console | None) -> Console:
     if console is not None:
         return console
-    return Console(safe_box=True, no_color=False)
+    return Console(safe_box=True, no_color=False, highlight=False)
+
+
+def _print(out: Console, *objects: object, **kwargs: Any) -> None:
+    """Print via Rich Console with automatic ReprHighlighter disabled by default."""
+    kwargs.setdefault("highlight", False)
+    out.print(*objects, **kwargs)
 
 
 def render_runs_summary(
@@ -142,7 +149,7 @@ def render_runs_summary(
             str(scrape_run.items_deduped),
             str(scrape_run.items_dropped),
         )
-    _resolve_rich_console(console).print(table)
+    _print(_resolve_rich_console(console), table)
 
 
 def render_verify_results(
@@ -170,7 +177,7 @@ def render_verify_results(
         badge = "[bold green]PASS[/bold green]" if res.passed else "[bold red]FAIL[/bold red]"
         err_text = escape("; ".join(res.errors)) if res.errors else "-"
         table.add_row(escape(res.name), badge, str(res.item_count), err_text)
-    _resolve_rich_console(console).print(table)
+    _print(_resolve_rich_console(console), table)
 
 
 def render_status_dashboard(
@@ -182,7 +189,7 @@ def render_status_dashboard(
     """Render `faramir status` per-source operational dashboard."""
     if not rows:
         if rich_enabled:
-            _resolve_rich_console(console).print("No sources configured.")
+            _print(_resolve_rich_console(console), "No sources configured.")
         else:
             typer.echo("No sources configured.")
         return
@@ -221,7 +228,7 @@ def render_status_dashboard(
             escape(row.active_selector),
             pending_text,
         )
-    _resolve_rich_console(console).print(table)
+    _print(_resolve_rich_console(console), table)
 
 
 def render_mentions_table(
@@ -234,7 +241,7 @@ def render_mentions_table(
     """Render `faramir inspect` mentions as plain lines or a Rich table."""
     if not mentions:
         if rich_enabled:
-            _resolve_rich_console(console).print("No mentions found matching the given filters.")
+            _print(_resolve_rich_console(console), "No mentions found matching the given filters.")
         else:
             typer.echo("No mentions found matching the given filters.")
         return
@@ -284,7 +291,7 @@ def render_mentions_table(
             escape(excerpt),
             escape(mention.canonical_url),
         )
-    _resolve_rich_console(console).print(table)
+    _print(_resolve_rich_console(console), table)
 
 
 _UTF_ENCODINGS: frozenset[str] = frozenset({"utf-8", "utf8", "utf-16", "utf-32"})
@@ -356,20 +363,21 @@ def render_discovery_preview(
         if preview.contract_passed
         else "[bold yellow]FAIL[/bold yellow]"
     )
-    out.print(
+    _print(
+        out,
         f"[bold]Discovered:[/bold] {_safe(preview.source_id)} "
         f"({_safe(preview.connector_type.value)}) -> {_safe(preview.base_url)} "
-        f"[contract={badge}]"
+        f"[contract={badge}]",
     )
     for note in preview.notes:
-        out.print(f"[cyan]Note:[/cyan] {_safe(note)}")
+        _print(out, f"[cyan]Note:[/cyan] {_safe(note)}")
     if schema_summary:
-        out.print(f"[cyan]Detected page schemas:[/cyan] {_safe(schema_summary)}")
+        _print(out, f"[cyan]Detected page schemas:[/cyan] {_safe(schema_summary)}")
     for violation in preview.contract_violations:
-        out.print(f"[yellow]Violation:[/yellow] {_safe(violation)}")
+        _print(out, f"[yellow]Violation:[/yellow] {_safe(violation)}")
 
     if not preview.sample_mentions:
-        out.print("No sample mentions extracted.")
+        _print(out, "No sample mentions extracted.")
         return
 
     table = Table(
@@ -395,7 +403,7 @@ def render_discovery_preview(
             _safe(excerpt),
             _safe(url),
         )
-    out.print(table)
+    _print(out, table)
 
 
 def render_memory_list(
@@ -408,7 +416,7 @@ def render_memory_list(
     if not playbooks:
         msg = "No site memory playbooks found."
         if rich_enabled:
-            _resolve_rich_console(console).print(msg)
+            _print(_resolve_rich_console(console), msg)
         else:
             typer.echo(_sanitize_for_stream(msg, sys.stdout))
         return
@@ -453,7 +461,7 @@ def render_memory_list(
             _safe(pb.verified_preset or "-"),
             _format_status_badge(_sanitize_for_stream(pb.last_status or "never", target_stream)),
         )
-    out.print(table)
+    _print(out, table)
 
 
 def render_memory_show(
@@ -522,26 +530,26 @@ def render_memory_show(
         if playbook.strategy_health == "degraded"
         else "[bold green]healthy[/bold green]"
     )
-    out.print(f"[bold]{_safe(playbook.domain)}[/bold]")
-    out.print(f"  requires_js: {str(playbook.requires_js).lower()}")
-    out.print(f"  strategy_health: {health_badge}")
-    out.print(f"  consecutive_failures: {playbook.consecutive_failures}")
-    out.print(f"  verified_preset: {_safe(playbook.verified_preset or '-')}")
-    out.print(f"  verified_item_selector: {_safe(playbook.verified_item_selector or '-')}")
-    out.print(f"  verified_detail_link_selector: {_safe(detail_selector)}")
-    out.print(f"  verified_pagination_mode: {_safe(pagination_mode)}")
-    out.print(f"  verified_extra_fields: {_safe(extra_fields)}")
-    out.print(f"  last_verified_at: {_safe(verified_at)}")
+    _print(out, f"[bold]{_safe(playbook.domain)}[/bold]")
+    _print(out, f"  requires_js: {str(playbook.requires_js).lower()}")
+    _print(out, f"  strategy_health: {health_badge}")
+    _print(out, f"  consecutive_failures: {playbook.consecutive_failures}")
+    _print(out, f"  verified_preset: {_safe(playbook.verified_preset or '-')}")
+    _print(out, f"  verified_item_selector: {_safe(playbook.verified_item_selector or '-')}")
+    _print(out, f"  verified_detail_link_selector: {_safe(detail_selector)}")
+    _print(out, f"  verified_pagination_mode: {_safe(pagination_mode)}")
+    _print(out, f"  verified_extra_fields: {_safe(extra_fields)}")
+    _print(out, f"  last_verified_at: {_safe(verified_at)}")
     status_text = _sanitize_for_stream(playbook.last_status or "never", target_stream)
-    out.print(f"  last_status: {_format_status_badge(status_text)}")
+    _print(out, f"  last_status: {_format_status_badge(status_text)}")
     if lesson_lines:
-        out.print("")
-        out.print("[bold]Superseded / Failed Strategies:[/bold]")
+        _print(out, "")
+        _print(out, "[bold]Superseded / Failed Strategies:[/bold]")
         for line in lesson_lines:
-            out.print(f"  {_safe(line)}")
+            _print(out, f"  {_safe(line)}")
     if notes:
-        out.print("")
-        out.print(_safe(notes))
+        _print(out, "")
+        _print(out, _safe(notes))
 
 
 _DOCTOR_STATUS_BADGES: dict[str, tuple[str, str]] = {
@@ -579,7 +587,7 @@ def render_doctor_report(
         return
 
     out = (
-        Console(file=stream, safe_box=True, no_color=False)
+        Console(file=stream, safe_box=True, no_color=False, highlight=False)
         if stream is not None
         else _resolve_rich_console(None)
     )
@@ -588,12 +596,14 @@ def render_doctor_report(
     def _safe(text: str) -> str:
         return escape(_sanitize_for_stream(text, target_stream))
 
-    out.print(
+    _print(
+        out,
         f"[bold]Faramir Doctor[/bold] v{_safe(report.version)} "
-        f"(Python {_safe(report.python_version)})"
+        f"(Python {_safe(report.python_version)})",
     )
-    out.print(
-        f"[dim]Config:[/dim] {_safe(report.config_path)} ({_safe(report.config_source)})"
+    _print(
+        out,
+        f"[dim]Config:[/dim] {_safe(report.config_path)} ({_safe(report.config_source)})",
     )
 
     table = Table(title="Environment Diagnostics", box=box.ROUNDED)
@@ -611,7 +621,7 @@ def render_doctor_report(
             _safe(check.summary),
             _safe(check.remediation) if check.remediation else "-",
         )
-    out.print(table)
+    _print(out, table)
 
 
 _CHANGE_TYPE_STYLES: dict[ChangeEventType, str] = {
@@ -653,7 +663,7 @@ def render_changes_table(
     if not events:
         msg = "No change events found matching the given filters."
         if rich_enabled:
-            _resolve_rich_console(console).print(msg)
+            _print(_resolve_rich_console(console), msg)
         else:
             typer.echo(_sanitize_for_stream(msg, sys.stdout))
         return
@@ -700,4 +710,4 @@ def render_changes_table(
             _safe(_format_change_delta(ev.delta_pct)),
             _safe(_format_change_target(ev)),
         )
-    out.print(table)
+    _print(out, table)
