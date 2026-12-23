@@ -7,6 +7,7 @@ from faramir.connectors.discovery import (
     slugify_source_id,
 )
 from faramir.connectors.hacker_news import HackerNewsConnector, HackerNewsParser
+from faramir.connectors.json_api import JsonApiConnector, JsonApiParser
 from faramir.connectors.registry import (
     ConnectorRegistration,
     ConnectorRegistry,
@@ -34,6 +35,8 @@ __all__ = [
     "DiscoveryPreview",
     "HackerNewsConnector",
     "HackerNewsParser",
+    "JsonApiConnector",
+    "JsonApiParser",
     "RssAtomConnector",
     "RssAtomParser",
     "SourceDiscoveryService",

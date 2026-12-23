@@ -379,6 +379,7 @@ def test_connector_registry_defaults_and_error_handling() -> None:
     expected_types = (
         ConnectorType.DISCOURSE,
         ConnectorType.HACKER_NEWS,
+        ConnectorType.JSON_API,
         ConnectorType.RSS_ATOM,
         ConnectorType.STATIC_HTML,
     )

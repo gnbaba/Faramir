@@ -6,6 +6,7 @@ from pathlib import Path
 
 from faramir.connectors.discourse import DiscourseConnector
 from faramir.connectors.hacker_news import HackerNewsConnector
+from faramir.connectors.json_api import JsonApiConnector
 from faramir.connectors.rss_atom import RssAtomConnector
 from faramir.connectors.static_html import StaticHtmlConnector
 from faramir.domain.enums import ConnectorType
@@ -61,12 +62,13 @@ class ConnectorRegistry:
 
 
 def build_default_registry() -> ConnectorRegistry:
-    """Build a ConnectorRegistry pre-populated with all 4 launch connectors."""
+    """Build a ConnectorRegistry pre-populated with all 5 built-in connectors."""
     connectors_dir = Path(__file__).resolve().parent
     registry = ConnectorRegistry()
     defaults: tuple[tuple[ConnectorType, str, Callable[[Fetcher], Connector]], ...] = (
         (ConnectorType.DISCOURSE, "discourse", DiscourseConnector),
         (ConnectorType.HACKER_NEWS, "hacker_news", HackerNewsConnector),
+        (ConnectorType.JSON_API, "json_api", JsonApiConnector),
         (ConnectorType.RSS_ATOM, "rss_atom", RssAtomConnector),
         (ConnectorType.STATIC_HTML, "static_html", StaticHtmlConnector),
     )
