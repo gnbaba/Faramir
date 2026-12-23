@@ -97,6 +97,16 @@ class HttpCacheEntry(BaseModel):
     updated_at: UtcDatetime
 
 
+class CapturedJsonResponse(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    url: HttpUrlStr
+    status_code: int = Field(ge=200, le=299)
+    content_type: str
+    body: str
+    method: Literal["GET"] = "GET"
+
+
 class RawDocument(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -112,6 +122,7 @@ class RawDocument(BaseModel):
     rendered_by_browser: bool = False
     crawl_stage: Literal["single", "detail", "listing_no_links"] = "single"
     crawl_capped: bool = False
+    captured_json_responses: tuple[CapturedJsonResponse, ...] = ()
 
 
 class RawMention(BaseModel):
@@ -128,6 +139,7 @@ class RawMention(BaseModel):
     title: str | None = None
     body: str | None = None
     rating: float | None = None
+    tags: tuple[str, ...] = ()
     schema_preset: str = "mention"
     extra_fields: dict[str, JsonValue] = Field(default_factory=dict)
     raw_meta: dict[str, JsonValue] = Field(default_factory=dict)

@@ -93,6 +93,7 @@ from faramir.domain.memory import (
     supersede_and_merge_verified,
 )
 from faramir.domain.models import (
+    CapturedJsonResponse,
     CrawlContext,
     DedupeResult,
     HttpCacheEntry,
@@ -148,6 +149,7 @@ __all__ = [
     "DEFAULT_IGNORE_FIELDS",
     "AlertSeverity",
     "BrowserUnavailableError",
+    "CapturedJsonResponse",
     "ChangeEvent",
     "ChangeEventType",
     "ChangeSummary",

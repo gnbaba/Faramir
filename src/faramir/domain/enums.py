@@ -6,6 +6,7 @@ from enum import IntEnum, StrEnum
 class ConnectorType(StrEnum):
     DISCOURSE = "discourse"
     HACKER_NEWS = "hacker_news"
+    JSON_API = "json_api"
     RSS_ATOM = "rss_atom"
     STATIC_HTML = "static_html"
 
