@@ -12,12 +12,14 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, Protocol, runtime_checkable
-from urllib.parse import urlsplit
+from urllib.parse import urlparse, urlsplit
 
 import httpx
 import yaml
@@ -31,9 +33,23 @@ from faramir.connectors.registry import ConnectorRegistry, build_default_registr
 from faramir.connectors.structural_healer import DeterministicStructuralSynthesizer
 from faramir.domain.cancellation import CancellationToken
 from faramir.domain.contracts import DataContract
-from faramir.domain.enums import ConnectorType, SelectorOrigin
+from faramir.domain.enums import (
+    AutoHealMode,
+    ConnectorType,
+    QuarantineStatus,
+    RunStatus,
+    SelectorOrigin,
+)
 from faramir.domain.exceptions import BrowserUnavailableError, SelectorConfigError
 from faramir.domain.healing import SourceVerificationContext
+from faramir.domain.memory import (
+    _NON_CONSUMING_AUTO_HEAL_STATUSES,
+    AutoHealAttemptRecord,
+    SitePlaybook,
+    can_attempt_auto_heal,
+    normalize_domain_key,
+    update_auto_heal_attempt,
+)
 from faramir.domain.models import RawDocument, ScrapeRun, SourceConfig
 from faramir.domain.schemas import (
     ExtractionFieldSpec,
@@ -85,6 +101,7 @@ from faramir.infrastructure.db.sqlite import (
     SqliteSelectorRepository,
     run_sqlite_migrations,
 )
+from faramir.infrastructure.exports.file_exporter import atomic_write_file
 from faramir.infrastructure.http import (
     CompliantHttpFetcher,
     DomainRateLimiter,
@@ -93,13 +110,14 @@ from faramir.infrastructure.http import (
     validate_public_http_url,
 )
 from faramir.infrastructure.llm import OpenAICompatibleRepairer
-from faramir.infrastructure.memory_store import FileSiteMemoryStore
+from faramir.infrastructure.memory_store import FileSiteMemoryStore, split_markdown_frontmatter
 from faramir.pipeline.deduplicator import TwoStageDeduplicator
 from faramir.pipeline.normalizer import MentionNormalizer
 from faramir.pipeline.orchestrator import PipelineOrchestrator
 from faramir.pipeline.tagger import RuleBasedTagger, matches_source_keywords
 from faramir.ports.browser import BrowserRenderer
 from faramir.ports.fetching import Fetcher, HttpCache, RateLimiter, RobotsPolicy
+from faramir.ports.healing import SelectorRepairer
 from faramir.ports.memory import SiteMemoryStore
 from faramir.ports.quality import AlertSink
 from faramir.ports.repositories import (
@@ -766,6 +784,8 @@ def append_source_to_config(
         source_dict["fields"] = [spec.model_dump(mode="json") for spec in source.fields]
     if source.allow_browser_fallback:
         source_dict["allow_browser_fallback"] = True
+    if source.auto_heal != AutoHealMode.OFF:
+        source_dict["auto_heal"] = source.auto_heal.value
     if source.extra_params:
         source_dict["extra_params"] = dict(source.extra_params)
 
@@ -928,6 +948,237 @@ def remove_source_from_config(
     return config_path
 
 
+_AUTO_HEAL_KEY_RE = re.compile(r"^([ \t]*)auto_heal:[ \t]*.*$")
+_ANY_LIST_ITEM_RE = re.compile(r"^([ \t]*)-[ \t]+")
+
+
+def _update_source_auto_heal_block(
+    raw_text: str,
+    source_id: str,
+    mode: AutoHealMode,
+) -> str:
+    lines = raw_text.splitlines(keepends=True)
+    sources_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if _SOURCES_HEADER_RE.match(line.rstrip("\r\n")):
+            sources_idx = idx
+            break
+    if sources_idx is None:
+        raise ValueError(f"Unknown source_id: {source_id}")
+
+    section_end = sources_idx + 1
+    while section_end < len(lines):
+        if _TOP_LEVEL_KEY_RE.match(lines[section_end].rstrip("\r\n")):
+            break
+        section_end += 1
+
+    items_end = section_end
+    if section_end < len(lines):
+        while items_end > sources_idx + 1:
+            stripped = lines[items_end - 1].strip()
+            if not stripped or stripped.startswith("#"):
+                items_end -= 1
+            else:
+                break
+
+    item_starts: list[int] = []
+    item_indent: int | None = None
+    for idx in range(sources_idx + 1, items_end):
+        match = _ANY_LIST_ITEM_RE.match(lines[idx])
+        if match is None:
+            continue
+        indent_len = len(match.group(1))
+        if item_indent is None:
+            item_indent = indent_len
+        if indent_len == item_indent:
+            item_starts.append(idx)
+
+    if not item_starts or item_indent is None:
+        raise ValueError(f"Unknown source_id: {source_id}")
+
+    target_span: tuple[int, int] | None = None
+    for pos, start in enumerate(item_starts):
+        next_boundary = item_starts[pos + 1] if pos + 1 < len(item_starts) else items_end
+        block_end = next_boundary
+        while block_end > start + 1:
+            prev = lines[block_end - 1].strip()
+            if prev.startswith("#"):
+                block_end -= 1
+            else:
+                break
+        parsed = yaml.safe_load("".join(lines[start:block_end]))
+        if (
+            isinstance(parsed, list)
+            and len(parsed) == 1
+            and isinstance(parsed[0], dict)
+            and parsed[0].get("source_id") == source_id
+        ):
+            target_span = (start, block_end)
+            break
+
+    if target_span is None:
+        raise ValueError(f"Unknown source_id: {source_id}")
+
+    start, block_end = target_span
+    newline = "\r\n" if lines[start].endswith("\r\n") else "\n"
+    prop_indent = " " * (item_indent + 2)
+    for idx in range(start + 1, block_end):
+        line_stripped = lines[idx].rstrip("\r\n")
+        trimmed = line_stripped.lstrip(" \t")
+        if trimmed and not trimmed.startswith("#"):
+            cand_indent = _line_indent(line_stripped)
+            if cand_indent > item_indent:
+                prop_indent = " " * cand_indent
+                break
+
+    prop_indent_len = len(prop_indent)
+    existing_idx: int | None = None
+    for idx in range(start + 1, block_end):
+        line_no_eol = lines[idx].rstrip("\r\n")
+        if _line_indent(line_no_eol) == prop_indent_len and _AUTO_HEAL_KEY_RE.match(line_no_eol):
+            existing_idx = idx
+            break
+
+    if mode == AutoHealMode.OFF:
+        if existing_idx is None:
+            return raw_text
+        new_lines = [*lines[:existing_idx], *lines[existing_idx + 1 :]]
+        return "".join(new_lines)
+
+    replacement_line = f"{prop_indent}auto_heal: {mode.value}{newline}"
+    if existing_idx is not None:
+        new_lines = [*lines[:existing_idx], replacement_line, *lines[existing_idx + 1 :]]
+        return "".join(new_lines)
+
+    insert_at = block_end
+    while insert_at > start + 1 and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    if insert_at > start and not lines[insert_at - 1].endswith(("\n", "\r\n")):
+        lines[insert_at - 1] = f"{lines[insert_at - 1]}{newline}"
+    new_lines = [*lines[:insert_at], replacement_line, *lines[insert_at:]]
+    return "".join(new_lines)
+
+
+def update_source_auto_heal_in_config(
+    config_path: Path,
+    source_id: str,
+    mode: AutoHealMode,
+) -> Path:
+    """Atomically update a source's auto_heal mode in config.yaml while preserving comments."""
+    raw_text = config_path.read_text(encoding="utf-8")
+    raw = yaml.safe_load(raw_text)
+    if not isinstance(raw, dict):
+        raise ValueError(f"App config YAML must be a mapping: {config_path}")
+
+    existing_sources = raw.get("sources")
+    found = isinstance(existing_sources, list) and any(
+        isinstance(entry, dict) and entry.get("source_id") == source_id
+        for entry in existing_sources
+    )
+    if not found:
+        raise ValueError(f"Unknown source_id: {source_id}")
+
+    candidate_text = _update_source_auto_heal_block(raw_text, source_id, mode)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        tmp_cfg = tmp_root / "config.yaml"
+        tmp_cfg.write_text(candidate_text, encoding="utf-8")
+
+        existing_selectors_dir = config_path.parent / "selectors"
+        tmp_selectors_dir = tmp_root / "selectors"
+        if existing_selectors_dir.is_dir():
+            tmp_selectors_dir.mkdir(parents=True, exist_ok=True)
+            for sel_file in existing_selectors_dir.glob("*.yaml"):
+                if sel_file.is_file():
+                    (tmp_selectors_dir / sel_file.name).write_text(
+                        sel_file.read_text(encoding="utf-8"),
+                        encoding="utf-8",
+                    )
+
+        validated = load_app_config(tmp_cfg, environ=_dummy_env_for_yaml(candidate_text))
+        matched = next((src for src in validated.sources if src.source_id == source_id), None)
+        if matched is None or matched.auto_heal != mode:
+            raise ValueError(
+                f"Failed to update auto_heal={mode.value!r} for source_id={source_id!r}"
+            )
+
+    _atomic_write_text(config_path, candidate_text)
+    return config_path
+
+
+_LOCAL_LLM_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "host.docker.internal"})
+
+
+def is_byok_llm_configured(environ: Mapping[str, str] | None = None) -> tuple[bool, str]:
+    """Validate BYOK LLM env config, requiring an API key for non-local endpoints."""
+    env = os.environ if environ is None else environ
+    base_url = env.get("FARAMIR_LLM_BASE_URL", "").strip()
+    model = env.get("FARAMIR_LLM_MODEL", "").strip()
+    if not base_url or not model:
+        return False, "missing_base_url_or_model"
+    parsed = urlparse(base_url)
+    host = (parsed.hostname or "").strip().lower()
+    if host not in _LOCAL_LLM_HOSTS:
+        api_key = env.get("FARAMIR_LLM_API_KEY", "").strip()
+        if not api_key:
+            return False, "missing_api_key"
+    return True, "ok"
+
+
+@dataclass(frozen=True, slots=True)
+class SelectorRollbackResult:
+    """Outcome of reverting an active selector to its most recent prior version."""
+
+    source_id: str
+    previous_version: str
+    previous_origin: SelectorOrigin
+    restored_version: str
+    restored_origin: SelectorOrigin
+    restored_record: SelectorVersionRecord
+
+
+_ROLLBACK_TRUSTED_ORIGINS = frozenset({SelectorOrigin.GIT_SEED, SelectorOrigin.HUMAN})
+
+
+def rollback_source_selector(
+    selector_repo: SelectorRepository,
+    source_id: str,
+) -> SelectorRollbackResult:
+    """Activate the most recent prior selector version for source_id using existing repo ports."""
+    active = selector_repo.get_active(source_id)
+    if active is None:
+        raise ValueError(f"No active selector found for source_id={source_id!r}")
+
+    history = selector_repo.list_history(source_id, limit=50)
+    different = [rec for rec in history if rec.spec_hash != active.spec_hash]
+    if not different:
+        raise ValueError(
+            f"No prior selector version available to roll back for source_id={source_id!r}"
+        )
+
+    preferred = next(
+        (
+            rec
+            for rec in different
+            if rec.verified_at is not None or rec.created_by in _ROLLBACK_TRUSTED_ORIGINS
+        ),
+        different[0],
+    )
+    restored = selector_repo.save_version(
+        preferred.model_copy(update={"is_active": True}),
+        activate=True,
+    )
+    return SelectorRollbackResult(
+        source_id=source_id,
+        previous_version=format_selector_version(active),
+        previous_origin=active.created_by,
+        restored_version=format_selector_version(restored),
+        restored_origin=restored.created_by,
+        restored_record=restored,
+    )
+
+
 _LLM_ENV_KEYS: tuple[str, ...] = (
     "FARAMIR_LLM_BASE_URL",
     "FARAMIR_LLM_MODEL",
@@ -1085,6 +1336,7 @@ def build_source_config_from_preview(
     preset: ExtractionPreset = ExtractionPreset.MENTION,
     fields: Sequence[ExtractionFieldSpec] = (),
     allow_browser_fallback: bool = False,
+    auto_heal: AutoHealMode = AutoHealMode.OFF,
     selector_yaml_override: str | None = None,
 ) -> tuple[SourceConfig, str | None]:
     """Build a validated SourceConfig and optional custom selector YAML from a DiscoveryPreview."""
@@ -1119,6 +1371,7 @@ def build_source_config_from_preview(
         preset=effective_preset,
         fields=effective_fields,
         allow_browser_fallback=effective_allow_browser,
+        auto_heal=auto_heal,
         selector_path=(
             f"selectors/{preview.source_id}.yaml" if selector_yaml is not None else None
         ),
@@ -1862,11 +2115,370 @@ def seed_source_selectors(
     return seeded
 
 
+_MIN_INLINE_LLM_DEADLINE_SECONDS = 5.0
+_MAX_INLINE_LLM_TIMEOUT_SECONDS = 25.0
+
+
+def _resolve_memory_dir_for_container(container: AppContainer) -> Path | None:
+    if isinstance(container.memory_store, FileSiteMemoryStore):
+        return container.memory_store.memory_dir
+    if container.config_dir is not None:
+        return container.config_dir / "memory"
+    return None
+
+
+def _iso_utc_str(ts: datetime) -> str:
+    if ts.tzinfo is None or ts.utcoffset() is None:
+        return ts.replace(tzinfo=UTC).isoformat()
+    return ts.astimezone(UTC).isoformat()
+
+
+def _serialize_auto_heal_record(record: AutoHealAttemptRecord) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "attempt_timestamps": [_iso_utc_str(ts) for ts in record.attempt_timestamps],
+    }
+    if record.spec_hash is not None:
+        out["spec_hash"] = record.spec_hash
+    if record.failed_spec_hash is not None:
+        out["failed_spec_hash"] = record.failed_spec_hash
+    if record.last_attempt_at is not None:
+        out["last_attempt_at"] = _iso_utc_str(record.last_attempt_at)
+    if record.last_status is not None:
+        out["last_status"] = record.last_status
+    return out
+
+
+def _load_auto_heal_record(
+    container: AppContainer,
+    source: SourceConfig,
+) -> AutoHealAttemptRecord | None:
+    domain = normalize_domain_key(source.base_url)
+    if domain is None:
+        return None
+    playbook: SitePlaybook | None = None
+    if container.memory_store is not None:
+        playbook = container.memory_store.load(domain)
+    else:
+        memory_dir = _resolve_memory_dir_for_container(container)
+        if memory_dir is not None:
+            playbook = FileSiteMemoryStore(memory_dir).load(domain)
+    if playbook is None:
+        return None
+    return playbook.auto_heal_attempts.get(source.source_id)
+
+
+def _save_auto_heal_record(
+    container: AppContainer,
+    source: SourceConfig,
+    record: AutoHealAttemptRecord | None,
+    *,
+    outcome_status: str | None = None,
+    auto_heal_status: str | None = None,
+) -> None:
+    if (
+        outcome_status in _NON_CONSUMING_AUTO_HEAL_STATUSES
+        or auto_heal_status in _NON_CONSUMING_AUTO_HEAL_STATUSES
+    ):
+        return
+    domain = normalize_domain_key(source.base_url)
+    if domain is None:
+        return
+    memory_dir = _resolve_memory_dir_for_container(container)
+    if memory_dir is None:
+        return
+
+    base_dir = memory_dir.resolve()
+    target = (base_dir / f"{domain}.md").resolve()
+    if not target.is_relative_to(base_dir):
+        return
+
+    existing_fm: dict[str, Any] = {"domain": domain, "requires_js": False}
+    body = ""
+    if target.is_file():
+        try:
+            raw_text = target.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.warning("Failed to read site memory %s for cooldown update: %s", target, exc)
+            return
+        status, parsed_fm, parsed_body = split_markdown_frontmatter(raw_text)
+        if status == "corrupt":
+            logger.warning(
+                "Refusing to update cooldown in corrupt site memory frontmatter: %s", target
+            )
+            return
+        if status == "ok" and parsed_fm is not None:
+            existing_fm = dict(parsed_fm)
+        body = parsed_body
+
+    raw_attempts = existing_fm.get("auto_heal_attempts")
+    attempts_map: dict[str, Any] = dict(raw_attempts) if isinstance(raw_attempts, dict) else {}
+    if record is None:
+        attempts_map.pop(source.source_id, None)
+    else:
+        attempts_map[source.source_id] = _serialize_auto_heal_record(record)
+
+    if attempts_map:
+        existing_fm["auto_heal_attempts"] = attempts_map
+    else:
+        existing_fm.pop("auto_heal_attempts", None)
+
+    existing_fm.setdefault("domain", domain)
+    existing_fm.setdefault("requires_js", False)
+    try:
+        SitePlaybook.model_validate({**existing_fm, "domain": domain, "operator_notes": body})
+    except Exception as exc:
+        logger.warning("Skipping invalid auto-heal cooldown serialization for %s: %s", domain, exc)
+        return
+
+    dumped = yaml.safe_dump(existing_fm, sort_keys=False, allow_unicode=True)
+    atomic_write_file(target, f"---\n{dumped}---\n{body}")
+
+
+def _build_inline_llm_repairer(
+    environ: Mapping[str, str] | None,
+    *,
+    cancel_token: CancellationToken | None,
+    deadline_monotonic: float | None,
+) -> tuple[SelectorRepairer | None, httpx.Client | None, str | None]:
+    byok_ok, byok_reason = is_byok_llm_configured(environ)
+    if not byok_ok:
+        return None, None, "skipped_byok_unconfigured"
+
+    env = os.environ if environ is None else environ
+    configured_timeout = _parse_positive_float_env(env, "FARAMIR_LLM_TIMEOUT_SECONDS", 90.0)
+    effective_timeout = configured_timeout
+    if deadline_monotonic is not None:
+        remaining = deadline_monotonic - time.monotonic()
+        if remaining < _MIN_INLINE_LLM_DEADLINE_SECONDS:
+            return None, None, "skipped_deadline"
+        effective_timeout = min(remaining, _MAX_INLINE_LLM_TIMEOUT_SECONDS)
+
+    llm_base_url = env.get("FARAMIR_LLM_BASE_URL", "").strip()
+    llm_model = env.get("FARAMIR_LLM_MODEL", "").strip()
+    llm_api_key = env.get("FARAMIR_LLM_API_KEY", "").strip() or None
+    llm_max_tokens = _parse_bounded_int_env(
+        env, "FARAMIR_LLM_MAX_TOKENS", 8192, min_value=512, max_value=32768
+    )
+    llm_reasoning_effort = env.get("FARAMIR_LLM_REASONING_EFFORT", "").strip() or None
+    llm_disable_thinking = _parse_bool_env(env, "FARAMIR_LLM_DISABLE_THINKING", False)
+
+    llm_client = httpx.Client(timeout=effective_timeout)
+    if cancel_token is not None:
+        cancel_token.register(llm_client)
+    try:
+        repairer = OpenAICompatibleRepairer(
+            base_url=llm_base_url,
+            model=llm_model,
+            client=llm_client,
+            api_key=llm_api_key,
+            max_tokens=llm_max_tokens,
+            timeout_seconds=effective_timeout,
+            reasoning_effort=llm_reasoning_effort,
+            disable_thinking=llm_disable_thinking,
+            cancel_token=cancel_token,
+            deadline_monotonic=deadline_monotonic,
+        )
+    except Exception:
+        if cancel_token is not None:
+            cancel_token.unregister(llm_client)
+        _close_quietly(llm_client, "inline_llm_client")
+        raise
+    return repairer, llm_client, None
+
+
+def _run_inline_auto_heal(
+    container: AppContainer,
+    source: SourceConfig,
+    run: ScrapeRun,
+    *,
+    active_record: SelectorVersionRecord,
+    connector: Any,
+    contract: DataContract,
+    cancel_token: CancellationToken | None,
+    deadline_monotonic: float | None,
+    environ: Mapping[str, str] | None,
+) -> ScrapeRun:
+    pending = container.quarantine_repo.list_pending(source_id=source.source_id)
+    matching = [batch for batch in pending if batch.run_id == run.run_id]
+    if not matching:
+        return run
+    batch = max(matching, key=lambda item: item.created_at)
+
+    now = datetime.now(UTC)
+    broken_spec_hash = active_record.spec_hash
+    existing_attempt = _load_auto_heal_record(container, source)
+    allowed, _skip_reason = can_attempt_auto_heal(
+        existing_attempt,
+        broken_spec_hash=broken_spec_hash,
+        now=now,
+    )
+    if not allowed:
+        cooldown_meta: dict[str, Any] = {
+            **run.run_meta,
+            "auto_heal_mode": source.auto_heal.value,
+            "auto_heal_status": "skipped_cooldown",
+            "auto_heal_activated": False,
+            "auto_heal_replayed": False,
+            "auto_heal_replay_status": None,
+            "auto_heal_items_recovered": 0,
+        }
+        updated_run = run.model_copy(update={"run_meta": cooldown_meta})
+        container.run_repo.finish_run(updated_run)
+        return updated_run
+
+    repairer: SelectorRepairer | None = None
+    local_llm_client: httpx.Client | None = None
+    byok_skipped_reason: str | None = None
+    if source.auto_heal == AutoHealMode.FULL:
+        repairer, local_llm_client, byok_skipped_reason = _build_inline_llm_repairer(
+            environ,
+            cancel_token=cancel_token,
+            deadline_monotonic=deadline_monotonic,
+        )
+
+    try:
+        memory_replayer = SelectorMemoryReplayer(
+            selector_repo=container.selector_repo,
+            spec_loader=parse_selector_yaml,
+            validator=container.validator,
+            fixture_runner=container.fixture_runner,
+        )
+        engine = SelfHealingEngine(
+            selector_repo=container.selector_repo,
+            quarantine_repo=container.quarantine_repo,
+            memory_replayer=memory_replayer,
+            spec_loader=parse_selector_yaml,
+            validator=container.validator,
+            fixture_runner=container.fixture_runner,
+            repairer=repairer,
+            structural_synthesizer=DeterministicStructuralSynthesizer(),
+            memory_store=container.memory_store,
+        )
+        fixture_cases, source_verification = build_healing_verification_inputs(
+            container,
+            source,
+            resolve_default_fixtures_dir(environ),
+            contract=contract,
+        )
+        outcome = engine.heal_batch(
+            batch=batch,
+            parser=connector.parser,
+            source=source,
+            current_spec=parse_selector_yaml(active_record.spec_yaml),
+            current_spec_yaml=active_record.spec_yaml,
+            contract=contract,
+            fixture_cases=fixture_cases,
+            source_verification=source_verification,
+            cancel_token=cancel_token,
+        )
+    finally:
+        if local_llm_client is not None:
+            if cancel_token is not None:
+                cancel_token.unregister(local_llm_client)
+            _close_quietly(local_llm_client, "inline_llm_client")
+
+    auto_heal_status: str = outcome.status
+    if (
+        not outcome.activated
+        and source.auto_heal == AutoHealMode.FULL
+        and byok_skipped_reason is not None
+        and outcome.status not in {"skipped_interstitial", "skipped"}
+    ):
+        auto_heal_status = byok_skipped_reason
+
+    is_non_consuming = (
+        outcome.status in _NON_CONSUMING_AUTO_HEAL_STATUSES
+        or auto_heal_status in _NON_CONSUMING_AUTO_HEAL_STATUSES
+    )
+    if not is_non_consuming:
+        is_transient = outcome.diagnostic is not None and not outcome.diagnostic.permanent
+        updated_attempt = update_auto_heal_attempt(
+            existing_attempt,
+            broken_spec_hash=broken_spec_hash,
+            outcome_status=auto_heal_status,
+            activated=outcome.activated,
+            now=now,
+            is_transient=is_transient,
+        )
+        _save_auto_heal_record(
+            container,
+            source,
+            updated_attempt,
+            outcome_status=outcome.status,
+            auto_heal_status=auto_heal_status,
+        )
+
+    auto_heal_replayed = False
+    auto_heal_replay_status: str | None = None
+    auto_heal_items_recovered = 0
+    replayed_deduped = 0
+    replayed_dropped = 0
+    repaired_version: str | None = None
+
+    if outcome.activated and outcome.activated_record is not None:
+        replayer = container.replayer or QuarantineReplayer(
+            mention_repo=container.mention_repo,
+            quarantine_repo=container.quarantine_repo,
+            validator=container.validator,
+            normalizer=MentionNormalizer(),
+            deduplicator=TwoStageDeduplicator(container.mention_repo),
+            tagger=RuleBasedTagger(
+                tuple(rule.to_tag_rule() for rule in container.config.tag_rules)
+            ),
+            keyword_matcher=matches_source_keywords,
+        )
+        repaired_spec = parse_selector_yaml(outcome.activated_record.spec_yaml)
+        repaired_version = format_selector_version(outcome.activated_record)
+        replay_outcome = replayer.replay_batch(
+            batch=batch.model_copy(update={"status": QuarantineStatus.HEALED}),
+            parser=connector.parser,
+            source=source,
+            selector_config=repaired_spec,
+            contract=contract,
+            selector_version=repaired_version,
+        )
+        auto_heal_replay_status = replay_outcome.status
+        if replay_outcome.replayed:
+            auto_heal_replayed = True
+            auto_heal_items_recovered = replay_outcome.items_upserted
+            replayed_deduped = replay_outcome.items_deduped
+            replayed_dropped = replay_outcome.items_dropped
+
+    updated_meta: dict[str, Any] = {
+        **run.run_meta,
+        "auto_heal_mode": source.auto_heal.value,
+        "auto_heal_status": auto_heal_status,
+        "auto_heal_activated": outcome.activated,
+        "auto_heal_replayed": auto_heal_replayed,
+        "auto_heal_replay_status": auto_heal_replay_status,
+        "auto_heal_items_recovered": auto_heal_items_recovered,
+    }
+    if byok_skipped_reason is not None and not outcome.activated:
+        updated_meta["auto_heal_tier1_status"] = outcome.status
+
+    updates: dict[str, Any] = {"run_meta": updated_meta}
+    if auto_heal_replayed:
+        updates["status"] = RunStatus.SUCCEEDED
+        updates["items_upserted"] = run.items_upserted + auto_heal_items_recovered
+        updates["items_deduped"] = run.items_deduped + replayed_deduped
+        updates["items_dropped"] = run.items_dropped + replayed_dropped
+        updates["contract_passed"] = True
+        updates["error_message"] = None
+        if repaired_version is not None:
+            updates["selector_version"] = repaired_version
+
+    updated_run = run.model_copy(update=updates)
+    container.run_repo.finish_run(updated_run)
+    return updated_run
+
+
 def run_single_source(
     container: AppContainer,
     source: SourceConfig,
     *,
     cancel_token: CancellationToken | None = None,
+    deadline_monotonic: float | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> ScrapeRun:
     """Execute one scrape run using the freshest active selector version from DB."""
     effective_token = cancel_token or container.cancel_token
@@ -1910,7 +2522,7 @@ def run_single_source(
             ),
         )
     connector = container.registry.create(source.connector_type, effective_fetcher)
-    return container.orchestrator.run_source(
+    run = container.orchestrator.run_source(
         source=source,
         connector=connector,
         selector_config=effective_spec,
@@ -1918,6 +2530,24 @@ def run_single_source(
         contract=contract,
         cancel_token=effective_token,
     )
+    if (
+        source.auto_heal != AutoHealMode.OFF
+        and isinstance(run, ScrapeRun)
+        and run.status == RunStatus.QUARANTINED
+        and (effective_token is None or not effective_token.is_cancelled)
+    ):
+        return _run_inline_auto_heal(
+            container,
+            source,
+            run,
+            active_record=active_record,
+            connector=connector,
+            contract=contract,
+            cancel_token=effective_token,
+            deadline_monotonic=deadline_monotonic,
+            environ=environ,
+        )
+    return run
 
 
 def run_configured_sources(
@@ -1925,6 +2555,8 @@ def run_configured_sources(
     *,
     source_id: str | None = None,
     cancel_token: CancellationToken | None = None,
+    deadline_monotonic: float | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[ScrapeRun, ...]:
     """Seed selectors once and execute all enabled configured sources (or one source_id)."""
     effective_token = cancel_token or container.cancel_token
@@ -1949,5 +2581,13 @@ def run_configured_sources(
     for source in targets:
         if effective_token is not None:
             effective_token.raise_if_cancelled()
-        runs.append(run_single_source(container, source, cancel_token=effective_token))
+        runs.append(
+            run_single_source(
+                container,
+                source,
+                cancel_token=effective_token,
+                deadline_monotonic=deadline_monotonic,
+                environ=environ,
+            )
+        )
     return tuple(runs)

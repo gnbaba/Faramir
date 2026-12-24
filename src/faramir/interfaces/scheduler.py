@@ -162,7 +162,19 @@ class SourceScheduler:
             if bool(getattr(src, "enabled", True))
         )
 
-    def _maybe_auto_heal(self, source: SourceConfig) -> None:
+    def _maybe_auto_heal(
+        self,
+        source: SourceConfig,
+        *,
+        run: ScrapeRun | None = None,
+    ) -> None:
+        if run is not None and run.run_meta.get("auto_heal_mode"):
+            logger.info(
+                "Skipping scheduled auto-heal for %s: inline auto_heal (%s) already ran",
+                source.source_id,
+                run.run_meta.get("auto_heal_status") or run.run_meta.get("auto_heal_mode"),
+            )
+            return
         spec_hash: str | None = None
         try:
             active_record = self._container.selector_repo.get_active(source.source_id)
@@ -234,8 +246,12 @@ class SourceScheduler:
                 run.items_fetched,
                 run.items_upserted,
             )
-            if self._auto_heal and run.status == RunStatus.QUARANTINED:
-                self._maybe_auto_heal(source)
+            if (
+                self._auto_heal
+                and run.status == RunStatus.QUARANTINED
+                and not run.run_meta.get("auto_heal_mode")
+            ):
+                self._maybe_auto_heal(source, run=run)
         except Exception as exc:
             logger.exception(
                 "Scheduled run raised unhandled error for source=%s (%s)",
