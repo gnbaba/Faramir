@@ -82,7 +82,7 @@ _METADATA_BLOCKLIST: frozenset[str] = frozenset(
 )
 
 _PRESET_JSONLD_TYPES: dict[ExtractionPreset, tuple[str, ...]] = {
-    ExtractionPreset.PRODUCT: ("product",),
+    ExtractionPreset.PRODUCT: ("product", "productgroup"),
     ExtractionPreset.JOB: ("jobposting",),
     ExtractionPreset.ARTICLE: (
         "article",
@@ -307,30 +307,119 @@ def _extract_first_dict(value: Any) -> dict[str, Any] | None:
     return None
 
 
+def _is_instock_availability(value: Any) -> bool:
+    return isinstance(value, str) and "instock" in value.lower()
+
+
+def _offer_has_price(offer: Mapping[str, Any]) -> bool:
+    return offer.get("price") is not None or offer.get("lowPrice") is not None
+
+
+def _select_best_offer(raw_offers: Any) -> dict[str, Any] | None:
+    """Pick the best Offer/AggregateOffer dict, preferring in-stock priced offers."""
+    if isinstance(raw_offers, dict):
+        return raw_offers
+    if not isinstance(raw_offers, list):
+        return None
+    offer_dicts = [entry for entry in raw_offers if isinstance(entry, dict)]
+    if not offer_dicts:
+        return None
+    for offer in offer_dicts:
+        if _is_instock_availability(offer.get("availability")) and _offer_has_price(offer):
+            return offer
+    for offer in offer_dicts:
+        if _is_instock_availability(offer.get("availability")):
+            return offer
+    for offer in offer_dicts:
+        if _offer_has_price(offer):
+            return offer
+    return offer_dicts[0]
+
+
+def _variant_is_instock(variant: Mapping[str, Any]) -> bool:
+    if _is_instock_availability(variant.get("availability")):
+        return True
+    raw_offers = variant.get("offers")
+    if isinstance(raw_offers, dict):
+        return _is_instock_availability(raw_offers.get("availability"))
+    if isinstance(raw_offers, list):
+        return any(
+            isinstance(offer, dict) and _is_instock_availability(offer.get("availability"))
+            for offer in raw_offers
+        )
+    return False
+
+
+def _is_missing_field(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (list, dict)):
+        return len(value) == 0
+    return False
+
+
+def _unwrap_product_group(node: dict[str, Any]) -> dict[str, Any]:
+    """Build 1 Product-compatible dict from a Schema.org ProductGroup + hasVariant list."""
+    raw_variants = node.get("hasVariant")
+    if not isinstance(raw_variants, list):
+        return dict(node)
+    variants = [entry for entry in raw_variants if isinstance(entry, dict)]
+    if not variants:
+        return dict(node)
+
+    representative = next(
+        (variant for variant in variants if _variant_is_instock(variant)),
+        variants[0],
+    )
+    merged: dict[str, Any] = dict(node)
+    for key in ("offers", "sku", "mpn", "gtin", "gtin13", "gtin14", "gtin8", "image", "url"):
+        if _is_missing_field(merged.get(key)) and not _is_missing_field(representative.get(key)):
+            merged[key] = representative[key]
+    if _is_missing_field(merged.get("name")) and not _is_missing_field(representative.get("name")):
+        merged["name"] = representative["name"]
+    return merged
+
+
 def _flatten_jsonld_entity(node: dict[str, Any]) -> dict[str, Any]:
     """Non-destructively attach common Schema.org convenience keys while preserving nested data."""
-    entity: dict[str, Any] = dict(node)
+    norm_types = {norm for _, norm in _extract_raw_and_norm_types(node.get("@type"))}
+    base = _unwrap_product_group(node) if "productgroup" in norm_types else node
+    entity: dict[str, Any] = dict(base)
 
-    offer = _extract_first_dict(node.get("offers"))
+    offer = _select_best_offer(base.get("offers"))
     if offer is not None:
-        if "price" not in entity:
+        if "price" not in entity or entity["price"] is None:
             raw_price = offer.get("price")
             if raw_price is None:
                 raw_price = offer.get("lowPrice")
             if raw_price is not None:
                 entity["price"] = raw_price
-        if "currency" not in entity and offer.get("priceCurrency") is not None:
-            entity["currency"] = offer["priceCurrency"]
+        if offer.get("priceCurrency") is not None:
+            if "currency" not in entity:
+                entity["currency"] = offer["priceCurrency"]
+            if "priceCurrency" not in entity:
+                entity["priceCurrency"] = offer["priceCurrency"]
         if "availability" not in entity:
             avail = _strip_schema_org_uri(offer.get("availability"))
             if avail is not None:
                 entity["availability"] = avail
 
-    org = _extract_first_dict(node.get("hiringOrganization"))
+    brand_obj = _extract_first_dict(base.get("brand"))
+    if (
+        brand_obj is not None
+        and "brand_name" not in entity
+        and isinstance(brand_obj.get("name"), str)
+        and brand_obj["name"].strip()
+    ):
+        entity["brand_name"] = brand_obj["name"].strip()
+
+    org = _extract_first_dict(base.get("hiringOrganization"))
     if org is not None and "company" not in entity and isinstance(org.get("name"), str):
         entity["company"] = org["name"]
 
-    job_loc = _extract_first_dict(node.get("jobLocation"))
+    job_loc = _extract_first_dict(base.get("jobLocation"))
     if job_loc is not None and "location" not in entity:
         addr = _extract_first_dict(job_loc.get("address"))
         if addr is not None:
@@ -344,7 +433,7 @@ def _flatten_jsonld_entity(node: dict[str, Any]) -> dict[str, Any]:
         elif isinstance(job_loc.get("name"), str) and job_loc["name"].strip():
             entity["location"] = job_loc["name"].strip()
 
-    base_salary = _extract_first_dict(node.get("baseSalary"))
+    base_salary = _extract_first_dict(base.get("baseSalary"))
     if base_salary is not None and "salary" not in entity:
         currency = str(base_salary.get("currency") or "").strip()
         val_obj = _extract_first_dict(base_salary.get("value"))
@@ -356,7 +445,7 @@ def _flatten_jsonld_entity(node: dict[str, Any]) -> dict[str, Any]:
                     f"{currency} {val_obj['minValue']}-{val_obj['maxValue']}".strip()
                 )
 
-    agg_rating = _extract_first_dict(node.get("aggregateRating"))
+    agg_rating = _extract_first_dict(base.get("aggregateRating"))
     if (
         agg_rating is not None
         and "rating" not in entity
@@ -364,8 +453,8 @@ def _flatten_jsonld_entity(node: dict[str, Any]) -> dict[str, Any]:
     ):
         entity["rating"] = agg_rating["ratingValue"]
 
-    if "image_url" not in entity and "image" in node:
-        raw_img = node["image"]
+    if "image_url" not in entity and "image" in base:
+        raw_img = base["image"]
         if isinstance(raw_img, str) and raw_img.strip():
             entity["image_url"] = raw_img.strip()
         elif isinstance(raw_img, dict) and isinstance(raw_img.get("url"), str):
@@ -466,7 +555,8 @@ def _walk_jsonld_entities(
         )
 
     if requested_types:
-        if norm_types & requested_types:
+        effective_types = norm_types | ({"product"} if "productgroup" in norm_types else set())
+        if effective_types & requested_types:
             out.append(_flatten_jsonld_entity(node))
         return
 
@@ -652,6 +742,20 @@ def serialize_embedded_state_selector_yaml(spec: SelectorConfig) -> str:
     if spec.pagination.next_selector is not None:
         lines.append(f"  next_selector: {json.dumps(spec.pagination.next_selector)}")
 
+    if spec.detail_page is not None:
+        dp = spec.detail_page
+        lines.extend(
+            [
+                "detail_page:",
+                f"  link_selector: {json.dumps(dp.link_selector)}",
+                f"  max_detail_pages: {dp.max_detail_pages}",
+                f"  same_origin_only: {'true' if dp.same_origin_only else 'false'}",
+                f"  skip_known_urls: {'true' if dp.skip_known_urls else 'false'}",
+            ]
+        )
+        if dp.url_pattern is not None:
+            lines.append(f"  url_pattern: {json.dumps(dp.url_pattern)}")
+
     def _emit_field_map(header: str, mapping: Mapping[str, FieldSelector]) -> None:
         if not mapping:
             return
@@ -733,6 +837,7 @@ def _draft_jsonld_selector(
         (
             "json:$.sku",
             "json:$.productID",
+            "json:$.productGroupID",
             "json:$.identifier.value",
             "json:$.identifier",
             "json:$.id",
@@ -811,16 +916,28 @@ def _draft_jsonld_selector(
     extra_candidates: tuple[tuple[str, tuple[str, ...], Any], ...] = (
         (
             "price",
-            ("json:$.offers.price", "json:$.offers[0].price", "json:$.price"),
+            (
+                "json:$.price",
+                "json:$.offers.price",
+                "json:$.offers.lowPrice",
+                "json:$.offers[0].price",
+                "json:$.offers[0].lowPrice",
+            ),
             _has_price_value,
         ),
         (
             "currency",
-            ("json:$.offers.priceCurrency", "json:$.offers[0].priceCurrency", "json:$.currency"),
+            (
+                "json:$.currency",
+                "json:$.priceCurrency",
+                "json:$.offers.priceCurrency",
+                "json:$.offers[0].priceCurrency",
+            ),
             _has_non_blank_str,
         ),
         ("availability", ("json:$.availability", "json:$.offers.availability"), _has_non_blank_str),
         ("sku", ("json:$.sku",), _has_non_blank_str),
+        ("brand", ("json:$.brand.name", "json:$.brand_name", "json:$.brand"), _has_non_blank_str),
         ("image_url", ("json:$.image_url", "json:$.image"), _has_url_value),
         ("company", ("json:$.hiringOrganization.name", "json:$.company"), _has_non_blank_str),
         ("location", ("json:$.location",), _has_non_blank_str),
@@ -906,7 +1023,9 @@ def _infer_effective_schema(
         return requested_preset, tuple(requested_fields)
 
     norm_types = {t.lower() for t in schema_types}
-    if "product" in norm_types or ("title" in fields and "price" in extra_fields):
+    if (norm_types & {"product", "productgroup"}) or (
+        "title" in fields and "price" in extra_fields
+    ):
         return ExtractionPreset.PRODUCT, ()
     if "jobposting" in norm_types or ("title" in fields and "company" in extra_fields):
         return ExtractionPreset.JOB, ()
@@ -1104,7 +1223,14 @@ def _group_jsonld_entities(
         key=lambda k: (-len(by_type[k][1]), k),
     )
     ordered_keys.extend(remaining)
-    return [((by_type[k][0],), by_type[k][1]) for k in ordered_keys]
+    result: list[tuple[tuple[str, ...], list[dict[str, Any]]]] = []
+    for key in ordered_keys:
+        display_name, group = by_type[key]
+        schema_tuple: tuple[str, ...] = (
+            ("ProductGroup", "Product") if key == "productgroup" else (display_name,)
+        )
+        result.append((schema_tuple, group))
+    return result
 
 
 def discover_embedded_state_with_schema(

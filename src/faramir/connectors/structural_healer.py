@@ -21,7 +21,7 @@ from faramir.connectors.static_html.detail_crawler import strip_fragment
 from faramir.connectors.static_html.detail_link_heuristics import find_candidate_detail_urls
 from faramir.connectors.static_html.embedded_state import discover_embedded_state_candidate
 from faramir.connectors.static_html.parser import extract_detail_urls
-from faramir.domain.enums import ConnectorType
+from faramir.domain.enums import ConnectorTier, ConnectorType, ParserEngine
 from faramir.domain.field_coercion import coerce_extracted_field, parse_datetime_utc
 from faramir.domain.healing import QuarantinedBatch, StructuralCandidate
 from faramir.domain.models import (
@@ -39,7 +39,7 @@ from faramir.domain.schemas import (
     resolve_extraction_schema,
 )
 from faramir.domain.selector_hygiene import assess_selector_hygiene
-from faramir.domain.selectors import FieldSelector, SelectorConfig
+from faramir.domain.selectors import DetailPageSpec, FieldSelector, SelectorConfig
 
 _VERSION_HASH_SUFFIX_RE = re.compile(r"\+[0-9a-fA-F]{8}$")
 _SAFE_CSS_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
@@ -47,7 +47,16 @@ _SAFE_JSON_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _CURRENCY_RE = re.compile(r"(?:[$€£¥₹]|USD|EUR|GBP|CAD|AUD)\s*\d|\d[\d,.]*\s*(?:USD|EUR|GBP)")
 _WHITESPACE_RE = re.compile(r"\s+")
 
-_CHROME_TAGS = frozenset({"nav", "header", "footer", "aside", "script", "style", "noscript", "svg"})
+_CHROME_TAGS = frozenset(
+    {"nav", "header", "footer", "aside", "form", "script", "style", "noscript", "svg"}
+)
+_UTILITY_CLASS_RE = re.compile(
+    r"^(?:col|row|g|gx|gy|gap|p|pt|pb|pl|pr|px|py|m|mt|mb|ml|mr|mx|my|d|w|h|min-w|max-w|"
+    r"flex|grid|items|justify|self|text|font|leading|tracking|bg|border|rounded|shadow|"
+    r"overflow|position|relative|absolute|fixed|sticky|z|opacity|cursor|sr-only|"
+    r"lh|color-fg|color-bg|f\d|float)(?:-|$)",
+    re.IGNORECASE,
+)
 _CHROME_ROLES = frozenset({"navigation", "banner", "contentinfo"})
 _CONTAINER_TAGS = frozenset({"article", "li", "tr", "div", "section"})
 _HEADING_TAGS = ("h1", "h2", "h3", "h4")
@@ -132,8 +141,15 @@ def _clean_semantic_classes(raw_class: str | None) -> tuple[str, ...]:
 def _preferred_class(classes: Sequence[str]) -> str | None:
     if not classes:
         return None
-    non_generic = [c for c in classes if c.lower() not in _GENERIC_CLASS_TOKENS]
-    pool = non_generic or list(classes)
+    non_generic = [
+        c
+        for c in classes
+        if c.lower() not in _GENERIC_CLASS_TOKENS and _UTILITY_CLASS_RE.match(c) is None
+    ]
+    if non_generic:
+        return non_generic[0]
+    fallback = [c for c in classes if c.lower() not in _GENERIC_CLASS_TOKENS]
+    pool = fallback or list(classes)
     return pool[0]
 
 
@@ -511,12 +527,87 @@ def _derive_link_selectors_for_anchor(link: Selector) -> list[str]:
             if idx == 1 and ancestors[0][0] in _HEADING_TAGS:
                 selectors.append(f"css:{tag}.{cls} {ancestors[0][0]} a::attr(href)")
             selectors.append(f"css:{tag}.{cls} a::attr(href)")
-        elif tag in {"article", "li", "tr", "h1", "h2", "h3", "h4"}:
+        elif tag in {"article", "li", "tr", "h1", "h2", "h3", "h4", "main"}:
             if best_a_cls is not None:
                 selectors.append(f"css:{tag} a.{best_a_cls}::attr(href)")
             else:
                 selectors.append(f"css:{tag} a::attr(href)")
     return selectors
+
+
+def synthesize_detail_link_selectors(
+    listing_doc: RawDocument,
+    *,
+    anchor_urls: Sequence[str] = (),
+    detail_page_template: DetailPageSpec | None = None,
+    max_candidates: int = _MAX_CANDIDATES_PER_STRATEGY,
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Synthesize ranked non-fragile detail_page.link_selector candidates for a listing doc."""
+    if not listing_doc.body.strip():
+        return []
+    heuristic_urls = find_candidate_detail_urls(listing_doc, max_candidates=25)
+    if not heuristic_urls:
+        return []
+    target_set = set(heuristic_urls)
+
+    try:
+        root = Selector(text=listing_doc.body)
+    except Exception:
+        return []
+
+    selector_hits: dict[str, int] = defaultdict(int)
+    for link in root.css("a[href]")[:1_500]:
+        if _is_in_chrome(link):
+            continue
+        href = (link.attrib.get("href") or "").strip()
+        if not href:
+            continue
+        resolved = strip_fragment(urljoin(listing_doc.url, href))
+        if resolved not in target_set:
+            continue
+        for cand_sel in dict.fromkeys(_derive_link_selectors_for_anchor(link)):
+            if assess_selector_hygiene(cand_sel, role="detail_link").is_fragile:
+                continue
+            selector_hits[cand_sel] += 1
+
+    if not selector_hits:
+        return []
+
+    anchor_prefixes = _anchor_url_prefixes(anchor_urls)
+    base_dp = detail_page_template or DetailPageSpec(
+        link_selector="css:a::attr(href)",
+        max_detail_pages=20,
+        same_origin_only=True,
+        skip_known_urls=True,
+    )
+    scored: list[tuple[float, str, tuple[str, ...]]] = []
+
+    for cand_sel in sorted(selector_hits, key=lambda s: (-selector_hits[s], len(s))):
+        cand_dp = base_dp.model_copy(update={"link_selector": cand_sel})
+        probe_spec = SelectorConfig(
+            version="1.0.0",
+            connector_type=ConnectorType.STATIC_HTML,
+            tier=ConnectorTier.STATIC_HTML,
+            engine=ParserEngine.PARSEL_HTML,
+            item_selector="css:body",
+            detail_page=cand_dp,
+        )
+        extracted = extract_detail_urls(listing_doc, probe_spec)
+        if not extracted:
+            continue
+        extracted_set = set(extracted)
+        overlap = len(extracted_set & target_set)
+        if overlap == 0:
+            continue
+        recall = overlap / len(target_set)
+        precision = overlap / len(extracted_set)
+        anchor_bonus = 0.25 * _anchor_url_overlap(extracted, anchor_urls, anchor_prefixes)
+        simplicity = max(0.0, 0.1 - len(cand_sel) * 0.001)
+        score = recall * 2.0 + precision * 2.5 + anchor_bonus + simplicity
+        scored.append((score, cand_sel, extracted))
+
+    scored.sort(key=lambda row: (-row[0], len(row[1]), row[1]))
+    return [(sel, urls) for _, sel, urls in scored[:max_candidates]]
 
 
 def _synthesize_detail_link_repair(
@@ -537,66 +628,29 @@ def _synthesize_detail_link_repair(
         crawl_stage="listing_no_links",
         rendered_by_browser=batch.rendered_by_browser,
     )
-    heuristic_urls = find_candidate_detail_urls(doc, max_candidates=25)
-    if not heuristic_urls:
+    ranked = synthesize_detail_link_selectors(
+        doc,
+        anchor_urls=anchor_urls,
+        detail_page_template=current_spec.detail_page,
+        max_candidates=_MAX_CANDIDATES_PER_STRATEGY,
+    )
+    if not ranked:
         return []
-    target_set = set(heuristic_urls)
-
-    try:
-        root = Selector(text=batch.raw_payload)
-    except Exception:
-        return []
-
-    selector_hits: dict[str, int] = defaultdict(int)
-    for link in root.css("a[href]")[:1_500]:
-        if _is_in_chrome(link):
-            continue
-        href = (link.attrib.get("href") or "").strip()
-        if not href:
-            continue
-        resolved = strip_fragment(urljoin(doc_url, href))
-        if resolved not in target_set:
-            continue
-        for cand_sel in dict.fromkeys(_derive_link_selectors_for_anchor(link)):
-            if assess_selector_hygiene(cand_sel, role="detail_link").is_fragile:
-                continue
-            selector_hits[cand_sel] += 1
-
-    if not selector_hits:
-        return []
-
-    anchor_prefixes = _anchor_url_prefixes(anchor_urls)
     bumped = _bump_version(current_spec.version)
-    scored: list[tuple[float, str, SelectorConfig, int]] = []
-
-    for cand_sel in sorted(selector_hits, key=lambda s: (-selector_hits[s], len(s))):
+    candidates: list[StructuralCandidate] = []
+    for cand_sel, extracted in ranked:
         cand_dp = current_spec.detail_page.model_copy(update={"link_selector": cand_sel})
         cand_spec = current_spec.model_copy(
             update={"version": bumped, "detail_page": cand_dp}
         )
-        extracted = extract_detail_urls(doc, cand_spec)
-        if not extracted:
-            continue
-        extracted_set = set(extracted)
-        overlap = len(extracted_set & target_set)
-        if overlap == 0:
-            continue
-        recall = overlap / len(target_set)
-        precision = overlap / len(extracted_set)
-        anchor_bonus = 0.25 * _anchor_url_overlap(extracted, anchor_urls, anchor_prefixes)
-        simplicity = max(0.0, 0.1 - len(cand_sel) * 0.001)
-        score = recall * 2.0 + precision * 2.5 + anchor_bonus + simplicity
-        scored.append((score, cand_sel, cand_spec, len(extracted)))
-
-    scored.sort(key=lambda row: (-row[0], len(row[1]), row[1]))
-    return [
-        StructuralCandidate(
-            spec_yaml=serialize_selector_yaml(spec),
-            strategy="detail_link_repair",
-            notes=(f"repaired detail_page.link_selector={sel} ({count} URLs)",),
+        candidates.append(
+            StructuralCandidate(
+                spec_yaml=serialize_selector_yaml(cand_spec),
+                strategy="detail_link_repair",
+                notes=(f"repaired detail_page.link_selector={cand_sel} ({len(extracted)} URLs)",),
+            )
         )
-        for _, sel, spec, count in scored[:_MAX_CANDIDATES_PER_STRATEGY]
-    ]
+    return candidates
 
 
 def _relative_css_for_element(
@@ -648,7 +702,7 @@ def _pick_best_link_selector(
     anchor_prefixes: set[tuple[str, str]],
 ) -> tuple[str | None, str | None]:
     """Return (link_css, title_attr_or_text_expr) for the primary content link inside items."""
-    candidates: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    candidates: dict[str, list[tuple[str, str, str, bool]]] = defaultdict(list)
     for item in sample_nodes:
         seen_in_item: set[str] = set()
         for link in item.css("a[href]"):
@@ -665,8 +719,9 @@ def _pick_best_link_selector(
             except ValueError:
                 continue
             text = _node_direct_text(link)
+            direct_only = _collapse_ws(" ".join(link.xpath("./text()").getall()))
             title_attr = _collapse_ws(link.attrib.get("title") or "")
-            candidates[rel_css].append((resolved, text, title_attr))
+            candidates[rel_css].append((resolved, text, title_attr, bool(direct_only)))
 
     if not candidates:
         return None, None
@@ -698,11 +753,14 @@ def _pick_best_link_selector(
             best_score = score
             best_css = rel_css
             # Prefer ::attr(title) if majority carry a longer descriptive title attribute
-            title_attr_hits = sum(1 for _, txt, tattr in rows if len(tattr) > len(txt))
+            title_attr_hits = sum(1 for _, txt, tattr, _ in rows if len(tattr) > len(txt))
+            direct_hits = sum(1 for _, _, _, has_direct in rows if has_direct)
             if title_attr_hits * 2 >= len(rows):
                 best_title_expr = f"css:{rel_css}::attr(title)"
-            else:
+            elif direct_hits * 2 >= len(rows):
                 best_title_expr = f"css:{rel_css}::text"
+            else:
+                best_title_expr = f"css:{rel_css} ::text"
 
     return best_css, best_title_expr
 
@@ -715,6 +773,9 @@ def _collect_text_candidates(
     for item in sample_nodes:
         seen_in_item: set[str] = set()
         for el in item.css("h1, h2, h3, h4, p, span, div, time, dd, td, a, strong, em, small"):
+            direct_text = _collapse_ws(" ".join(el.xpath("./text()").getall()))
+            if not direct_text:
+                continue
             text = _node_direct_text(el)
             if not text or len(text) > 2000:
                 continue
@@ -1038,6 +1099,7 @@ def _build_dom_candidate(
     anchor_titles: Sequence[str],
     anchor_urls: Sequence[str],
     anchor_prefixes: set[tuple[str, str]],
+    bump_version: bool = True,
 ) -> tuple[float, SelectorConfig] | None:
     sample_nodes = nodes[:15]
     sample_len = len(sample_nodes)
@@ -1088,29 +1150,7 @@ def _build_dom_candidate(
         date_css = date_sel.expr[0].removeprefix("css:").split("::", 1)[0]
         used_css.add(date_css)
 
-    body_sel = _pick_body_selector(text_cands, used_css=used_css, sample_len=sample_len)
-    if body_sel is not None:
-        fields["body"] = body_sel
-        used_css.add(body_sel.expr[0].removeprefix("css:").split("::", 1)[0])
-    elif (
-        source.preset == ExtractionPreset.MENTION or "body" in current_spec.fields
-    ) and title_sel is not None:
-        fields["body"] = title_sel
-
-    if "author_handle" in current_spec.fields or "author" in schema_by_name:
-        auth_sel = _pick_hinted_extra_selector(
-            "author_handle",
-            ExtractionFieldType.STRING,
-            sample_nodes,
-            text_cands,
-            used_css=used_css,
-            sample_len=sample_len,
-        )
-        if auth_sel is not None:
-            fields["author_handle"] = auth_sel
-            used_css.add(auth_sel.expr[0].removeprefix("css:").split("::", 1)[0])
-
-    # Extract preset and custom extra_fields
+    # Extract preset and custom extra_fields before body so body never steals hinted fields
     extra_targets: list[tuple[str, ExtractionFieldType]] = []
     seen_extras: set[str] = set()
     for spec in schema.fields:
@@ -1134,6 +1174,28 @@ def _build_dom_candidate(
         if sel is not None:
             extra_fields[extra_name] = sel
             used_css.add(sel.expr[0].removeprefix("css:").split("::", 1)[0])
+
+    body_sel = _pick_body_selector(text_cands, used_css=used_css, sample_len=sample_len)
+    if body_sel is not None:
+        fields["body"] = body_sel
+        used_css.add(body_sel.expr[0].removeprefix("css:").split("::", 1)[0])
+    elif (
+        source.preset == ExtractionPreset.MENTION or "body" in current_spec.fields
+    ) and title_sel is not None:
+        fields["body"] = title_sel
+
+    if "author_handle" in current_spec.fields or "author" in schema_by_name:
+        auth_sel = _pick_hinted_extra_selector(
+            "author_handle",
+            ExtractionFieldType.STRING,
+            sample_nodes,
+            text_cands,
+            used_css=used_css,
+            sample_len=sample_len,
+        )
+        if auth_sel is not None:
+            fields["author_handle"] = auth_sel
+            used_css.add(auth_sel.expr[0].removeprefix("css:").split("::", 1)[0])
 
     if not fields and not extra_fields:
         return None
@@ -1175,7 +1237,7 @@ def _build_dom_candidate(
     score += 30.0 * _anchor_url_overlap(extracted_urls, anchor_urls, anchor_prefixes)
 
     candidate_spec = SelectorConfig(
-        version=_bump_version(current_spec.version),
+        version=_bump_version(current_spec.version) if bump_version else current_spec.version,
         connector_type=current_spec.connector_type,
         tier=current_spec.tier,
         engine=current_spec.engine,
@@ -1190,23 +1252,26 @@ def _build_dom_candidate(
     return score, candidate_spec
 
 
-def _synthesize_dom_repeating(
+def synthesize_repeating_dom_candidates(
+    html: str,
     *,
-    batch: QuarantinedBatch,
     source: SourceConfig,
-    current_spec: SelectorConfig,
+    base_spec: SelectorConfig,
     doc_url: str,
-    anchor_titles: Sequence[str],
-    anchor_urls: Sequence[str],
-) -> list[StructuralCandidate]:
-    if not batch.raw_payload:
+    anchor_titles: Sequence[str] = (),
+    anchor_urls: Sequence[str] = (),
+    allow_single: bool = False,
+    max_candidates: int = _MAX_CANDIDATES_PER_STRATEGY,
+    bump_version: bool = True,
+) -> list[tuple[float, str, SelectorConfig]]:
+    """Synthesize ranked repeating-DOM SelectorConfigs deterministically ($0 LLM)."""
+    if not html or not html.strip():
         return []
     try:
-        root = Selector(text=batch.raw_payload)
+        root = Selector(text=html)
     except Exception:
         return []
 
-    allow_single = batch.crawl_stage == "detail" or current_spec.detail_page is not None
     groups = _discover_repeating_groups(root, allow_single=allow_single)
     if not groups:
         return []
@@ -1222,24 +1287,51 @@ def _synthesize_dom_repeating(
             nodes=nodes,
             source=source,
             schema=schema,
-            current_spec=current_spec,
+            current_spec=base_spec,
             doc_url=doc_url,
             anchor_titles=anchor_titles,
             anchor_urls=anchor_urls,
             anchor_prefixes=anchor_prefixes,
+            bump_version=bump_version,
         )
         if built is not None:
             score, cand_spec = built
             scored.append((score, item_selector, cand_spec))
 
     scored.sort(key=lambda row: (-row[0], row[1]))
+    return scored[:max_candidates]
+
+
+def _synthesize_dom_repeating(
+    *,
+    batch: QuarantinedBatch,
+    source: SourceConfig,
+    current_spec: SelectorConfig,
+    doc_url: str,
+    anchor_titles: Sequence[str],
+    anchor_urls: Sequence[str],
+) -> list[StructuralCandidate]:
+    if not batch.raw_payload:
+        return []
+    allow_single = batch.crawl_stage == "detail" or current_spec.detail_page is not None
+    scored = synthesize_repeating_dom_candidates(
+        batch.raw_payload,
+        source=source,
+        base_spec=current_spec,
+        doc_url=doc_url,
+        anchor_titles=anchor_titles,
+        anchor_urls=anchor_urls,
+        allow_single=allow_single,
+        max_candidates=_MAX_CANDIDATES_PER_STRATEGY,
+        bump_version=True,
+    )
     return [
         StructuralCandidate(
             spec_yaml=serialize_selector_yaml(spec),
             strategy="dom_repeating_container",
             notes=(f"synthesized item_selector={item_sel} (score={score:.1f})",),
         )
-        for score, item_sel, spec in scored[:_MAX_CANDIDATES_PER_STRATEGY]
+        for score, item_sel, spec in scored
     ]
 
 
