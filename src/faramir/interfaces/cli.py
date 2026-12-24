@@ -26,7 +26,7 @@ from faramir.domain.compile import (
     CompileRecipe,
     CompileSortOrder,
 )
-from faramir.domain.enums import ConnectorType, QuarantineStatus, RunStatus
+from faramir.domain.enums import AutoHealMode, ConnectorType, QuarantineStatus, RunStatus
 from faramir.domain.exceptions import (
     FetchError,
     NeedsPaidApiError,
@@ -95,6 +95,7 @@ from faramir.interfaces.bootstrap import (
     resolve_default_fixtures_dir,
     resolve_default_migrations_dir,
     resolve_source_contract,
+    rollback_source_selector,
     run_configured_sources,
     seed_source_selectors,
     write_config_safely,
@@ -610,8 +611,23 @@ def add(
             help="Draft 2-level listing-to-detail selectors from a sample detail page.",
         ),
     ] = False,
+    auto_heal: Annotated[
+        str,
+        typer.Option(
+            "--auto-heal",
+            help="Per-source inline auto-heal mode on quarantine (off, deterministic, full).",
+        ),
+    ] = AutoHealMode.OFF.value,
 ) -> None:
     """Auto-detect a public source URL, preview 3 rows, and append it to config.yaml."""
+    try:
+        parsed_auto_heal = AutoHealMode(auto_heal.strip().lower())
+    except ValueError as exc:
+        valid = ", ".join(m.value for m in AutoHealMode)
+        raise typer.BadParameter(
+            f"Invalid --auto-heal {auto_heal!r}. Expected one of: {valid}."
+        ) from exc
+
     resolved_config = resolve_config_path(config)
     if not resolved_config.is_file():
         typer.echo(
@@ -736,6 +752,7 @@ def add(
             preset=effective_preset,
             fields=effective_fields,
             allow_browser_fallback=effective_allow_browser,
+            auto_heal=parsed_auto_heal,
             selector_path=(
                 f"selectors/{preview.source_id}.yaml"
                 if selector_yaml_to_save is not None
@@ -1115,6 +1132,30 @@ def run(
 
     render_runs_summary(runs, rich_enabled=rich_enabled)
 
+    for scrape_run in runs:
+        ah_mode = scrape_run.run_meta.get("auto_heal_mode")
+        if not ah_mode:
+            continue
+        ah_status = str(scrape_run.run_meta.get("auto_heal_status") or "unknown")
+        ah_activated = bool(scrape_run.run_meta.get("auto_heal_activated", False))
+        ah_replayed = bool(scrape_run.run_meta.get("auto_heal_replayed", False))
+        ah_replay_status = scrape_run.run_meta.get("auto_heal_replay_status")
+        ah_recovered = scrape_run.run_meta.get("auto_heal_items_recovered", 0)
+        if ah_activated and ah_replayed:
+            typer.echo(
+                f"  auto-heal ({scrape_run.source_id}, mode={ah_mode}): "
+                f"{ah_status} -> recovered {ah_recovered} item(s)"
+            )
+        elif ah_activated and ah_replay_status == "listing_stage_requires_live_crawl":
+            typer.echo(
+                f"  auto-heal ({scrape_run.source_id}, mode={ah_mode}): "
+                f"{ah_status} -> listing links verified (live crawl required)"
+            )
+        else:
+            typer.echo(
+                f"  auto-heal ({scrape_run.source_id}, mode={ah_mode}): {ah_status}"
+            )
+
     if any(scrape_run.status in _FAILED_RUN_STATUSES for scrape_run in runs):
         raise typer.Exit(code=1)
 
@@ -1221,11 +1262,39 @@ def heal(
         bool,
         typer.Option("--allow-truncated", help="Allow replaying truncated raw payloads."),
     ] = False,
+    rollback: Annotated[
+        bool,
+        typer.Option(
+            "--rollback",
+            help="Revert the active selector for --source back to its prior version.",
+        ),
+    ] = False,
 ) -> None:
     """Run bounded self-healing on pending quarantined batches (memory first, optional LLM)."""
     resolved_config = resolve_config_path(config)
     config_dir = resolved_config.resolve().parent
     app_config = _load_config_or_exit(resolved_config)
+
+    if rollback:
+        if not source:
+            typer.echo("--rollback requires --source <source_id>.", err=True)
+            raise typer.Exit(code=1)
+        try:
+            with build_db_container(app_config) as db:
+                result = rollback_source_selector(db.selector_repo, source)
+        except ValueError as exc:
+            typer.echo(f"Rollback failed: {_sanitize_error(exc)}", err=True)
+            raise typer.Exit(code=1) from exc
+        except Exception as exc:
+            typer.echo(f"Rollback failed: {_sanitize_error(exc)}", err=True)
+            raise typer.Exit(code=1) from exc
+        typer.echo(
+            f"Rolled back selector for '{result.source_id}': "
+            f"{result.previous_version} ({result.previous_origin.value}) -> "
+            f"{result.restored_version} ({result.restored_origin.value})"
+        )
+        return
+
     fixtures_root = fixtures_dir if fixtures_dir is not None else resolve_default_fixtures_dir()
 
     if use_llm:

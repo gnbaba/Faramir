@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ import re
 import secrets
 import sys
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -25,7 +27,7 @@ from faramir import __version__
 from faramir.domain.cancellation import CancellationToken
 from faramir.domain.changes import ChangeEvent, ChangeEventType
 from faramir.domain.compile import CompileFilter, CompileFormat, CompileRecipe
-from faramir.domain.enums import QuarantineStatus, RunStatus
+from faramir.domain.enums import AutoHealMode, QuarantineStatus, RunStatus
 from faramir.domain.exceptions import (
     BrowserUnavailableError,
     FetchError,
@@ -219,7 +221,7 @@ def _serialize_sample_mention(mention: RawMention) -> dict[str, Any]:
 
 
 def _serialize_scrape_run_summary(run: ScrapeRun) -> dict[str, Any]:
-    return {
+    summary: dict[str, Any] = {
         "run_id": str(run.run_id),
         "source_id": run.source_id,
         "status": run.status.value,
@@ -235,6 +237,12 @@ def _serialize_scrape_run_summary(run: ScrapeRun) -> dict[str, Any]:
         "changes_removed": run.run_meta.get("changes_removed", 0),
         "removal_check_skipped_reason": run.run_meta.get("removal_check_skipped_reason"),
     }
+    if run.run_meta.get("auto_heal_mode") is not None:
+        summary["auto_heal_mode"] = run.run_meta.get("auto_heal_mode")
+        summary["auto_heal_status"] = run.run_meta.get("auto_heal_status")
+        summary["auto_heal_activated"] = bool(run.run_meta.get("auto_heal_activated", False))
+        summary["auto_heal_items_recovered"] = run.run_meta.get("auto_heal_items_recovered", 0)
+    return summary
 
 
 def _build_adhoc_recipe_name(source_id: str, fmt: CompileFormat) -> str:
@@ -612,6 +620,7 @@ class FaramirMcpService:
         preset: str = "mention",
         crawl_details: bool = False,
         keywords: list[str] | None = None,
+        auto_heal: str = "off",
         timeout_seconds: int = 30,
     ) -> dict[str, Any]:
         """Probe a public URL offline of LLM/browser and issue a single-use proposal token."""
@@ -627,6 +636,12 @@ class FaramirMcpService:
         except ValueError as exc:
             valid = ", ".join(member.value for member in ExtractionPreset)
             raise ValueError(f"Invalid preset {preset!r}. Expected one of: {valid}") from exc
+
+        try:
+            parsed_auto_heal = AutoHealMode(auto_heal.strip().lower())
+        except ValueError as exc:
+            valid = ", ".join(member.value for member in AutoHealMode)
+            raise ValueError(f"Invalid auto_heal {auto_heal!r}. Expected one of: {valid}") from exc
 
         clean_source_id: str | None = None
         if source_id is not None:
@@ -696,6 +711,7 @@ class FaramirMcpService:
                 "connector_type": preview.connector_type.value,
                 "base_url": preview.base_url,
                 "preset": preview.preset.value,
+                "auto_heal": parsed_auto_heal.value,
                 "contract_passed": preview.contract_passed,
                 "needs_manual_selectors": preview.needs_manual_selectors,
                 "contract_violations": list(preview.contract_violations),
@@ -714,6 +730,7 @@ class FaramirMcpService:
             keywords=cleaned_keywords,
             preset=parsed_preset,
             allow_browser_fallback=False,
+            auto_heal=parsed_auto_heal,
         )
         proposal_sha = _compute_proposal_sha256(source_cfg, selector_yaml)
         now = self._clock()
@@ -740,6 +757,7 @@ class FaramirMcpService:
             "connector_type": source_cfg.connector_type.value,
             "base_url": source_cfg.base_url,
             "preset": source_cfg.preset.value,
+            "auto_heal": source_cfg.auto_heal.value,
             "selector_path": source_cfg.selector_path,
             "contract_passed": True,
             "needs_manual_selectors": False,
@@ -829,6 +847,7 @@ class FaramirMcpService:
             )
             memory_dir = (config_dir / "memory") if config_dir is not None else None
             token = CancellationToken()
+            deadline_monotonic = time.monotonic() + float(timeout_seconds)
             timer = threading.Timer(float(timeout_seconds), token.cancel)
             timer.daemon = True
             timer.start()
@@ -842,11 +861,16 @@ class FaramirMcpService:
                     memory_dir=memory_dir,
                     config_dir=config_dir,
                 ) as container:
-                    runs = run_configured_sources(
-                        container,
-                        source_id=clean_source_id,
-                        cancel_token=token,
-                    )
+                    run_kwargs: dict[str, Any] = {
+                        "source_id": clean_source_id,
+                        "cancel_token": token,
+                    }
+                    run_sig = inspect.signature(run_configured_sources).parameters
+                    if "deadline_monotonic" in run_sig:
+                        run_kwargs["deadline_monotonic"] = deadline_monotonic
+                    if "environ" in run_sig:
+                        run_kwargs["environ"] = self._effective_environ
+                    runs = run_configured_sources(container, **run_kwargs)
             except Exception as exc:
                 if token.is_cancelled:
                     raise TimeoutError(
@@ -1088,6 +1112,7 @@ def create_mcp_server(
             preset: str = "mention",
             crawl_details: bool = False,
             keywords: list[str] | None = None,
+            auto_heal: str = "off",
             timeout_seconds: int = 30,
         ) -> dict[str, Any]:
             """Probe a public URL (zero LLM, no browser) and return a single-use proposal token."""
@@ -1098,6 +1123,7 @@ def create_mcp_server(
                     preset=preset,
                     crawl_details=crawl_details,
                     keywords=keywords,
+                    auto_heal=auto_heal,
                     timeout_seconds=timeout_seconds,
                 )
             except (

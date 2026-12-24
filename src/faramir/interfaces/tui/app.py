@@ -27,7 +27,7 @@ from textual.widgets import Button, DataTable, Footer, Input, Select, Static
 
 from faramir.domain.cancellation import CancellationToken
 from faramir.domain.compile import CompileFormat, CompileResult
-from faramir.domain.enums import QuarantineStatus
+from faramir.domain.enums import AutoHealMode, QuarantineStatus
 from faramir.domain.exceptions import JobCancelledError
 from faramir.domain.healing import QuarantinedBatch
 from faramir.domain.models import Mention, ScrapeRun, SourceConfig
@@ -54,6 +54,7 @@ from faramir.interfaces.bootstrap import (
     run_configured_sources,
     run_single_source,
     seed_source_selectors,
+    update_source_auto_heal_in_config,
 )
 from faramir.interfaces.tui.commands import FaramirCommandProvider
 from faramir.interfaces.tui.compile_modal import CompileStudioModal
@@ -110,7 +111,7 @@ _PANE_TIPS: dict[PaneName, str] = {
         "or 'Ctrl+P' / '?' for all commands."
     ),
     "sources": (
-        "Tip: Press 'r' to scrape selected source, 'R' for all, "
+        "Tip: Press 'r' to scrape selected source, 'R' for all, 'H' to cycle auto-heal, "
         "'Enter' to filter mentions, 'a' to add, or 'd' to remove."
     ),
     "mentions": (
@@ -410,6 +411,14 @@ def _build_source_inspector(
         ("Keywords:    ", "#6c7086"),
         (keywords, "#cdd6f4"),
         "\n",
+        ("Auto-Heal:   ", "#6c7086"),
+        (
+            source.auto_heal.value,
+            "bold #a6e3a1"
+            if source.auto_heal == AutoHealMode.DETERMINISTIC
+            else ("bold #89b4fa" if source.auto_heal == AutoHealMode.FULL else "#6c7086"),
+        ),
+        "\n",
     ]
     if latest_run is not None:
         parts.extend(
@@ -425,6 +434,16 @@ def _build_source_inspector(
                 "\n",
             ]
         )
+        ah_status = latest_run.run_meta.get("auto_heal_status")
+        if ah_status is not None:
+            recovered = latest_run.run_meta.get("auto_heal_items_recovered", 0)
+            parts.extend(
+                [
+                    ("Last Heal:   ", "#6c7086"),
+                    (f"{ah_status} (recovered={recovered})", "#a6e3a1"),
+                    "\n",
+                ]
+            )
     parts.extend(
         [
             "\n",
@@ -435,6 +454,8 @@ def _build_source_inspector(
             (" Run   ", "#a6adc8"),
             ("[R]", "bold #89b4fa"),
             (" Run All   ", "#a6adc8"),
+            ("[H]", "bold #a6e3a1"),
+            (" Auto-Heal   ", "#a6adc8"),
             ("[Enter]", "bold #89b4fa"),
             (" Filter Mentions   ", "#a6adc8"),
             ("[a]", "bold #a6e3a1"),
@@ -532,6 +553,7 @@ class FaramirTuiApp(App[None]):
         Binding("r", "run_selected", "Run"),
         Binding("R", "run_all", "Run All"),
         Binding("d", "remove_selected", "Remove"),
+        Binding("H", "cycle_auto_heal", "Auto-Heal"),
         Binding("slash", "focus_search", "Search"),
         Binding("c", "clear_filters", "Clear", show=False),
         Binding("C", "compile_studio", "Compile"),
@@ -737,6 +759,8 @@ class FaramirTuiApp(App[None]):
             return self._active_cancel_token is not None
         if action in {"run_selected", "run_all", "remove_selected"}:
             return self._active_pane in {"sources", "status"}
+        if action == "cycle_auto_heal":
+            return self._active_pane == "sources"
         if action in {"focus_search", "export_mentions", "clear_filters"}:
             return self._active_pane == "mentions"
         if action == "heal_selected":
@@ -1631,6 +1655,49 @@ class FaramirTuiApp(App[None]):
                 f"-> {result.output_path}",
             )
 
+    def action_cycle_auto_heal(self) -> None:
+        source_id = self._selected_row_key("#sources-table")
+        if source_id is None:
+            self._notify_safe("No source selected.", severity="warning")
+            return
+        target = next((s for s in self._config.sources if s.source_id == source_id), None)
+        if target is None:
+            self._notify_safe(f"Unknown source: {source_id}", severity="error")
+            return
+        cycle = (AutoHealMode.OFF, AutoHealMode.DETERMINISTIC, AutoHealMode.FULL)
+        next_mode = cycle[(cycle.index(target.auto_heal) + 1) % len(cycle)]
+        self._update_auto_heal_worker(source_id, next_mode)
+
+    @work(thread=True, exclusive=True, group="update-auto-heal")
+    def _update_auto_heal_worker(self, source_id: str, next_mode: AutoHealMode) -> None:
+        try:
+            update_source_auto_heal_in_config(self._config_path, source_id, next_mode)
+        except Exception as exc:
+            self.call_from_thread(
+                self._notify_safe,
+                f"Auto-heal update failed: {type(exc).__name__}: {exc}",
+                severity="error",
+            )
+            return
+        self.call_from_thread(self._after_auto_heal_updated, source_id, next_mode)
+
+    def _after_auto_heal_updated(self, source_id: str, next_mode: AutoHealMode) -> None:
+        try:
+            load_dotenv_if_present(self._config_path)
+            self._config = load_app_config(self._config_path, environ=self._environ)
+        except Exception as exc:
+            self._notify_safe(
+                f"Updated auto_heal for '{source_id}', but reload failed: "
+                f"{type(exc).__name__}: {exc}",
+                severity="warning",
+            )
+            return
+        self._refresh_all_panels()
+        msg = f"Auto-heal for '{source_id}' set to {next_mode.value}"
+        self._append_activity("ok", msg)
+        self.recent_notifications.append(msg)
+        self.notify(msg, markup=False)
+
     def action_run_selected(self) -> None:
         source_id = self._selected_row_key("#sources-table")
         if source_id is None:
@@ -1672,10 +1739,19 @@ class FaramirTuiApp(App[None]):
                 runs: tuple[ScrapeRun, ...]
                 if targets is not None and len(targets) == 1:
                     runs = (
-                        run_single_source(container, targets[0], cancel_token=cancel_token),
+                        run_single_source(
+                            container,
+                            targets[0],
+                            cancel_token=cancel_token,
+                            environ=self._environ,
+                        ),
                     )
                 else:
-                    runs = run_configured_sources(container, cancel_token=cancel_token)
+                    runs = run_configured_sources(
+                        container,
+                        cancel_token=cancel_token,
+                        environ=self._environ,
+                    )
         except JobCancelledError:
             self.call_from_thread(self._on_job_cancelled)
             return
@@ -1695,11 +1771,16 @@ class FaramirTuiApp(App[None]):
         self._refresh_all_panels()
         for run in runs:
             lvl: LogLevel = "ok" if run.status.value == "succeeded" else "warn"
+            ah_suffix = ""
+            if run.run_meta.get("auto_heal_mode"):
+                ah_status = run.run_meta.get("auto_heal_status") or "unknown"
+                ah_rec = run.run_meta.get("auto_heal_items_recovered", 0)
+                ah_suffix = f" auto_heal={ah_status} recovered={ah_rec}"
             self._append_activity(
                 lvl,
                 f"{run.source_id}: status={run.status.value} "
                 f"fetched={run.items_fetched} upserted={run.items_upserted} "
-                f"deduped={run.items_deduped} dropped={run.items_dropped}",
+                f"deduped={run.items_deduped} dropped={run.items_dropped}{ah_suffix}",
             )
         total_upserted = sum(run.items_upserted for run in runs)
         summary = f"Completed {len(runs)} run(s), upserted {total_upserted}"
