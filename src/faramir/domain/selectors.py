@@ -4,6 +4,7 @@ import hashlib
 import re
 from collections.abc import Mapping
 from datetime import datetime
+from enum import StrEnum
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
@@ -35,6 +36,8 @@ _VERSION_HASH_SUFFIX_RE = re.compile(r"\+[0-9a-fA-F]{8}$")
 _SPEC_HASH_RE = re.compile(r"[0-9a-fA-F]{8,}")
 _MAX_URL_PATTERN_LENGTH = 256
 _NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*{][^)]*\)[+*?{]")
+_EMBEDDED_SCRIPT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_EMBEDDED_WINDOW_VAR_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$.]{0,63}$")
 
 
 def validate_prefixed_selector(expression: str) -> str:
@@ -204,6 +207,42 @@ class LoadMoreSpec(BaseModel):
         return self
 
 
+class EmbeddedStateKind(StrEnum):
+    """Supported Tier 0 embedded structured-state extraction sources in HTML."""
+
+    JSON_LD = "json_ld"
+    SCRIPT_ID = "script_id"
+    WINDOW_VAR = "window_var"
+
+
+class EmbeddedStateConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kind: EmbeddedStateKind
+    script_id: str | None = None
+    window_var: str | None = None
+    schema_types: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_embedded_state(self) -> EmbeddedStateConfig:
+        if self.script_id is not None and _EMBEDDED_SCRIPT_ID_RE.fullmatch(self.script_id) is None:
+            raise ValueError(
+                "embedded_state.script_id must match ^[A-Za-z0-9_.-]{1,64}$"
+            )
+        if (
+            self.window_var is not None
+            and _EMBEDDED_WINDOW_VAR_RE.fullmatch(self.window_var) is None
+        ):
+            raise ValueError(
+                "embedded_state.window_var must match ^[A-Za-z_$][A-Za-z0-9_$.]{0,63}$"
+            )
+        if self.kind == EmbeddedStateKind.SCRIPT_ID and not self.script_id:
+            raise ValueError("script_id is required when embedded_state.kind is 'script_id'")
+        if self.kind == EmbeddedStateKind.WINDOW_VAR and not self.window_var:
+            raise ValueError("window_var is required when embedded_state.kind is 'window_var'")
+        return self
+
+
 class SelectorConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -219,6 +258,7 @@ class SelectorConfig(BaseModel):
     detail_page: DetailPageSpec | None = None
     sitemap: SitemapSpec | None = None
     load_more: LoadMoreSpec | None = None
+    embedded_state: EmbeddedStateConfig | None = None
     tier: ConnectorTier = ConnectorTier.API_FEED
 
     @model_validator(mode="after")
@@ -227,6 +267,22 @@ class SelectorConfig(BaseModel):
             raise ValueError("sitemap cannot be combined with detail_page")
         if self.sitemap is not None and self.load_more is not None:
             raise ValueError("sitemap cannot be combined with load_more")
+        if self.embedded_state is not None:
+            if self.item_selector.partition(":")[0] != "json":
+                raise ValueError(
+                    "item_selector must start with 'json:' when embedded_state is configured"
+                )
+            for field_group, mapping in (
+                ("fields", self.fields),
+                ("extra_fields", self.extra_fields),
+            ):
+                for field_name, field_sel in mapping.items():
+                    for expr in field_sel.expr:
+                        if expr.partition(":")[0] != "json":
+                            raise ValueError(
+                                f"{field_group}.{field_name} selector {expr!r} must start with "
+                                "'json:' when embedded_state is configured"
+                            )
         return self
 
 
