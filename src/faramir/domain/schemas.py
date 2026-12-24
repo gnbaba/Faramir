@@ -78,6 +78,7 @@ class ExtractionFieldSpec(BaseModel):
     name: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
     field_type: ExtractionFieldType = ExtractionFieldType.STRING
     required: bool = False
+    max_null_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     description: str = ""
 
 
@@ -167,6 +168,7 @@ PRESET_SCHEMAS: dict[ExtractionPreset, ExtractionSchema] = {
                 name="price",
                 field_type=ExtractionFieldType.PRICE,
                 required=True,
+                max_null_rate=0.25,
                 description="Numeric product price.",
             ),
             ExtractionFieldSpec(

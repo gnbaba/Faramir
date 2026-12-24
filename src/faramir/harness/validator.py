@@ -263,16 +263,21 @@ class DataContractValidator:
         non_null = [v for v in values if not _is_null(v)]
         raw_null_rate = (total - len(non_null)) / total
         null_rate = round(raw_null_rate, 4)
-        if spec.required and raw_null_rate > 0.0:
-            observed = null_rate if null_rate > 0.0 else raw_null_rate
-            msg = f"Field {spec.name!r} null rate {observed:.6f} > 0.0000"
+        allowed_null_rate = (
+            spec.max_null_rate
+            if spec.max_null_rate is not None
+            else (0.0 if spec.required else 1.0)
+        )
+        if raw_null_rate > allowed_null_rate:
+            observed = null_rate if null_rate > allowed_null_rate else raw_null_rate
+            msg = f"Field {spec.name!r} null rate {observed:.6f} > {allowed_null_rate:.4f}"
             violations.append(
                 dc.ContractViolation(
                     rule_name="max_null_rate",
                     field_name=spec.name,
                     message=msg,
                     observed=observed,
-                    expected=0.0,
+                    expected=allowed_null_rate,
                 )
             )
         if not non_null:
