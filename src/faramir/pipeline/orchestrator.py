@@ -18,6 +18,11 @@ from faramir.domain.html_cleaner import (
     detect_js_rendered_shell,
     extract_llm_dom_snippet,
 )
+from faramir.domain.interstitial import (
+    InterstitialDetection,
+    classify_interstitial,
+    format_interstitial_violation,
+)
 from faramir.domain.memory import normalize_domain_key, sanitize_reason_code
 from faramir.domain.schemas import resolve_extraction_schema
 from faramir.domain.selectors import SelectorConfig
@@ -79,7 +84,13 @@ def _derive_drift_reason_code(
     is_js_shell: bool,
     doc: dm.RawDocument | None,
     violations: Sequence[dc.ContractViolation],
+    interstitial: InterstitialDetection | None = None,
 ) -> str:
+    if interstitial is not None:
+        return (
+            sanitize_reason_code(f"interstitial_{interstitial.kind.value}")
+            or "interstitial_block"
+        )
     if is_js_shell:
         return "js_rendered_shell"
     if doc is not None and doc.crawl_stage == "listing_no_links":
@@ -484,7 +495,21 @@ class PipelineOrchestrator:
     ) -> dm.ScrapeRun:
         pol = contract.quarantine_policy
         payload, trunc, snippet, is_js_shell = _prepare_quarantine_payloads(doc, pol)
+        interstitial = (
+            classify_interstitial(doc.body, content_type=doc.content_type, url=doc.url)
+            if doc is not None
+            else None
+        )
         violations = report.violations
+        if interstitial is not None:
+            violations = (
+                dc.ContractViolation(
+                    rule_name="interstitial_block",
+                    message=format_interstitial_violation(interstitial),
+                    severity=de.AlertSeverity.WARNING,
+                ),
+                *violations,
+            )
         if is_js_shell:
             violations = (
                 *violations,
@@ -506,14 +531,20 @@ class PipelineOrchestrator:
         self._quarantine_repo.save_batch(batch)
         summary = "; ".join(v.message for v in violations).strip() or "Contract failed"
         finished_at = self._clock()
+        run_meta = dict(run.run_meta)
+        if interstitial is not None:
+            run_meta["interstitial_block"] = interstitial.kind.value
+            run_meta["interstitial_evidence"] = interstitial.evidence
         finished = run.model_copy(update={
             "status": de.RunStatus.QUARANTINED, "finished_at": finished_at,
             "items_fetched": len(all_raw), "http_not_modified": not_mod,
             "null_rates": dict(report.null_rates), "contract_passed": False,
-            "error_message": summary,
+            "error_message": summary, "run_meta": run_meta,
         })
         self._run_repo.finish_run(finished)
-        reason_code = _derive_drift_reason_code(is_js_shell, doc, report.violations)
+        reason_code = _derive_drift_reason_code(
+            is_js_shell, doc, report.violations, interstitial=interstitial
+        )
         self._record_memory_drift(
             doc.url if doc is not None else source.base_url,
             failed_item_selector=selector_config.item_selector,
@@ -526,8 +557,8 @@ class PipelineOrchestrator:
             preset=source.preset.value,
             failure_reason=reason_code,
             observed_at=finished_at,
-            requires_js=True if is_js_shell else None,
-            last_status="js_shell" if is_js_shell else "quarantined",
+            requires_js=True if (is_js_shell and interstitial is None) else None,
+            last_status="js_shell" if (is_js_shell and interstitial is None) else "quarantined",
         )
         self._emit_alert(
             source.source_id, de.AlertSeverity.CRITICAL, f"Quarantined: {source.source_id}",
