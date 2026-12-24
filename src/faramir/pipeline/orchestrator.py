@@ -209,11 +209,16 @@ class PipelineOrchestrator:
         )
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
-        win = contract.volume_rule.window_days
+        effective_contract = dc.resolve_effective_contract(
+            contract,
+            source=source,
+            selector_config=selector_config,
+        )
+        win = effective_contract.volume_rule.window_days
         base = self._run_repo.get_volume_baseline(source.source_id, win)
         report = self._contract_validator.validate(
             raw,
-            contract,
+            effective_contract,
             base,
             all_not_modified=all_304,
             extraction_schema=resolve_extraction_schema(source),
@@ -224,7 +229,7 @@ class PipelineOrchestrator:
                 source,
                 selector_config,
                 selector_version,
-                contract,
+                effective_contract,
                 report,
                 doc,
                 raw,

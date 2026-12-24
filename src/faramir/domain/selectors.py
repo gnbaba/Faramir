@@ -30,6 +30,7 @@ ALLOWED_TRANSFORMS: frozenset[str] = frozenset(
         "regex_group",
         "parse_iso_or_fuzzy_utc",
         "to_float",
+        "parse_price",
     }
 )
 _VERSION_HASH_SUFFIX_RE = re.compile(r"\+[0-9a-fA-F]{8}$")

@@ -8,7 +8,12 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from faramir.domain.cancellation import CancellationToken
-from faramir.domain.contracts import MAX_DOM_SNIPPET_BYTES, ContractViolation, DataContract
+from faramir.domain.contracts import (
+    MAX_DOM_SNIPPET_BYTES,
+    ContractViolation,
+    DataContract,
+    resolve_effective_contract,
+)
 from faramir.domain.enums import (
     AlertSeverity,
     ConnectorType,
@@ -274,6 +279,12 @@ def validate_repair_boundaries(
         )
         if lm_hygiene.is_fragile:
             return f"fragile load_more.button_selector ({', '.join(lm_hygiene.reasons)})"
+
+    if (
+        "published_at" in current_spec.fields
+        and "published_at" not in candidate_spec.fields
+    ):
+        return "field 'published_at' dropped from current_spec.fields"
 
     field_groups = (
         ("", candidate_spec.fields, current_spec.fields),
@@ -550,10 +561,15 @@ class SelfHealingEngine:
         if _is_truncated_structured_payload(batch, current_spec):
             return HealOutcome(status="skipped", errors=("truncated_structured_payload",))
 
+        effective_contract = resolve_effective_contract(
+            contract,
+            source=source,
+            selector_config=current_spec,
+        )
         current_spec_hash = compute_spec_hash(current_spec_yaml)
         memory_hit = self._memory_replayer.find_working_historical(
             batch=batch, current_spec_hash=current_spec_hash, parser=parser,
-            source=source, contract=contract, fixture_cases=fixture_cases,
+            source=source, contract=effective_contract, fixture_cases=fixture_cases,
             source_verification=source_verification,
         )
         if memory_hit is not None:
@@ -592,7 +608,7 @@ class SelfHealingEngine:
             source=source,
             current_spec=current_spec,
             current_spec_hash=current_spec_hash,
-            contract=contract,
+            contract=effective_contract,
             fixture_cases=fixture_cases,
             source_verification=source_verification,
             cancel_token=cancel_token,
@@ -621,7 +637,8 @@ class SelfHealingEngine:
 
         return self._run_llm_repair_loop(
             batch=batch, doc=doc, parser=parser, source=source, current_spec=current_spec,
-            current_spec_hash=current_spec_hash, contract=contract, fixture_cases=fixture_cases,
+            current_spec_hash=current_spec_hash, contract=effective_contract,
+            fixture_cases=fixture_cases,
             source_verification=source_verification, cancel_token=cancel_token,
         )
 

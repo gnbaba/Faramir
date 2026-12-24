@@ -9,11 +9,16 @@ from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin
 
+from faramir.domain.field_coercion import coerce_extracted_field
+from faramir.domain.schemas import ExtractionFieldType
 from faramir.domain.selectors import FieldSelector
 
 _SEGMENT_RE = re.compile(r"([^.\[\]]*)((?:\[[0-9]+\])*)")
 _INDEX_VALUE_RE = re.compile(r"\[([0-9]+)\]")
 _SKIP_TAGS = frozenset({"script", "style"})
+_FREE_PRICE_RE = re.compile(
+    r"^(?:free(?:\s+to\s+play)?|free\s+download|gratis)$", re.IGNORECASE
+)
 _TransformFn = Callable[[Any, str | None, str | None], Any]
 
 
@@ -152,6 +157,15 @@ def _transform_regex_group(value: Any, pattern: str | None, _b: str | None) -> s
     extracted = (match.group(1) if match.lastindex else match.group(0)) if match else None
     return extracted if extracted and extracted.strip() else None
 
+def _transform_parse_price(value: Any, _p: str | None, _b: str | None) -> float | None:
+    if isinstance(value, str) and _FREE_PRICE_RE.fullmatch(" ".join(value.split())) is not None:
+        return 0.0
+    coerced = coerce_extracted_field(value, ExtractionFieldType.PRICE)
+    if isinstance(coerced, (int, float)) and not isinstance(coerced, bool):
+        return float(coerced)
+    return None
+
+
 _TRANSFORMS: dict[str, _TransformFn] = {
     "strip": lambda v, _p, _b: as_optional_str(v),
     "to_str": lambda v, _p, _b: as_optional_str(v),
@@ -161,6 +175,7 @@ _TRANSFORMS: dict[str, _TransformFn] = {
     "regex_group": _transform_regex_group,
     "parse_iso_or_fuzzy_utc": lambda v, _p, _b: parse_datetime_utc(v),
     "to_float": lambda v, _p, _b: coerce_float(v),
+    "parse_price": _transform_parse_price,
 }
 
 def apply_transform(

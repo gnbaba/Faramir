@@ -5,8 +5,10 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
-from faramir.domain.enums import AlertSeverity, ExpectedFieldType
-from faramir.domain.models import SlugStr, UtcDatetime
+from faramir.domain.enums import AlertSeverity, ConnectorType, ExpectedFieldType
+from faramir.domain.models import SlugStr, SourceConfig, UtcDatetime
+from faramir.domain.schemas import ExtractionPreset
+from faramir.domain.selectors import SelectorConfig
 
 MAX_RAW_PAYLOAD_BYTES = 262_144
 MAX_DOM_SNIPPET_BYTES = 16_384
@@ -134,3 +136,25 @@ class HealthAlert(BaseModel):
     created_at: UtcDatetime
     run_id: UUID | None = None
     details: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+def resolve_effective_contract(
+    contract: DataContract,
+    *,
+    source: SourceConfig,
+    selector_config: SelectorConfig,
+) -> DataContract:
+    """Align static_html MENTION contract when a dateless listing spec omits published_at."""
+    if (
+        source.connector_type != ConnectorType.STATIC_HTML
+        or source.preset != ExtractionPreset.MENTION
+        or "published_at" in selector_config.fields
+        or "posted_at" in selector_config.fields
+    ):
+        return contract
+    filtered_rules = tuple(
+        rule for rule in contract.field_rules if rule.field_name != "published_at"
+    )
+    if len(filtered_rules) == len(contract.field_rules):
+        return contract
+    return contract.model_copy(update={"field_rules": filtered_rules})
