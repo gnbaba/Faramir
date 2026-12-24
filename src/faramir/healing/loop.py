@@ -24,7 +24,7 @@ from faramir.domain.healing import (
     SourceVerificationContext,
     truncate_utf8,
 )
-from faramir.domain.html_cleaner import clean_html_for_llm
+from faramir.domain.html_cleaner import build_llm_dom_skeleton, build_llm_json_skeleton
 from faramir.domain.interstitial import is_interstitial_violation
 from faramir.domain.memory import (
     format_playbook_for_llm,
@@ -37,10 +37,12 @@ from faramir.domain.selector_hygiene import assess_selector_hygiene
 from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord, compute_spec_hash
 from faramir.harness.fixture_runner import GoldenFixtureRunner
 from faramir.healing.memory import (
+    CandidateVerificationResult,
     FixtureCaseSpec,
     SelectorMemoryReplayer,
     build_quarantine_document,
     verify_candidate_spec,
+    verify_candidate_spec_detailed,
 )
 from faramir.ports.connectors import Parser
 from faramir.ports.healing import SelectorRepairer, StructuralSelectorSynthesizer
@@ -51,7 +53,7 @@ from faramir.ports.repositories import QuarantineRepository, SelectorRepository
 _LOGGER = logging.getLogger(__name__)
 
 _MAX_PATTERN_LENGTH = 256
-_MAX_FEEDBACK_CHARS = 300
+_MAX_FEEDBACK_CHARS = 1200
 _NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*{][^)]*\)[+*?{]")
 _STRUCTURED_TOKENS = ("json", "xml", "rss", "atom")
 
@@ -342,11 +344,97 @@ def _format_rejected_selector_hint(candidate_spec: SelectorConfig) -> str:
     return "Rejected candidate selector"
 
 
+def _build_anchor_samples(
+    source_verification: SourceVerificationContext | None,
+    *,
+    limit: int = 3,
+) -> tuple[str, ...]:
+    if source_verification is None:
+        return ()
+    titles = source_verification.anchor_titles
+    urls = source_verification.anchor_urls
+    count = min(limit, max(len(titles), len(urls)))
+    samples: list[str] = []
+    for idx in range(count):
+        parts: list[str] = []
+        if idx < len(titles):
+            clean_title = sanitize_memory_token(titles[idx], max_len=100)
+            if clean_title:
+                parts.append(f"title={clean_title!r}")
+        if idx < len(urls):
+            clean_url = sanitize_memory_token(urls[idx], max_len=120)
+            if clean_url:
+                parts.append(f"url={clean_url!r}")
+        if parts:
+            samples.append(" ".join(parts))
+    return tuple(samples)
+
+
+def _format_verification_feedback(
+    candidate_spec: SelectorConfig,
+    verify_res: CandidateVerificationResult,
+    *,
+    prefix_note: str = "",
+) -> str:
+    parts: list[str] = [_format_rejected_selector_hint(candidate_spec)]
+    if verify_res.baseline_median is not None:
+        parts.append(
+            f"parsed_count={verify_res.parsed_count} "
+            f"(baseline_median={verify_res.baseline_median:.1f})"
+        )
+    else:
+        parts.append(f"parsed_count={verify_res.parsed_count}")
+
+    non_zero_nulls = sorted(
+        ((k, v) for k, v in verify_res.null_rates.items() if v > 0.0),
+        key=lambda item: (-item[1], item[0]),
+    )
+    if non_zero_nulls:
+        rates_str = ", ".join(f"{name}={rate:.2f}" for name, rate in non_zero_nulls[:6])
+        parts.append(f"null_rates=[{rates_str}]")
+
+    if verify_res.extracted_preview:
+        parts.append("preview=" + " | ".join(verify_res.extracted_preview[:2]))
+
+    if prefix_note:
+        parts.append(prefix_note)
+
+    details = "; ".join(verify_res.errors) or "Candidate verification failed"
+    parts.append(f"errors={details}")
+    return "; ".join(parts)
+
+
+def _prepare_llm_skeleton(
+    batch: QuarantinedBatch,
+    doc: RawDocument,
+    current_spec: SelectorConfig,
+) -> str:
+    source_text = batch.raw_payload if batch.raw_payload else (batch.dom_snippet or doc.body)
+    ctype = (batch.content_type or doc.content_type or "").lower()
+    stripped = source_text.lstrip()
+    is_json = (
+        "json" in ctype
+        or current_spec.engine == ParserEngine.JSON_PATH
+        or stripped.startswith(("{", "["))
+    )
+    if is_json:
+        return build_llm_json_skeleton(source_text, max_bytes=MAX_DOM_SNIPPET_BYTES)
+    if "html" in ctype or stripped.lower().startswith(
+        ("<!doctype", "<html", "<head", "<body", "<main", "<article", "<div", "<section")
+    ):
+        return build_llm_dom_skeleton(source_text, max_bytes=MAX_DOM_SNIPPET_BYTES)
+    return truncate_utf8(source_text, MAX_DOM_SNIPPET_BYTES)[0]
+
+
 def _build_report(
     batch: QuarantinedBatch,
     attempt: int,
     prior_feedback: Sequence[ContractViolation],
     dom_snippet: str,
+    *,
+    anchor_samples: Sequence[str] = (),
+    extracted_preview: Sequence[str] = (),
+    null_rates: dict[str, float] | None = None,
 ) -> FailureReport:
     violations = (*batch.violations, *prior_feedback) or (
         ContractViolation(rule_name="quarantined_batch", message="Batch quarantined for repair"),
@@ -361,6 +449,9 @@ def _build_report(
         content_type=batch.content_type,
         dom_snippet=dom_snippet,
         error_summary="; ".join(v.message for v in violations)[:500],
+        anchor_samples=tuple(anchor_samples),
+        extracted_preview=tuple(extracted_preview),
+        null_rates=dict(null_rates) if null_rates else {},
     )
 
 
@@ -650,23 +741,35 @@ class SelfHealingEngine:
         assert self._repairer is not None
         extraction_schema = resolve_extraction_schema(source)
         site_playbook = self._load_playbook_text(batch.source_url or source.base_url)
+        anchor_samples = _build_anchor_samples(source_verification)
         prior_feedback: list[ContractViolation] = []
+        last_null_rates: dict[str, float] = {}
+        last_extracted_preview: tuple[str, ...] = ()
         best_draft: tuple[int, SelectorConfig, str, tuple[str, ...]] | None = None
+        seen_candidate_hashes: set[str] = {current_spec_hash}
+        seen_candidate_specs: list[SelectorConfig] = [current_spec]
         last_errors: tuple[str, ...] = ()
         last_diagnostic: LlmDiagnostic | None = None
         attempts_run = 0
-        if batch.dom_snippet:
-            dom_snippet = batch.dom_snippet
-        elif "html" in (doc.content_type or "").lower():
-            dom_snippet = clean_html_for_llm(doc.body, max_bytes=MAX_DOM_SNIPPET_BYTES)
-        else:
-            dom_snippet = truncate_utf8(doc.body, MAX_DOM_SNIPPET_BYTES)[0]
+        dom_snippet = _prepare_llm_skeleton(batch, doc, current_spec)
+        allow_source_verification = (
+            source_verification is not None
+            and source_verification.allow_activation_without_connector_fixtures
+        )
 
         for attempt in range(1, self._max_attempts + 1):
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
             attempts_run = attempt
-            report = _build_report(batch, attempt, prior_feedback, dom_snippet)
+            report = _build_report(
+                batch,
+                attempt,
+                prior_feedback,
+                dom_snippet,
+                anchor_samples=anchor_samples,
+                extracted_preview=last_extracted_preview,
+                null_rates=last_null_rates,
+            )
             try:
                 candidate_spec, proposed_yaml, reject = self._request_and_check_proposal(
                     report,
@@ -674,6 +777,8 @@ class SelfHealingEngine:
                     current_spec_hash,
                     extraction_schema=extraction_schema,
                     site_playbook=site_playbook,
+                    prior_hashes=seen_candidate_hashes,
+                    prior_specs=seen_candidate_specs,
                 )
             except LlmPermanentError as exc:
                 diag = LlmDiagnostic(
@@ -707,14 +812,30 @@ class SelfHealingEngine:
                 prior_feedback.append(_feedback_violation(attempt, rule_name, err))
                 continue
             assert candidate_spec is not None and proposed_yaml is not None
+            seen_candidate_hashes.add(compute_spec_hash(proposed_yaml))
+            seen_candidate_specs.append(candidate_spec)
 
-            q_ok, f_ok, verify_errors = verify_candidate_spec(
+            verify_res = verify_candidate_spec_detailed(
                 candidate_spec=candidate_spec, doc=doc, parser=parser, source=source,
                 contract=contract, validator=self._validator,
                 fixture_runner=self._fixture_runner, fixture_cases=fixture_cases,
                 source_verification=source_verification,
             )
+            q_ok = verify_res.quarantine_passed
+            f_ok = verify_res.second_gate_passed
+            contract_ok = verify_res.contract_passed
+            anchor_ok = verify_res.anchor_passed
+            verify_errors = verify_res.errors
             last_errors = verify_errors
+            last_null_rates = {
+                k: v
+                for k, v in sorted(
+                    verify_res.null_rates.items(),
+                    key=lambda item: (-item[1], item[0]),
+                )
+                if v > 0.0
+            }
+            last_extracted_preview = verify_res.extracted_preview
             if _can_auto_activate(
                 fixture_cases=fixture_cases,
                 source_verification=source_verification,
@@ -748,22 +869,29 @@ class SelfHealingEngine:
                     status="healed_by_llm", activated_record=saved, attempts_used=attempt
                 )
 
-            rejected_hint = _format_rejected_selector_hint(candidate_spec)
-            if q_ok:
+            if contract_ok:
                 if best_draft is None or len(verify_errors) < best_draft[0]:
                     best_draft = (len(verify_errors), candidate_spec, proposed_yaml, verify_errors)
-                if not fixture_cases:
+                if not fixture_cases and not allow_source_verification:
                     break
-                details = "; ".join(verify_errors) or "Golden fixture verification failed"
-                msg = (
-                    f"{rejected_hint}; legacy golden fixtures failed — keep previous selectors "
-                    f"alongside new ones (CSS comma union or field expr fallbacks): {details}"
+                if not anchor_ok:
+                    msg = _format_verification_feedback(candidate_spec, verify_res)
+                    prior_feedback.append(
+                        _feedback_violation(attempt, "anchor_sanity_failed", msg)
+                    )
+                    continue
+                msg = _format_verification_feedback(
+                    candidate_spec,
+                    verify_res,
+                    prefix_note=(
+                        "legacy golden fixtures failed — keep previous selectors "
+                        "alongside new ones (CSS comma union or field expr fallbacks)"
+                    ),
                 )
                 prior_feedback.append(_feedback_violation(attempt, "golden_fixture_failed", msg))
                 continue
 
-            details = "; ".join(verify_errors) or "Candidate failed quarantine contract"
-            msg = f"{rejected_hint}; {details}"
+            msg = _format_verification_feedback(candidate_spec, verify_res)
             prior_feedback.append(_feedback_violation(attempt, "quarantine_contract_failed", msg))
 
         if best_draft is not None:
@@ -792,6 +920,8 @@ class SelfHealingEngine:
         *,
         extraction_schema: ExtractionSchema | None = None,
         site_playbook: str | None = None,
+        prior_hashes: set[str] | None = None,
+        prior_specs: Sequence[SelectorConfig] = (),
     ) -> tuple[SelectorConfig | None, str | None, tuple[str, str] | None]:
         assert self._repairer is not None
         proposal = self._repairer.propose_repair(
@@ -806,11 +936,21 @@ class SelfHealingEngine:
             candidate_spec = self._spec_loader(proposal.proposed_yaml)
         except Exception as exc:
             return None, None, ("invalid_proposed_yaml", f"Invalid proposed selector YAML: {exc}")
-        if (
-            compute_spec_hash(proposal.proposed_yaml) == current_spec_hash
-            or candidate_spec == current_spec
-        ):
+        candidate_hash = compute_spec_hash(proposal.proposed_yaml)
+        if candidate_hash == current_spec_hash or candidate_spec == current_spec:
             return None, None, ("noop_proposal", "Proposal is identical to current broken selector")
+        if (prior_hashes is not None and candidate_hash in prior_hashes) or any(
+            candidate_spec == prior for prior in prior_specs
+        ):
+            return (
+                None,
+                None,
+                (
+                    "duplicate_proposal",
+                    "Proposal repeats an already-rejected candidate from an earlier attempt; "
+                    "try a different selector",
+                ),
+            )
         boundary_err = validate_repair_boundaries(current_spec, candidate_spec)
         if boundary_err is not None:
             return None, None, ("boundary_violation", boundary_err)

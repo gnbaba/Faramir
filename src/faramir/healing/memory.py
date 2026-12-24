@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -9,6 +9,7 @@ from faramir.domain.contracts import DataContract, VolumeBaseline
 from faramir.domain.enums import SelectorOrigin
 from faramir.domain.field_coercion import coerce_extracted_field
 from faramir.domain.healing import QuarantinedBatch, SourceVerificationContext
+from faramir.domain.memory import sanitize_memory_token
 from faramir.domain.models import RawDocument, RawMention, SourceConfig, validate_http_url
 from faramir.domain.schemas import ExtractionFieldType, resolve_extraction_schema
 from faramir.domain.selector_hygiene import assess_selector_hygiene
@@ -29,6 +30,54 @@ class FixtureCaseSpec:
     name: str
     input_path: Path
     expected_path: Path
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateVerificationResult:
+    """Detailed verification outcome for multi-pass LLM repair feedback."""
+
+    quarantine_passed: bool
+    second_gate_passed: bool
+    errors: tuple[str, ...]
+    contract_passed: bool = False
+    anchor_passed: bool = True
+    parsed_count: int = 0
+    baseline_median: float | None = None
+    null_rates: dict[str, float] = field(default_factory=dict)
+    extracted_preview: tuple[str, ...] = ()
+
+
+def _format_preview_value(value: Any, *, max_len: int = 80) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        rendered = ", ".join(str(item) for item in value[:3])
+    else:
+        rendered = str(value)
+    return sanitize_memory_token(rendered, max_len=max_len)
+
+
+def _build_extracted_preview(parsed: Sequence[RawMention], *, limit: int = 2) -> tuple[str, ...]:
+    previews: list[str] = []
+    for idx, item in enumerate(parsed[:limit], start=1):
+        parts: list[str] = []
+        title = _format_preview_value(item.title)
+        url = _format_preview_value(item.canonical_url)
+        if title is not None:
+            parts.append(f"title={title!r}")
+        if url is not None:
+            parts.append(f"url={url!r}")
+        extra_bits: list[str] = []
+        for k, v in list(item.extra_fields.items())[:4]:
+            formatted = _format_preview_value(v)
+            if formatted is not None:
+                extra_bits.append(f"{k}={formatted!r}")
+        if extra_bits:
+            parts.append(f"extra={{{', '.join(extra_bits)}}}")
+        if not parts:
+            parts.append("empty")
+        previews.append(f"[{idx}] " + " ".join(parts))
+    return tuple(previews)
 
 
 def _coerce_crawl_stage(raw_stage: str) -> Literal["single", "detail", "listing_no_links"]:
@@ -180,7 +229,7 @@ def _verify_anchor_sanity(
     return not errors, errors
 
 
-def verify_candidate_spec(
+def verify_candidate_spec_detailed(
     *,
     candidate_spec: SelectorConfig,
     doc: RawDocument,
@@ -191,8 +240,8 @@ def verify_candidate_spec(
     fixture_runner: GoldenFixtureRunner,
     fixture_cases: Sequence[FixtureCaseSpec],
     source_verification: SourceVerificationContext | None = None,
-) -> tuple[bool, bool, tuple[str, ...]]:
-    """Verify candidate_spec against quarantined payload, sub-selectors, anchors, and fixtures."""
+) -> CandidateVerificationResult:
+    """Verify candidate_spec and return rich diagnostics for multi-pass LLM feedback."""
     errors: list[str] = []
     pag_ok, pag_errors = _verify_pagination_subselector(
         candidate_spec=candidate_spec,
@@ -205,7 +254,12 @@ def verify_candidate_spec(
     is_listing_detail_stage = (
         doc.crawl_stage == "listing_no_links" and candidate_spec.detail_page is not None
     )
+    contract_passed = False
     anchor_ok = True
+    parsed_count = 0
+    baseline_median: float | None = None
+    null_rates: dict[str, float] = {}
+    extracted_preview: tuple[str, ...] = ()
 
     if is_listing_detail_stage:
         links_ok, link_errors = _verify_listing_detail_links(
@@ -215,9 +269,12 @@ def verify_candidate_spec(
             source=source,
         )
         errors.extend(link_errors)
-        quarantine_passed = links_ok and pag_ok
+        contract_passed = links_ok and pag_ok
+        quarantine_passed = contract_passed
     else:
         parsed = tuple(parser.parse(doc, source, candidate_spec))
+        parsed_count = len(parsed)
+        extracted_preview = _build_extracted_preview(parsed)
         baseline = (
             source_verification.volume_baseline
             if source_verification is not None
@@ -228,16 +285,20 @@ def verify_candidate_spec(
                 median_items=0.0,
             )
         )
+        if baseline.run_count > 0:
+            baseline_median = baseline.median_items
         report = validator.validate(
             parsed,
             contract,
             baseline,
             extraction_schema=resolve_extraction_schema(source),
         )
-        quarantine_passed = report.passed and pag_ok
+        null_rates = dict(report.null_rates)
+        contract_passed = report.passed and pag_ok
+        quarantine_passed = contract_passed
         errors.extend(f"quarantine: {violation.message}" for violation in report.violations)
 
-        if quarantine_passed and source_verification is not None:
+        if contract_passed and source_verification is not None:
             anchor_ok, anchor_errors = _verify_anchor_sanity(
                 parsed=parsed,
                 candidate_spec=candidate_spec,
@@ -269,16 +330,73 @@ def verify_candidate_spec(
                 errors.extend(f"fixture[{result.name}]: {err}" for err in result.errors)
             else:
                 errors.append(f"fixture[{result.name}]: verification failed")
-        return quarantine_passed, fixtures_passed, tuple(errors)
+        return CandidateVerificationResult(
+            quarantine_passed=quarantine_passed,
+            second_gate_passed=fixtures_passed,
+            errors=tuple(errors),
+            contract_passed=contract_passed,
+            anchor_passed=anchor_ok,
+            parsed_count=parsed_count,
+            baseline_median=baseline_median,
+            null_rates=null_rates,
+            extracted_preview=extracted_preview,
+        )
 
     if (
         source_verification is not None
         and source_verification.allow_activation_without_connector_fixtures
     ):
-        return quarantine_passed, quarantine_passed and anchor_ok, tuple(errors)
+        return CandidateVerificationResult(
+            quarantine_passed=quarantine_passed,
+            second_gate_passed=quarantine_passed and anchor_ok,
+            errors=tuple(errors),
+            contract_passed=contract_passed,
+            anchor_passed=anchor_ok,
+            parsed_count=parsed_count,
+            baseline_median=baseline_median,
+            null_rates=null_rates,
+            extracted_preview=extracted_preview,
+        )
 
     errors.append("no_golden_fixtures_configured")
-    return quarantine_passed, False, tuple(errors)
+    return CandidateVerificationResult(
+        quarantine_passed=quarantine_passed,
+        second_gate_passed=False,
+        errors=tuple(errors),
+        contract_passed=contract_passed,
+        anchor_passed=anchor_ok,
+        parsed_count=parsed_count,
+        baseline_median=baseline_median,
+        null_rates=null_rates,
+        extracted_preview=extracted_preview,
+    )
+
+
+def verify_candidate_spec(
+    *,
+    candidate_spec: SelectorConfig,
+    doc: RawDocument,
+    parser: Parser,
+    source: SourceConfig,
+    contract: DataContract,
+    validator: ContractValidator,
+    fixture_runner: GoldenFixtureRunner,
+    fixture_cases: Sequence[FixtureCaseSpec],
+    source_verification: SourceVerificationContext | None = None,
+) -> tuple[bool, bool, tuple[str, ...]]:
+    """Verify candidate_spec against quarantined payload, sub-selectors, anchors, and fixtures."""
+    detailed = verify_candidate_spec_detailed(
+        candidate_spec=candidate_spec,
+        doc=doc,
+        parser=parser,
+        source=source,
+        contract=contract,
+        validator=validator,
+        fixture_runner=fixture_runner,
+        fixture_cases=fixture_cases,
+        source_verification=source_verification,
+    )
+    return detailed.quarantine_passed, detailed.second_gate_passed, detailed.errors
 
 
 class SelectorMemoryReplayer:
