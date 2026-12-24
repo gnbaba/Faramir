@@ -34,6 +34,7 @@ from faramir.connectors.structural_healer import (
     synthesize_detail_link_selectors,
     synthesize_repeating_dom_candidates,
 )
+from faramir.domain.cancellation import CancellationToken
 from faramir.domain.contracts import (
     MAX_DOM_SNIPPET_BYTES,
     DataContract,
@@ -72,6 +73,7 @@ from faramir.domain.schemas import (
 )
 from faramir.domain.selector_hygiene import assess_selector_hygiene
 from faramir.domain.selectors import DetailPageSpec, FieldSelector, SelectorConfig
+from faramir.ports.browser import BrowserRenderer
 from faramir.ports.fetching import Fetcher, RobotsPolicy
 from faramir.ports.memory import SiteMemoryStore
 from faramir.ports.quality import ContractValidator
@@ -501,6 +503,7 @@ class DiscoveryPreview:
     preset: ExtractionPreset = ExtractionPreset.MENTION
     fields: tuple[ExtractionFieldSpec, ...] = ()
     suggested_presets: tuple[PresetSuggestion, ...] = ()
+    rendered_by_browser: bool = False
 
 
 def slugify_source_id(url: str, existing_ids: Collection[str] = ()) -> str:
@@ -746,6 +749,8 @@ class SourceDiscoveryService:
         url_validator: Callable[[str], object] | None = None,
         direct_http_fetcher: Fetcher | None = None,
         user_agent: str = "FaramirBot/0.1",
+        browser_renderer: BrowserRenderer | None = None,
+        cancel_token: CancellationToken | None = None,
     ) -> None:
         self._fetcher = fetcher
         self._registry = registry
@@ -757,6 +762,8 @@ class SourceDiscoveryService:
         self._url_validator = url_validator
         self._direct_http_fetcher = direct_http_fetcher
         self._user_agent = user_agent
+        self._browser_renderer = browser_renderer
+        self._cancel_token = cancel_token
 
     def discover(
         self,
@@ -1042,6 +1049,7 @@ class SourceDiscoveryService:
             notes=tuple(all_notes),
             preset=preset,
             fields=fields,
+            rendered_by_browser=target_doc.rendered_by_browser,
         )
         return preview, len(parsed)
 
@@ -1558,7 +1566,126 @@ class SourceDiscoveryService:
             if detail_hint_note is not None
             else (*post_render_notes, *detail_policy_notes, *preview.notes)
         )
-        return replace(preview, suggested_presets=suggested_presets, notes=notes)
+        static_result = replace(preview, suggested_presets=suggested_presets, notes=notes)
+
+        if (
+            not static_result.contract_passed
+            and allow_browser_fallback
+            and self._browser_renderer is not None
+            and not doc.rendered_by_browser
+        ):
+            return self._retry_hybrid_browser_discovery(
+                doc=doc,
+                static_result=static_result,
+                source_id=source_id,
+                keywords=keywords,
+                preset=preset,
+                fields=fields,
+                crawl_details=crawl_details,
+            )
+
+        return static_result
+
+    def _retry_hybrid_browser_discovery(
+        self,
+        *,
+        doc: RawDocument,
+        static_result: DiscoveryPreview,
+        source_id: str,
+        keywords: tuple[str, ...],
+        preset: ExtractionPreset,
+        fields: tuple[ExtractionFieldSpec, ...],
+        crawl_details: bool,
+    ) -> DiscoveryPreview:
+        """Retry once with headless Playwright when an SSR+CSR shell yields no passing cards."""
+        if self._browser_renderer is None:
+            return static_result
+        if self._cancel_token is not None:
+            self._cancel_token.raise_if_cancelled()
+
+        target_url = doc.url
+        if self._robots_policy is not None:
+            try:
+                allowed = self._robots_policy.is_allowed(target_url, self._user_agent)
+            except JobCancelledError:
+                raise
+            except Exception:
+                allowed = False
+            if not allowed:
+                return static_result
+
+        robots_policy = self._robots_policy
+        is_url_allowed = (
+            (lambda candidate: robots_policy.is_allowed(candidate, self._user_agent))
+            if robots_policy is not None
+            else None
+        )
+        try:
+            rendered_doc = self._browser_renderer.render(
+                target_url,
+                user_agent=self._user_agent,
+                cancel_token=self._cancel_token,
+                is_url_allowed=is_url_allowed,
+                capture_json_responses=True,
+            )
+        except JobCancelledError:
+            raise
+        except (FetchError, PolicyBlockedError, BrowserUnavailableError, TimeoutError) as exc:
+            _LOGGER.warning(
+                "Hybrid browser retry failed for %s (%s); keeping static HTML result",
+                target_url,
+                type(exc).__name__,
+            )
+            return replace(
+                static_result,
+                rendered_by_browser=False,
+                notes=(
+                    *static_result.notes,
+                    f"Browser fallback retry failed ({type(exc).__name__}); "
+                    "kept static HTML result.",
+                ),
+            )
+
+        if not rendered_doc.rendered_by_browser:
+            rendered_doc = rendered_doc.model_copy(update={"rendered_by_browser": True})
+
+        if (
+            classify_interstitial(
+                rendered_doc.body,
+                content_type=rendered_doc.content_type,
+                url=rendered_doc.url,
+            )
+            is not None
+        ):
+            return static_result
+
+        xhr_notes: tuple[str, ...] = ()
+        if rendered_doc.captured_json_responses and not crawl_details:
+            promoted_preview, xhr_notes = self._probe_xhr_promotion(
+                doc=rendered_doc,
+                source_id=source_id,
+                keywords=keywords,
+                preset=preset,
+                fields=fields,
+            )
+            if promoted_preview is not None and promoted_preview.contract_passed:
+                return replace(promoted_preview, rendered_by_browser=False)
+
+        rendered_preview = self._fallback_static_html(
+            doc=rendered_doc,
+            source_id=source_id,
+            keywords=keywords,
+            preset=preset,
+            fields=fields,
+            allow_browser_fallback=True,
+            crawl_details=crawl_details,
+        )
+        if rendered_preview.contract_passed:
+            merged_notes = (
+                (*rendered_preview.notes, *xhr_notes) if xhr_notes else rendered_preview.notes
+            )
+            return replace(rendered_preview, rendered_by_browser=True, notes=merged_notes)
+        return static_result
 
     def _fallback_static_html_inner(
         self,
@@ -1645,6 +1772,23 @@ class SourceDiscoveryService:
             js_shell_notes = ()
 
         if crawl_details and sample_detail_doc is None:
+            listing_fallback = self._try_deterministic_repeating_dom(
+                doc=doc,
+                default_spec=default_spec,
+                source_id=source_id,
+                keywords=keywords,
+                preset=preset,
+                fields=fields,
+            )
+            if listing_fallback is not None and listing_fallback.contract_passed:
+                return replace(
+                    listing_fallback,
+                    notes=(
+                        *js_shell_notes,
+                        *listing_fallback.notes,
+                        "Detail crawl unavailable; extracted directly from listing cards ($0 LLM)",
+                    ),
+                )
             return DiscoveryPreview(
                 source_id=source_id,
                 connector_type=ConnectorType.STATIC_HTML,
@@ -1676,6 +1820,25 @@ class SourceDiscoveryService:
             )
             if zero_cost_detail is not None:
                 return zero_cost_detail
+            if self._selector_drafter is None:
+                listing_fallback = self._try_deterministic_repeating_dom(
+                    doc=doc,
+                    default_spec=default_spec,
+                    source_id=source_id,
+                    keywords=keywords,
+                    preset=preset,
+                    fields=fields,
+                )
+                if listing_fallback is not None and listing_fallback.contract_passed:
+                    return replace(
+                        listing_fallback,
+                        notes=(
+                            *js_shell_notes,
+                            *listing_fallback.notes,
+                            "Detail crawl unavailable; extracted directly from listing cards "
+                            "($0 LLM)",
+                        ),
+                    )
 
         if self._selector_drafter is not None:
             preview_source = SourceConfig(

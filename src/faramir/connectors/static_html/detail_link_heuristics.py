@@ -157,10 +157,12 @@ def _inspect_link_context(link: Selector) -> tuple[bool, bool]:
         elem_id = str(attrib.get("id") or "")
         if tag in _CHROME_TAGS or role in _CHROME_ROLES:
             return True, False
-        if _has_chrome_marker(cls, elem_id):
-            return True, False
         if tag in _MAIN_TAGS or role == "main":
             in_main_or_article = True
+        elif not in_main_or_article and tag not in {"body", "html"} and _has_chrome_marker(
+            cls, elem_id
+        ):
+            return True, False
         next_parent = getattr(parent, "getparent", None)
         parent = next_parent() if callable(next_parent) else None
     return False, in_main_or_article
@@ -170,6 +172,10 @@ def _extract_effective_text_len(link: Selector) -> int | None:
     anchor_text = " ".join(" ".join(link.xpath(".//text()").getall()).split())
     if len(anchor_text) >= 4:
         return len(anchor_text)
+    for attr_name in ("aria-label", "title"):
+        attr_text = " ".join((link.attrib.get(attr_name) or "").split())
+        if len(attr_text) >= 4:
+            return len(attr_text)
     for img in link.css("img"):
         alt_text = " ".join((img.attrib.get("alt") or "").split())
         if alt_text:
@@ -231,16 +237,16 @@ def _is_sibling_collection_cluster(
     parent_prefix: tuple[str, ...],
     listing_segments: tuple[str, ...],
 ) -> bool:
-    if not listing_segments:
+    if not listing_segments or not parent_prefix:
+        return False
+    # Deeper item paths under a collection (e.g. /collections/<slug>/products/<item>)
+    # are item detail links, never sibling collections.
+    if _is_item_level_prefix(parent_prefix):
         return False
     listing_root = listing_segments[0].lower()
     if listing_root not in _COLLECTION_PREFIX_SEGMENTS:
         return False
-    return (
-        len(parent_prefix) == 1
-        and parent_prefix[0].lower() == listing_root
-        and not _is_item_level_prefix(parent_prefix)
-    )
+    return parent_prefix[0].lower() == listing_root
 
 
 def _cluster_sort_key(
@@ -318,7 +324,8 @@ def find_candidate_detail_urls(
             continue
         segments = _normalize_path_segments(parsed.path)
         segment_count = len(segments)
-        if segment_count < 1 or segment_count < listing_segment_count:
+        is_item_path = segment_count >= 2 and _is_item_level_prefix(segments[:-1])
+        if segment_count < 1 or (segment_count < listing_segment_count and not is_item_path):
             continue
 
         existing = dedup.get(normalized)

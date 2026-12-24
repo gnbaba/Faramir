@@ -99,6 +99,34 @@ _GROUP_PRESENCE_ATTRS: tuple[str, ...] = (
     "data-job-id",
 )
 _GROUP_ALLOWED_ROLES = frozenset({"listitem", "row", "article"})
+_SEMANTIC_ATTR_MARKERS: tuple[str, ...] = (
+    "[data-component-type",
+    "[data-asin",
+    "[data-product-id",
+    "[data-item-id",
+    "[data-job-id",
+    "[data-testid",
+    "[itemtype",
+    '[role="listitem"',
+)
+_FILTER_NAV_TOKENS: tuple[str, ...] = (
+    "filter",
+    "facet",
+    "navigation",
+    "nav_",
+    "nav-",
+    "sidebar",
+    "breadcrumb",
+    "menu",
+    "checkbox",
+    "refinement",
+)
+_SKIP_FILTER_SUBTREE_TOKENS: tuple[str, ...] = (
+    "s-refinements",
+    "tab_filter_control",
+    "additional_search_options",
+    "facet-sidebar",
+)
 _ATS_VENDOR_NAMES = frozenset(
     {
         "greenhouse",
@@ -113,8 +141,33 @@ _ATS_VENDOR_NAMES = frozenset(
         "icims",
         "bamboohr",
         "taleo",
+        "we work remotely",
+        "weworkremotely",
+        "indeed",
+        "linkedin",
+        "glassdoor",
+        "jobs",
+        "careers",
+        "openings",
+        "job board",
     }
 )
+_SINGLE_COMPANY_ATS_HOSTS = frozenset(
+    {
+        "jobs.lever.co",
+        "boards.greenhouse.io",
+        "job-boards.greenhouse.io",
+        "boards.eu.greenhouse.io",
+        "jobs.ashbyhq.com",
+        "apply.workable.com",
+        "jobs.smartrecruiters.com",
+        "careers.smartrecruiters.com",
+        "breezy.hr",
+        "recruitee.com",
+        "jobs.jobvite.com",
+    }
+)
+_SINGLE_COMPANY_ATS_SUFFIXES: tuple[str, ...] = (".breezy.hr", ".recruitee.com")
 _TITLE_AT_COMPANY_PATTERN = (
     r"(?i)(?:Jobs|Careers|Openings|Roles|Positions)\s+(?:at|@)\s+"
     r"([^|\-–—]+?)(?:\s*[|\-–—]|\s*$)"
@@ -122,13 +175,25 @@ _TITLE_AT_COMPANY_PATTERN = (
 _TITLE_PREFIX_COMPANY_PATTERN = (
     r"(?i)^\s*([^|\-–—]{2,60}?)\s*(?:[|\-–—:]\s*)?(?:Jobs|Careers|Openings)\b"
 )
+_TITLE_BARE_ATS_COMPANY_PATTERN = (
+    r"(?i)^\s*(.+?)(?:\s+[|\-–—]\s*(?:Lever|Greenhouse|Ashby|Workable|"
+    r"SmartRecruiters|Breezy|Recruitee|Jobvite|Jobs|Careers|Openings|"
+    r"Roles|Positions)\b.*|\s*$)"
+)
 _EXPLICIT_PRICE_SELECTORS: tuple[str, ...] = (
     "css:.a-price .a-offscreen::text",
     "css:.discount_final_price::text",
     "css:.search_price::text",
     'css:[itemprop="price"]::attr(content)',
     'css:[itemprop="price"]::text',
+    "css:.a-price .a-price-whole::text",
+    "css:.a-price-whole::text",
+    "css:.a-price::text",
 )
+_CSS_MODULE_HASH_SUBTOKEN_RE = re.compile(r"_-([A-Za-z0-9]{4,})(?:_|$)")
+_CSS_MODULE_TRAILING_NUM_RE = re.compile(r"^_([A-Za-z][A-Za-z0-9-]{2,})_([A-Za-z0-9]{4,})_(\d+)$")
+_CSS_MODULE_DOUBLE_UNDER_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]{3,})__([A-Za-z0-9_-]{5,})$")
+_CSS_MODULE_TRAILING_WORD_RE = re.compile(r"_([a-z]{3,20})$")
 _UTILITY_CLASS_RE = re.compile(
     r"^(?:col|sg-col|row|g|gx|gy|gap|p|pt|pb|pl|pr|px|py|m|mt|mb|ml|mr|mx|my|d|w|h|min-w|max-w|"
     r"flex|grid|items|justify|self|text|font|leading|tracking|bg|border|rounded|shadow|"
@@ -138,7 +203,7 @@ _UTILITY_CLASS_RE = re.compile(
 )
 _CHROME_ROLES = frozenset({"navigation", "banner", "contentinfo"})
 _CONTAINER_TAGS = frozenset({"article", "li", "tr", "div", "section"})
-_HEADING_TAGS = ("h1", "h2", "h3", "h4")
+_HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
 _ID_ATTR_CANDIDATES = (
     "data-id",
     "data-item-id",
@@ -155,7 +220,7 @@ _FIELD_CLASS_HINTS: dict[str, tuple[str, ...]] = {
     "author_handle": ("author", "user", "username", "byline", "handle", "seller", "creator"),
     "published_at": ("date", "time", "posted", "published", "timestamp", "created"),
     "rating": ("rating", "stars", "score", "review"),
-    "price": ("price", "cost", "amount", "currency"),
+    "price": ("price", "cost", "amount", "currency", "discount"),
     "company": ("company", "employer", "org", "organization", "firm", "brand"),
     "location": ("location", "city", "place", "region", "remote", "country"),
     "salary": ("salary", "comp", "compensation", "pay", "wage"),
@@ -189,11 +254,12 @@ _GENERIC_CLASS_TOKENS = frozenset(
         "clearfix",
     }
 )
-_MAX_DOM_NODES_WALKED = 12_000
+_MAX_DOM_NODES_WALKED = 20_000
 _MAX_CANDIDATES_PER_STRATEGY = 3
 _PRESCAN_SEMANTIC_XPATH = (
     ".//*[@data-component-type or @data-testid or @data-product-id "
-    "or @data-asin or @itemtype or @role='listitem']"
+    "or @data-asin or @data-ds-appid or @data-item-id or @data-job-id "
+    "or @itemtype or @role='listitem']"
 )
 
 
@@ -210,6 +276,54 @@ def _collapse_ws(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", text).strip()
 
 
+def _has_hash_entropy(token: str) -> bool:
+    has_digit = any(ch.isdigit() for ch in token)
+    has_mixed_case = any(ch.islower() for ch in token) and any(ch.isupper() for ch in token)
+    return has_digit or has_mixed_case
+
+
+def _extract_stable_module_token(tok: str) -> str | None:
+    """Return a clean semantic prefix when tok is a hashed React/CSS-module class name."""
+    match_sub = _CSS_MODULE_HASH_SUBTOKEN_RE.search(tok)
+    if match_sub is not None and _has_hash_entropy(match_sub.group(1)):
+        prefix = tok[: match_sub.start()].strip("_-")
+        if (
+            len(prefix) >= 4
+            and _SAFE_CSS_IDENT_RE.fullmatch(prefix)
+            and prefix.lower() not in _GENERIC_CLASS_TOKENS
+        ):
+            return prefix
+
+    match_num = _CSS_MODULE_TRAILING_NUM_RE.fullmatch(tok)
+    if match_num is not None and _has_hash_entropy(match_num.group(2)):
+        prefix = match_num.group(1).strip("_-")
+        if (
+            len(prefix) >= 4
+            and _SAFE_CSS_IDENT_RE.fullmatch(prefix)
+            and prefix.lower() not in _GENERIC_CLASS_TOKENS
+        ):
+            return prefix
+
+    match_dbl = _CSS_MODULE_DOUBLE_UNDER_RE.fullmatch(tok)
+    if match_dbl is not None and _has_hash_entropy(match_dbl.group(2)):
+        prefix = match_dbl.group(1).strip("_-")
+        if (
+            len(prefix) >= 4
+            and _SAFE_CSS_IDENT_RE.fullmatch(prefix)
+            and prefix.lower() not in _GENERIC_CLASS_TOKENS
+        ):
+            return prefix
+
+    return None
+
+
+def _is_hashed_css_module_class(tok: str) -> bool:
+    return (
+        assess_selector_hygiene(f"css:.{tok}", role="item").is_fragile
+        or _extract_stable_module_token(tok) is not None
+    )
+
+
 def _clean_semantic_classes(raw_class: str | None) -> tuple[str, ...]:
     if not raw_class:
         return ()
@@ -217,7 +331,7 @@ def _clean_semantic_classes(raw_class: str | None) -> tuple[str, ...]:
     for tok in raw_class.split():
         if not _SAFE_CSS_IDENT_RE.fullmatch(tok):
             continue
-        if assess_selector_hygiene(f"css:.{tok}", role="item").is_fragile:
+        if _is_hashed_css_module_class(tok):
             continue
         cleaned.append(tok)
     return tuple(dict.fromkeys(cleaned))
@@ -584,6 +698,7 @@ def _is_in_chrome(node: Selector) -> bool:
 def _is_in_detail_link_chrome(node: Selector) -> bool:
     el = node.root
     depth = 0
+    in_main = False
     while el is not None and depth < 64:
         depth += 1
         tag = str(getattr(el, "tag", "")).lower()
@@ -591,9 +706,12 @@ def _is_in_detail_link_chrome(node: Selector) -> bool:
         role = str(attrib.get("role") or "").strip().lower()
         if tag in _CHROME_TAGS or role in _DETAIL_CHROME_ROLES:
             return True
-        marker_blob = f"{attrib.get('class') or ''} {attrib.get('id') or ''}".lower()
-        if any(tok in marker_blob for tok in _BANNER_CHROME_TOKENS):
-            return True
+        if tag in {"main", "article"} or role == "main":
+            in_main = True
+        elif not in_main and tag not in {"body", "html"}:
+            marker_blob = f"{attrib.get('class') or ''} {attrib.get('id') or ''}".lower()
+            if any(tok in marker_blob for tok in _BANNER_CHROME_TOKENS):
+                return True
         getparent = getattr(el, "getparent", None)
         el = getparent() if callable(getparent) else None
     return False
@@ -805,6 +923,19 @@ def _relative_css_for_element(
         if not assess_selector_hygiene(cand, role="field").is_fragile:
             return f"{tag}.{best_cls}"
 
+    # Stable semantic suffix fallback for hashed CSS-module field classes (e.g. ..._-nKmNq_price)
+    raw_class = node.attrib.get("class") or ""
+    for tok in raw_class.split():
+        if _extract_stable_module_token(tok) is None:
+            continue
+        tail = _CSS_MODULE_TRAILING_WORD_RE.search(tok)
+        if tail is not None:
+            word = tail.group(1)
+            if word not in _GENERIC_CLASS_TOKENS:
+                cand_attr = f'{tag}[class*="_{word}"]'
+                if not assess_selector_hygiene(f"css:{cand_attr}", role="field").is_fragile:
+                    return cand_attr
+
     # Check immediate parent heading or clean classed parent inside item_root
     getparent = getattr(el, "getparent", None)
     parent = getparent() if callable(getparent) else None
@@ -928,7 +1059,9 @@ def _collect_text_candidates(
     by_sel: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for item in sample_nodes:
         seen_in_item: set[str] = set()
-        for el in item.css("h1, h2, h3, h4, p, span, div, time, dd, td, a, strong, em, small"):
+        for el in item.css(
+            "h1, h2, h3, h4, h5, h6, p, span, div, time, dd, td, a, strong, em, small"
+        ):
             if _is_visually_hidden_within_item(el, item.root):
                 continue
             direct_text = _collapse_ws(" ".join(el.xpath("./text()").getall()))
@@ -939,7 +1072,7 @@ def _collect_text_candidates(
                 continue
             # Avoid wrapper divs that aggregate all child texts when a leaf child exists
             tag = str(getattr(el.root, "tag", "")).lower()
-            if tag == "div" and el.css("p, h1, h2, h3, h4, span, a"):
+            if tag == "div" and el.css("p, h1, h2, h3, h4, h5, h6, span, a"):
                 continue
             rel_css = _relative_css_for_element(el, item.root)
             if rel_css is None or rel_css in seen_in_item:
@@ -950,7 +1083,7 @@ def _collect_text_candidates(
             seen_in_item.add(rel_css)
             hint_blob = " ".join(
                 str(el.attrib.get(k) or "")
-                for k in ("class", "id", "itemprop", "data-testid", "rel", "aria-label")
+                for k in ("class", "id", "itemprop", "data-testid", "data-qa", "rel", "aria-label")
             ).lower()
             by_sel[rel_css].append((text, hint_blob))
     return by_sel
@@ -1092,7 +1225,7 @@ def _pick_price_selector(
     best_expr: str | None = None
     best_score = -1.0
 
-    # 1. Explicit production price patterns (Amazon .a-price .a-offscreen, Steam, microdata)
+    # 1. Explicit production price patterns (Amazon .a-price .a-offscreen / split, Steam, microdata)
     for expr in _EXPLICIT_PRICE_SELECTORS:
         if not _is_valid_field_selector(expr):
             continue
@@ -1108,17 +1241,27 @@ def _pick_price_selector(
         valid = 0
         numeric_hits = 0
         currency_hits = 0
+        free_hits = 0
         for txt in extracted:
             is_valid, is_num = _is_price_token(txt)
             if is_valid:
                 valid += 1
             if is_num:
                 numeric_hits += 1
+            elif is_valid:
+                free_hits += 1
             if _CURRENCY_RE.search(txt) is not None:
                 currency_hits += 1
-        if numeric_hits == 0 or valid / sample_len < 0.5:
+        has_sufficient_evidence = numeric_hits >= 1 or (valid >= 3 and free_hits > 0)
+        if not has_sufficient_evidence or valid / sample_len < 0.5:
             continue
-        score = (valid / sample_len) * 4.0 + (currency_hits / len(extracted)) * 2.5 + 2.0
+        offscreen_bonus = 0.6 if ".a-offscreen" in expr else 0.0
+        score = (
+            (valid / sample_len) * 4.0
+            + (currency_hits / len(extracted)) * 2.5
+            + offscreen_bonus
+            + 2.0
+        )
         if score > best_score:
             best_score = score
             best_expr = expr
@@ -1126,19 +1269,26 @@ def _pick_price_selector(
     # 2. General text candidates inside item cards
     for rel_css, rows in text_cands.items():
         texts = [r[0] for r in rows]
+        cls_bonus = _hint_score(rel_css, [r[1] for r in rows], _FIELD_CLASS_HINTS["price"])
+        has_price_signal = cls_bonus > 0.0
         valid = 0
         numeric_hits = 0
+        free_hits = 0
         for txt in texts:
             is_valid, is_num = _is_price_token(txt)
-            if is_valid:
-                valid += 1
             if is_num:
+                valid += 1
                 numeric_hits += 1
-        if numeric_hits == 0 or valid / sample_len < 0.5:
-            continue
+            elif is_valid and has_price_signal:
+                # Only treat "Free" / "Free to Play" as price evidence on price-named nodes
+                valid += 1
+                free_hits += 1
         currency_hits = sum(1 for t in texts if _CURRENCY_RE.search(t) is not None)
-        cls_bonus = _hint_score(rel_css, [r[1] for r in rows], _FIELD_CLASS_HINTS["price"])
-        if currency_hits == 0 and cls_bonus == 0.0:
+        if has_price_signal:
+            has_sufficient_evidence = numeric_hits >= 1 or (valid >= 3 and free_hits > 0)
+        else:
+            has_sufficient_evidence = currency_hits >= 1 and numeric_hits >= 1
+        if not has_sufficient_evidence or valid / sample_len < 0.5:
             continue
         score = (valid / sample_len) * 3.0 + (currency_hits / len(texts)) * 2.5 + cls_bonus
         if score > best_score:
@@ -1150,7 +1300,16 @@ def _pick_price_selector(
     return FieldSelector(expr=(best_expr,), transform="parse_price")
 
 
-def _pick_document_company_selector(root: Selector) -> FieldSelector | None:
+def _is_single_company_ats_url(doc_url: str) -> bool:
+    host = (urlsplit(doc_url).hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    if host in _SINGLE_COMPANY_ATS_HOSTS:
+        return True
+    return any(host.endswith(suffix) for suffix in _SINGLE_COMPANY_ATS_SUFFIXES)
+
+
+def _pick_document_company_selector(root: Selector, *, doc_url: str) -> FieldSelector | None:
     """Derive a clean document-level company selector for single-company ATS job boards."""
     og_site = _collapse_ws(
         str(root.xpath('//meta[@property="og:site_name"]/@content').get() or "")
@@ -1162,7 +1321,10 @@ def _pick_document_company_selector(root: Selector) -> FieldSelector | None:
 
     title_text = _collapse_ws(" ".join(root.xpath("//title/text()").getall()))
     if title_text:
-        for pattern in (_TITLE_AT_COMPANY_PATTERN, _TITLE_PREFIX_COMPANY_PATTERN):
+        patterns: list[str] = [_TITLE_AT_COMPANY_PATTERN, _TITLE_PREFIX_COMPANY_PATTERN]
+        if _is_single_company_ats_url(doc_url):
+            patterns.append(_TITLE_BARE_ATS_COMPANY_PATTERN)
+        for pattern in patterns:
             match = re.search(pattern, title_text)
             if match is None:
                 continue
@@ -1261,6 +1423,82 @@ def _has_structured_children(el: Any) -> bool:
     return False
 
 
+def _stride_sample(
+    nodes: Sequence[Selector],
+    *,
+    max_items: int = 20,
+    head_count: int = 8,
+) -> list[Selector]:
+    """Sample up to max_items nodes (first head_count + evenly spaced across remainder)."""
+    total = len(nodes)
+    if total <= max_items:
+        return list(nodes)
+    sampled = list(nodes[:head_count])
+    remaining = max_items - head_count
+    tail_len = total - head_count
+    if remaining > 0 and tail_len > 0:
+        if tail_len <= remaining:
+            sampled.extend(nodes[head_count:])
+        else:
+            step = (tail_len - 1) / max(1, remaining - 1) if remaining > 1 else 0.0
+            seen = set(range(head_count))
+            for idx_pos in range(remaining):
+                idx = head_count + int(round(idx_pos * step))
+                if idx < total and idx not in seen:
+                    seen.add(idx)
+                    sampled.append(nodes[idx])
+    return sampled
+
+
+def _is_semantic_attr_selector(item_selector: str) -> bool:
+    lowered = item_selector.lower()
+    return any(marker in lowered for marker in _SEMANTIC_ATTR_MARKERS)
+
+
+def _is_filter_or_nav_container(item_selector: str, sample_nodes: Sequence[Selector]) -> bool:
+    if any(tok in item_selector.lower() for tok in _FILTER_NAV_TOKENS):
+        return True
+    if not sample_nodes:
+        return False
+    probe = sample_nodes[:8]
+    filter_marker_hits = 0
+    checkbox_or_short_label_hits = 0
+    for node in probe:
+        el = node.root
+        attrib = getattr(el, "attrib", {})
+        parts = [
+            str(attrib.get("class") or ""),
+            str(attrib.get("id") or ""),
+            str(attrib.get("role") or ""),
+            str(attrib.get("data-testid") or ""),
+        ]
+        getparent = getattr(el, "getparent", None)
+        parent = getparent() if callable(getparent) else None
+        if parent is not None:
+            p_attrib = getattr(parent, "attrib", {})
+            parts.append(str(p_attrib.get("class") or ""))
+            parts.append(str(p_attrib.get("id") or ""))
+        blob = " ".join(parts).lower()
+        if any(tok in blob for tok in _FILTER_NAV_TOKENS):
+            filter_marker_hits += 1
+        else:
+            first_link = node.css("a[href]")[:1]
+            if first_link:
+                link_cls = str(first_link[0].attrib.get("class") or "").lower()
+                if any(tok in link_cls for tok in _FILTER_NAV_TOKENS):
+                    filter_marker_hits += 1
+
+        if node.css('input[type="checkbox"], input[type="radio"]'):
+            checkbox_or_short_label_hits += 1
+        elif node.css("label") and not node.css("h1, h2, h3, h4"):
+            node_words = _node_direct_text(node).split()
+            if len(node_words) <= 3:
+                checkbox_or_short_label_hits += 1
+
+    half = max(1, len(probe) // 2)
+    return filter_marker_hits >= half or checkbox_or_short_label_hits >= half
+
+
 def _prescan_semantic_containers(
     scope_roots: Sequence[Selector],
     root: Selector,
@@ -1269,6 +1507,7 @@ def _prescan_semantic_containers(
     """Fast C-level XPath pre-scan for high-signal repeating cards regardless of DOM size."""
     value_counts: dict[tuple[str, str, str], int] = defaultdict(int)
     presence_counts: dict[tuple[str, str], int] = defaultdict(int)
+    class_counts: dict[tuple[str, str], int] = defaultdict(int)
 
     for scope_node in scope_roots:
         for node in scope_node.xpath(_PRESCAN_SEMANTIC_XPATH)[:600]:
@@ -1288,10 +1527,13 @@ def _prescan_semantic_containers(
                     value_counts[(tag, attr_name, attr_val)] += 1
             if role == "listitem":
                 value_counts[(tag, "role", role)] += 1
-            for attr_name in ("data-product-id", "data-asin"):
+            for attr_name in _GROUP_PRESENCE_ATTRS:
                 attr_val = str(attrib.get(attr_name) or "").strip()
                 if attr_val:
                     presence_counts[(tag, attr_name)] += 1
+            best_cls = _preferred_class(_clean_semantic_classes(str(attrib.get("class") or "")))
+            if best_cls is not None:
+                class_counts[(tag, best_cls)] += 1
 
     _ = root
     for (c_tag, attr_name, attr_val), count in value_counts.items():
@@ -1307,6 +1549,14 @@ def _prescan_semantic_containers(
         if count >= min_children:
             register_candidate(
                 f"css:{c_tag}[{attr_name}]",
+                c_tag,
+                min_count=min_children,
+            )
+    for (c_tag, best_cls), count in class_counts.items():
+        min_children = 3 if c_tag == "a" else 2
+        if count >= min_children:
+            register_candidate(
+                f"css:{c_tag}.{best_cls}",
                 c_tag,
                 min_count=min_children,
             )
@@ -1355,9 +1605,15 @@ def _discover_repeating_groups(
         p_role = str(p_attrib.get("role") or "").strip().lower()
         if p_tag in _CHROME_TAGS or p_role in _CHROME_ROLES:
             continue
+        p_marker_blob = f"{p_attrib.get('class') or ''} {p_attrib.get('id') or ''}".lower()
+        if p_tag not in {"body", "html", "main"} and any(
+            tok in p_marker_blob for tok in _SKIP_FILTER_SUBTREE_TOKENS
+        ):
+            continue
         walked += 1
 
         buckets: dict[tuple[str, tuple[str, ...]], list[Any]] = defaultdict(list)
+        hashed_module_buckets: dict[tuple[str, str], list[Any]] = defaultdict(list)
         attr_value_buckets: dict[tuple[str, str, str], list[Any]] = defaultdict(list)
         attr_presence_buckets: dict[tuple[str, str], list[Any]] = defaultdict(list)
 
@@ -1373,8 +1629,17 @@ def _discover_repeating_groups(
             is_anchor_card = c_tag == "a" and _has_structured_children(child)
             if c_tag not in _CONTAINER_TAGS and not is_anchor_card:
                 continue
-            classes = _clean_semantic_classes(str(c_attrib.get("class") or ""))
+            raw_cls_str = str(c_attrib.get("class") or "")
+            classes = _clean_semantic_classes(raw_cls_str)
             buckets[(c_tag, classes)].append(child)
+
+            if not classes and raw_cls_str:
+                seen_prefixes: set[str] = set()
+                for tok in raw_cls_str.split():
+                    stable = _extract_stable_module_token(tok)
+                    if stable is not None and stable not in seen_prefixes:
+                        seen_prefixes.add(stable)
+                        hashed_module_buckets[(c_tag, stable)].append(child)
 
             for attr_name in _GROUP_VALUE_ATTRS:
                 attr_val = str(c_attrib.get(attr_name) or "").strip()
@@ -1402,6 +1667,20 @@ def _discover_repeating_groups(
                 cand_selectors.append(f"css:{c_tag}")
 
             for item_sel in cand_selectors:
+                _register_candidate(item_sel, c_tag, min_count=min_children)
+
+        for (c_tag, stable_prefix), children in hashed_module_buckets.items():
+            min_children = 3 if c_tag == "a" else 2
+            if len(children) < min_children:
+                continue
+            item_sel = f'css:{c_tag}[class*="{stable_prefix}"]'
+            if assess_selector_hygiene(item_sel, role="item").is_fragile:
+                continue
+            try:
+                matched = list(root.css(item_sel[4:]))
+            except Exception:
+                continue
+            if min_children <= len(matched) <= max(len(children) * 2, len(children) + 4):
                 _register_candidate(item_sel, c_tag, min_count=min_children)
 
         for (c_tag, attr_name, attr_val), children in attr_value_buckets.items():
@@ -1446,7 +1725,7 @@ def _build_dom_candidate(
     anchor_prefixes: set[tuple[str, str]],
     bump_version: bool = True,
 ) -> tuple[float, SelectorConfig] | None:
-    sample_nodes = nodes[:15]
+    sample_nodes = _stride_sample(nodes, max_items=20, head_count=8)
     sample_len = len(sample_nodes)
     if sample_len == 0:
         return None
@@ -1549,7 +1828,7 @@ def _build_dom_candidate(
                 and schema_by_name[extra_name].required
             )
         ):
-            doc_company = _pick_document_company_selector(root)
+            doc_company = _pick_document_company_selector(root, doc_url=doc_url)
             if doc_company is not None:
                 extra_fields["company"] = doc_company
 
@@ -1578,16 +1857,37 @@ def _build_dom_candidate(
     if not fields and not extra_fields:
         return None
 
-    # Score container candidate by schema coverage, anchor overlap, and semantic cleanliness
-    score = min(len(nodes), 50) * 0.5
-    if item_tag in {"article", "li", "tr"}:
+    # Score container candidate by card richness, schema coverage, and filter/nav resistance
+    has_link = use_self_href or (link_css is not None)
+    extracted_signal_count = (
+        len([k for k in fields if k != "external_id"]) + len(extra_fields)
+    )
+    has_heading_or_price = ("price" in extra_fields) or any(
+        rel.split(".", 1)[0].split(" ", 1)[0] in _HEADING_TAGS for rel in text_cands
+    )
+    is_filter_nav = _is_filter_or_nav_container(item_selector, sample_nodes)
+
+    score = min(len(nodes), 20) * 0.3
+    if item_tag in {"article", "tr"}:
+        score += 6.0
+    elif item_tag == "li" and not is_filter_nav and extracted_signal_count >= 2:
+        score += 4.0
+
+    if _is_semantic_attr_selector(item_selector):
+        score += 18.0 if "=" in item_selector else 14.0
+    elif '[class*="' in item_selector:
         score += 8.0
-    if "[" in item_selector and "=" in item_selector:
-        score += 7.0
-    elif "[" in item_selector:
-        score += 5.0
     elif "." in item_selector:
         score += 4.0
+
+    if has_link and extracted_signal_count >= 2:
+        score += 14.0
+    if has_link and len(text_cands) >= 2:
+        score += 8.0
+    if has_heading_or_price:
+        score += 6.0
+    if is_filter_nav:
+        score -= 60.0
 
     for fspec in schema.fields:
         core_name = resolve_core_field(fspec.name)
@@ -1745,7 +2045,17 @@ def synthesize_repeating_dom_candidates(
 
     scored = [(score, sel, spec) for sel, (score, spec) in scored_by_sel.items()]
     scored.sort(key=lambda row: (-row[0], row[1]))
-    return scored[:max_candidates]
+    top = scored[:max_candidates]
+    if len(scored) > max_candidates and not any(
+        _is_semantic_attr_selector(sel) for _, sel, _ in top
+    ):
+        top_semantic = next(
+            (row for row in scored[max_candidates:] if _is_semantic_attr_selector(row[1])),
+            None,
+        )
+        if top_semantic is not None:
+            top = [*top[: max(0, max_candidates - 1)], top_semantic]
+    return top
 
 
 def _synthesize_dom_repeating(
