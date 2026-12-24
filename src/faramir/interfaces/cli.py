@@ -9,7 +9,7 @@ import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 import typer
@@ -26,7 +26,13 @@ from faramir.domain.compile import (
     CompileRecipe,
     CompileSortOrder,
 )
-from faramir.domain.enums import AutoHealMode, ConnectorType, QuarantineStatus, RunStatus
+from faramir.domain.enums import (
+    AutoHealMode,
+    ConnectorType,
+    HttpProfile,
+    QuarantineStatus,
+    RunStatus,
+)
 from faramir.domain.exceptions import (
     FetchError,
     NeedsPaidApiError,
@@ -34,7 +40,7 @@ from faramir.domain.exceptions import (
     RecipeError,
     SelectorConfigError,
 )
-from faramir.domain.models import RawDocument, SourceConfig
+from faramir.domain.models import RawDocument, SourceConfig, validate_proxy_url
 from faramir.domain.schemas import (
     PRESET_SCHEMAS,
     CustomPresetTemplate,
@@ -618,6 +624,20 @@ def add(
             help="Per-source inline auto-heal mode on quarantine (off, deterministic, full).",
         ),
     ] = AutoHealMode.OFF.value,
+    http_profile: Annotated[
+        str,
+        typer.Option(
+            "--http-profile",
+            help="HTTP transport profile (polite or browser).",
+        ),
+    ] = HttpProfile.POLITE.value,
+    proxy: Annotated[
+        str | None,
+        typer.Option(
+            "--proxy",
+            help="Optional HTTP/HTTPS/SOCKS5 proxy URL for this source.",
+        ),
+    ] = None,
 ) -> None:
     """Auto-detect a public source URL, preview 3 rows, and append it to config.yaml."""
     try:
@@ -627,6 +647,21 @@ def add(
         raise typer.BadParameter(
             f"Invalid --auto-heal {auto_heal!r}. Expected one of: {valid}."
         ) from exc
+
+    try:
+        parsed_http_profile = HttpProfile(http_profile.strip().lower())
+    except ValueError as exc:
+        valid = ", ".join(p.value for p in HttpProfile)
+        raise typer.BadParameter(
+            f"Invalid --http-profile {http_profile!r}. Expected one of: {valid}."
+        ) from exc
+
+    parsed_proxy: str | None = None
+    if proxy is not None:
+        try:
+            parsed_proxy = validate_proxy_url(proxy.strip())
+        except ValueError as exc:
+            raise typer.BadParameter(f"Invalid --proxy: {exc}") from exc
 
     resolved_config = resolve_config_path(config)
     if not resolved_config.is_file():
@@ -675,13 +710,18 @@ def add(
     rich_enabled = _use_rich(ctx)
 
     try:
+        discovery_kwargs: dict[str, Any] = {
+            "enable_llm": not no_llm,
+            "memory_dir": resolved_config.resolve().parent / "memory",
+            "allow_browser_fallback": allow_browser,
+        }
+        if parsed_http_profile != HttpProfile.POLITE:
+            discovery_kwargs["http_profile"] = parsed_http_profile
+        if parsed_proxy is not None:
+            discovery_kwargs["proxy_url"] = parsed_proxy
         with (
             status_spinner("Discovering public source...", enabled=rich_enabled),
-            build_discovery_service(
-                enable_llm=not no_llm,
-                memory_dir=resolved_config.resolve().parent / "memory",
-                allow_browser_fallback=allow_browser,
-            ) as discovery,
+            build_discovery_service(**discovery_kwargs) as discovery,
         ):
             preview = discovery.service.discover(
                 url,
@@ -693,7 +733,7 @@ def add(
                 allow_browser_fallback=allow_browser,
                 crawl_details=crawl_details,
             )
-    except (PolicyBlockedError, NeedsPaidApiError, FetchError, ValueError) as exc:
+    except (PolicyBlockedError, NeedsPaidApiError, FetchError, ValueError, RuntimeError) as exc:
         typer.echo(f"Discovery failed: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
 
@@ -752,6 +792,8 @@ def add(
             preset=effective_preset,
             fields=effective_fields,
             allow_browser_fallback=effective_allow_browser,
+            http_profile=parsed_http_profile,
+            proxy_url=parsed_proxy,
             auto_heal=parsed_auto_heal,
             selector_path=(
                 f"selectors/{preview.source_id}.yaml"

@@ -13,7 +13,7 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,6 +37,7 @@ from faramir.domain.enums import (
     AlertSeverity,
     AutoHealMode,
     ConnectorType,
+    HttpProfile,
     QuarantineStatus,
     RunStatus,
     SelectorOrigin,
@@ -114,6 +115,10 @@ from faramir.infrastructure.http import (
     ProtegoRobotsPolicy,
     validate_public_http_url,
 )
+from faramir.infrastructure.http.curl_cffi_fetcher import (
+    CurlCffiHttpFetcher,
+    is_curl_cffi_available,
+)
 from faramir.infrastructure.llm import OpenAICompatibleRepairer
 from faramir.infrastructure.memory_store import FileSiteMemoryStore, split_markdown_frontmatter
 from faramir.pipeline.deduplicator import TwoStageDeduplicator
@@ -135,6 +140,7 @@ from faramir.ports.repositories import (
 )
 
 logger = logging.getLogger(__name__)
+_WAF_FAST_FAIL_STATUSES: frozenset[int] = frozenset({429, 430, 503})
 
 
 @runtime_checkable
@@ -789,6 +795,12 @@ def append_source_to_config(
         source_dict["fields"] = [spec.model_dump(mode="json") for spec in source.fields]
     if source.allow_browser_fallback:
         source_dict["allow_browser_fallback"] = True
+    if source.http_profile != HttpProfile.POLITE:
+        source_dict["http_profile"] = source.http_profile.value
+    if source.proxy_url is not None:
+        source_dict["proxy_url"] = source.proxy_url
+    if source.storage_state_path is not None:
+        source_dict["storage_state_path"] = source.storage_state_path
     if source.auto_heal != AutoHealMode.OFF:
         source_dict["auto_heal"] = source.auto_heal.value
     if source.extra_params:
@@ -1341,6 +1353,8 @@ def build_source_config_from_preview(
     preset: ExtractionPreset = ExtractionPreset.MENTION,
     fields: Sequence[ExtractionFieldSpec] = (),
     allow_browser_fallback: bool = False,
+    http_profile: HttpProfile = HttpProfile.POLITE,
+    proxy_url: str | None = None,
     auto_heal: AutoHealMode = AutoHealMode.OFF,
     selector_yaml_override: str | None = None,
 ) -> tuple[SourceConfig, str | None]:
@@ -1376,6 +1390,8 @@ def build_source_config_from_preview(
         preset=effective_preset,
         fields=effective_fields,
         allow_browser_fallback=effective_allow_browser,
+        http_profile=http_profile,
+        proxy_url=proxy_url,
         auto_heal=auto_heal,
         selector_path=(
             f"selectors/{preview.source_id}.yaml" if selector_yaml is not None else None
@@ -1478,6 +1494,7 @@ class DiscoveryContainer:
     llm_enabled: bool
     cancel_token: CancellationToken | None = None
     probe_http_client: httpx.Client | None = None
+    curl_fetcher: CurlCffiHttpFetcher | None = None
     _closed: bool = field(default=False, init=False, repr=False)
 
     def __enter__(self) -> DiscoveryContainer:
@@ -1497,17 +1514,22 @@ class DiscoveryContainer:
             return
         self._closed = True
         if self.cancel_token is not None:
+            if self.curl_fetcher is not None:
+                self.cancel_token.unregister(self.curl_fetcher)
             if self.llm_client is not None:
                 self.cancel_token.unregister(self.llm_client)
             if self.probe_http_client is not None:
                 self.cancel_token.unregister(self.probe_http_client)
             self.cancel_token.unregister(self.http_client)
+        _close_quietly(self.curl_fetcher, "curl_fetcher")
         _close_quietly(self.llm_client, "llm_client")
         _close_quietly(self.probe_http_client, "probe_http_client")
         _close_quietly(self.http_client, "http_client")
 
 
-def _build_cookie_free_probe_client(*, timeout: float = 30.0) -> httpx.Client:
+def _build_cookie_free_probe_client(
+    *, timeout: float = 30.0, proxy_url: str | None = None
+) -> httpx.Client:
     """Create an isolated httpx.Client that never sends or retains cookies/auth headers."""
 
     def _strip_auth_headers(request: httpx.Request) -> None:
@@ -1521,13 +1543,16 @@ def _build_cookie_free_probe_client(*, timeout: float = 30.0) -> httpx.Client:
         if client is not None:
             client.cookies.clear()
 
-    client = httpx.Client(
-        timeout=timeout,
-        event_hooks={
+    client_kwargs: dict[str, Any] = {
+        "timeout": timeout,
+        "event_hooks": {
             "request": [_strip_auth_headers],
             "response": [_clear_cookies],
         },
-    )
+    }
+    if proxy_url is not None:
+        client_kwargs["proxy"] = proxy_url
+    client = httpx.Client(**client_kwargs)
     return client
 
 
@@ -1540,11 +1565,14 @@ def build_discovery_service(
     cancel_token: CancellationToken | None = None,
     memory_dir: Path | None = None,
     allow_browser_fallback: bool = False,
+    http_profile: HttpProfile = HttpProfile.POLITE,
+    proxy_url: str | None = None,
 ) -> DiscoveryContainer:
     """Wire an HTTP-only SourceDiscoveryService with optional boundary-guarded LLM drafting."""
     http_client: httpx.Client | None = None
     probe_http_client: httpx.Client | None = None
     llm_client: httpx.Client | None = None
+    curl_fetcher: CurlCffiHttpFetcher | None = None
     try:
         env = os.environ if environ is None else environ
         allow_private_hosts = _parse_bool_env(env, "FARAMIR_ALLOW_PRIVATE_HOSTS", False)
@@ -1552,36 +1580,65 @@ def build_discovery_service(
             validate_public_http_url,
             allow_private_hosts=allow_private_hosts,
         )
-        http_client = httpx.Client(timeout=30.0)
+        http_client = (
+            httpx.Client(timeout=30.0, proxy=proxy_url)
+            if proxy_url is not None
+            else httpx.Client(timeout=30.0)
+        )
         if cancel_token is not None:
             cancel_token.register(http_client)
-        probe_http_client = _build_cookie_free_probe_client(timeout=30.0)
+        probe_http_client = _build_cookie_free_probe_client(
+            timeout=30.0, proxy_url=proxy_url
+        )
         if cancel_token is not None:
             cancel_token.register(probe_http_client)
         robots = ProtegoRobotsPolicy(http_client, user_agent=user_agent)
         rate_limiter = DomainRateLimiter(default_interval_seconds=default_rate_limit_seconds)
         memory_store = FileSiteMemoryStore(memory_dir) if memory_dir is not None else None
-        http_fetcher = CompliantHttpFetcher(
-            http_client,
-            robots,
-            rate_limiter,
-            http_cache=None,
-            user_agent=user_agent,
-            url_validator=url_validator,
-        )
+        waf_fast_fail = _WAF_FAST_FAIL_STATUSES if allow_browser_fallback else frozenset()
+        primary_fetcher: Fetcher
+        if http_profile == HttpProfile.BROWSER or (
+            allow_browser_fallback and is_curl_cffi_available()
+        ):
+            curl_fetcher = CurlCffiHttpFetcher(
+                robots,
+                rate_limiter,
+                http_cache=None,
+                proxy_url=proxy_url,
+                cancel_token=cancel_token,
+                url_validator=url_validator,
+                fast_fail_waf_statuses=waf_fast_fail,
+                robots_user_agent=user_agent,
+            )
+            primary_fetcher = curl_fetcher
+        else:
+            primary_fetcher = CompliantHttpFetcher(
+                http_client,
+                robots,
+                rate_limiter,
+                http_cache=None,
+                user_agent=user_agent,
+                cancel_token=cancel_token,
+                url_validator=url_validator,
+                proxy_url=proxy_url,
+                fast_fail_waf_statuses=waf_fast_fail,
+            )
         direct_http_fetcher = CompliantHttpFetcher(
             probe_http_client,
             robots,
             rate_limiter,
             http_cache=None,
             user_agent=user_agent,
+            cancel_token=cancel_token,
             url_validator=url_validator,
+            proxy_url=proxy_url,
         )
         fetcher: Fetcher = (
             FallbackBrowserFetcher(
-                primary=http_fetcher,
+                primary=primary_fetcher,
                 browser_renderer=PlaywrightBrowserRenderer(
-                    allow_private_hosts=allow_private_hosts
+                    allow_private_hosts=allow_private_hosts,
+                    proxy_url=proxy_url,
                 ),
                 robots_policy=robots,
                 rate_limiter=rate_limiter,
@@ -1591,7 +1648,7 @@ def build_discovery_service(
                 capture_json_responses=True,
             )
             if allow_browser_fallback
-            else http_fetcher
+            else primary_fetcher
         )
         registry = build_default_registry()
         validator = DataContractValidator()
@@ -1690,15 +1747,19 @@ def build_discovery_service(
             llm_enabled=llm_enabled,
             cancel_token=cancel_token,
             probe_http_client=probe_http_client,
+            curl_fetcher=curl_fetcher,
         )
     except Exception:
         if cancel_token is not None:
+            if curl_fetcher is not None:
+                cancel_token.unregister(curl_fetcher)
             if llm_client is not None:
                 cancel_token.unregister(llm_client)
             if probe_http_client is not None:
                 cancel_token.unregister(probe_http_client)
             if http_client is not None:
                 cancel_token.unregister(http_client)
+        _close_quietly(curl_fetcher, "curl_fetcher")
         _close_quietly(llm_client, "llm_client")
         _close_quietly(probe_http_client, "probe_http_client")
         _close_quietly(http_client, "http_client")
@@ -1736,6 +1797,8 @@ class AppContainer:
     browser_renderer: BrowserRenderer | None = None
     config_dir: Path | None = None
     change_repo: ChangeEventRepository | None = None
+    allow_private_hosts: bool = False
+    url_validator: Callable[[str], str] | None = None
     _closed: bool = field(default=False, init=False, repr=False)
 
     def __enter__(self) -> AppContainer:
@@ -1993,6 +2056,8 @@ def build_container(
             browser_renderer=PlaywrightBrowserRenderer(allow_private_hosts=allow_private_hosts),
             config_dir=config_dir,
             change_repo=change_repo,
+            allow_private_hosts=allow_private_hosts,
+            url_validator=url_validator,
         )
     except Exception:
         if cancel_token is not None:
@@ -2615,6 +2680,108 @@ def _run_inline_auto_heal(
     )
 
 
+def _resolve_source_storage_state_path(
+    source: SourceConfig,
+    config_dir: Path | None,
+) -> Path | None:
+    if source.storage_state_path is None:
+        return None
+    candidate = Path(source.storage_state_path)
+    if config_dir is not None and not candidate.is_absolute():
+        return (config_dir / candidate).resolve()
+    return candidate
+
+
+def _build_source_fetcher(
+    container: AppContainer,
+    source: SourceConfig,
+    *,
+    effective_spec: SelectorConfig,
+    effective_token: CancellationToken | None,
+    source_resources: list[object],
+) -> Fetcher:
+    waf_fast_fail = _WAF_FAST_FAIL_STATUSES if source.allow_browser_fallback else frozenset()
+    can_build_custom = container.robots is not None and container.rate_limiter is not None
+
+    primary_fetcher: Fetcher = container.fetcher
+    if can_build_custom and container.robots is not None and container.rate_limiter is not None:
+        if source.http_profile == HttpProfile.BROWSER or (
+            source.allow_browser_fallback and is_curl_cffi_available()
+        ):
+            curl_fetcher = CurlCffiHttpFetcher(
+                container.robots,
+                container.rate_limiter,
+                http_cache=container.http_cache,
+                proxy_url=source.proxy_url,
+                cancel_token=effective_token,
+                url_validator=container.url_validator,
+                fast_fail_waf_statuses=waf_fast_fail,
+                robots_user_agent=container.config.user_agent,
+            )
+            source_resources.append(curl_fetcher)
+            primary_fetcher = curl_fetcher
+        elif source.proxy_url is not None:
+            proxy_client = httpx.Client(timeout=30.0, proxy=source.proxy_url)
+            if effective_token is not None:
+                effective_token.register(proxy_client)
+            source_resources.append(proxy_client)
+            primary_fetcher = CompliantHttpFetcher(
+                proxy_client,
+                container.robots,
+                container.rate_limiter,
+                http_cache=container.http_cache,
+                user_agent=container.config.user_agent,
+                cancel_token=effective_token,
+                url_validator=container.url_validator,
+                proxy_url=source.proxy_url,
+                fast_fail_waf_statuses=waf_fast_fail,
+            )
+        elif waf_fast_fail:
+            primary_fetcher = CompliantHttpFetcher(
+                container.http_client,
+                container.robots,
+                container.rate_limiter,
+                http_cache=container.http_cache,
+                user_agent=container.config.user_agent,
+                cancel_token=effective_token,
+                url_validator=container.url_validator,
+                fast_fail_waf_statuses=waf_fast_fail,
+            )
+
+    if not (
+        source.allow_browser_fallback
+        and container.robots is not None
+        and container.rate_limiter is not None
+    ):
+        return primary_fetcher
+
+    resolved_storage_state = _resolve_source_storage_state_path(source, container.config_dir)
+    effective_renderer: BrowserRenderer | None
+    if source.proxy_url is not None or resolved_storage_state is not None:
+        effective_renderer = PlaywrightBrowserRenderer(
+            allow_private_hosts=container.allow_private_hosts,
+            proxy_url=source.proxy_url,
+            storage_state_path=resolved_storage_state,
+        )
+    else:
+        effective_renderer = container.browser_renderer
+
+    if effective_renderer is None:
+        return primary_fetcher
+
+    return FallbackBrowserFetcher(
+        primary=primary_fetcher,
+        browser_renderer=effective_renderer,
+        robots_policy=container.robots,
+        rate_limiter=container.rate_limiter,
+        user_agent=container.config.user_agent,
+        memory_store=container.memory_store,
+        cancel_token=effective_token,
+        load_more=effective_spec.load_more,
+        load_more_url=(source.base_url if effective_spec.load_more is not None else None),
+    )
+
+
 def run_single_source(
     container: AppContainer,
     source: SourceConfig,
@@ -2645,84 +2812,82 @@ def run_single_source(
             source.base_url,
             "load_more requires allow_browser_fallback: true in source config",
         )
-    effective_fetcher: Fetcher = container.fetcher
-    if (
-        source.allow_browser_fallback
-        and container.robots is not None
-        and container.rate_limiter is not None
-        and container.browser_renderer is not None
-    ):
-        effective_fetcher = FallbackBrowserFetcher(
-            primary=container.fetcher,
-            browser_renderer=container.browser_renderer,
-            robots_policy=container.robots,
-            rate_limiter=container.rate_limiter,
-            user_agent=container.config.user_agent,
-            memory_store=container.memory_store,
-            cancel_token=effective_token,
-            load_more=effective_spec.load_more,
-            load_more_url=(
-                source.base_url if effective_spec.load_more is not None else None
-            ),
+    source_resources: list[object] = []
+    try:
+        effective_fetcher = _build_source_fetcher(
+            container,
+            source,
+            effective_spec=effective_spec,
+            effective_token=effective_token,
+            source_resources=source_resources,
         )
-    connector = container.registry.create(source.connector_type, effective_fetcher)
-    inline_auto_heal = source.auto_heal != AutoHealMode.OFF
-    effective_defer = inline_auto_heal if defer_quarantine_alert is None else defer_quarantine_alert
-    run = container.orchestrator.run_source(
-        source=source,
-        connector=connector,
-        selector_config=effective_spec,
-        selector_version=selector_version,
-        contract=contract,
-        cancel_token=effective_token,
-        defer_quarantine_alert=effective_defer,
-    )
-    if (
-        inline_auto_heal
-        and isinstance(run, ScrapeRun)
-        and run.status == RunStatus.QUARANTINED
-    ):
-        deferred = bool(run.run_meta.get("quarantine_alert_deferred"))
-        if effective_token is not None and effective_token.is_cancelled:
+        connector = container.registry.create(source.connector_type, effective_fetcher)
+        inline_auto_heal = source.auto_heal != AutoHealMode.OFF
+        effective_defer = (
+            inline_auto_heal if defer_quarantine_alert is None else defer_quarantine_alert
+        )
+        run = container.orchestrator.run_source(
+            source=source,
+            connector=connector,
+            selector_config=effective_spec,
+            selector_version=selector_version,
+            contract=contract,
+            cancel_token=effective_token,
+            defer_quarantine_alert=effective_defer,
+        )
+        if (
+            inline_auto_heal
+            and isinstance(run, ScrapeRun)
+            and run.status == RunStatus.QUARANTINED
+        ):
+            deferred = bool(run.run_meta.get("quarantine_alert_deferred"))
+            if effective_token is not None and effective_token.is_cancelled:
+                if deferred:
+                    _emit_deferred_quarantine_or_recovery_alert(
+                        container,
+                        source,
+                        run,
+                        fallback_status="cancelled",
+                    )
+                return run
+            try:
+                healed_run = _run_inline_auto_heal(
+                    container,
+                    source,
+                    run,
+                    active_record=active_record,
+                    connector=connector,
+                    contract=contract,
+                    cancel_token=effective_token,
+                    deadline_monotonic=deadline_monotonic,
+                    environ=environ,
+                )
+            except BaseException as exc:
+                if deferred:
+                    fallback_status = (
+                        "cancelled" if isinstance(exc, JobCancelledError) else "error"
+                    )
+                    _emit_deferred_quarantine_or_recovery_alert(
+                        container,
+                        source,
+                        run,
+                        fallback_status=fallback_status,
+                    )
+                raise
             if deferred:
                 _emit_deferred_quarantine_or_recovery_alert(
                     container,
                     source,
-                    run,
-                    fallback_status="cancelled",
+                    healed_run,
+                    fallback_status="missing_batch",
                 )
-            return run
-        try:
-            healed_run = _run_inline_auto_heal(
-                container,
-                source,
-                run,
-                active_record=active_record,
-                connector=connector,
-                contract=contract,
-                cancel_token=effective_token,
-                deadline_monotonic=deadline_monotonic,
-                environ=environ,
-            )
-        except BaseException as exc:
-            if deferred:
-                fallback_status = "cancelled" if isinstance(exc, JobCancelledError) else "error"
-                _emit_deferred_quarantine_or_recovery_alert(
-                    container,
-                    source,
-                    run,
-                    fallback_status=fallback_status,
-                )
-            raise
-        if deferred:
-            _emit_deferred_quarantine_or_recovery_alert(
-                container,
-                source,
-                healed_run,
-                fallback_status="missing_batch",
-            )
-        return healed_run
-    return run
+            return healed_run
+        return run
+    finally:
+        for resource in reversed(source_resources):
+            if effective_token is not None and hasattr(resource, "close"):
+                effective_token.unregister(resource)
+            _close_quietly(resource, type(resource).__name__)
 
 
 def run_configured_sources(
