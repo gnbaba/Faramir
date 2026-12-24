@@ -45,13 +45,66 @@ _VERSION_HASH_SUFFIX_RE = re.compile(r"\+[0-9a-fA-F]{8}$")
 _SAFE_CSS_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _SAFE_JSON_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _CURRENCY_RE = re.compile(r"(?:[$€£¥₹]|USD|EUR|GBP|CAD|AUD)\s*\d|\d[\d,.]*\s*(?:USD|EUR|GBP)")
+_FREE_PRICE_RE = re.compile(
+    r"^(?:free(?:\s+to\s+play)?|free\s+download|gratis)$", re.IGNORECASE
+)
 _WHITESPACE_RE = re.compile(r"\s+")
+_SAFE_ATTR_VAL_RE = re.compile(r"^[A-Za-z0-9_.:/-]{2,80}$")
 
 _CHROME_TAGS = frozenset(
     {"nav", "header", "footer", "aside", "form", "script", "style", "noscript", "svg"}
 )
+_HIDDEN_ACCESSIBILITY_CLASSES = frozenset(
+    {
+        "d-none",
+        "sr-only",
+        "visually-hidden",
+        "screen-reader-text",
+        "a-offscreen",
+        "visuallyhidden",
+        "u-sr-only",
+    }
+)
+_GROUP_VALUE_ATTRS: tuple[str, ...] = ("data-component-type", "data-testid", "itemtype")
+_GROUP_PRESENCE_ATTRS: tuple[str, ...] = (
+    "data-product-id",
+    "data-asin",
+    "data-item-id",
+    "data-job-id",
+)
+_GROUP_ALLOWED_ROLES = frozenset({"listitem", "row", "article"})
+_ATS_VENDOR_NAMES = frozenset(
+    {
+        "greenhouse",
+        "lever",
+        "ashby",
+        "workday",
+        "smartrecruiters",
+        "breezy",
+        "recruitee",
+        "workable",
+        "jobvite",
+        "icims",
+        "bamboohr",
+        "taleo",
+    }
+)
+_TITLE_AT_COMPANY_PATTERN = (
+    r"(?i)(?:Jobs|Careers|Openings|Roles|Positions)\s+(?:at|@)\s+"
+    r"([^|\-–—]+?)(?:\s*[|\-–—]|\s*$)"
+)
+_TITLE_PREFIX_COMPANY_PATTERN = (
+    r"(?i)^\s*([^|\-–—]{2,60}?)\s*(?:[|\-–—:]\s*)?(?:Jobs|Careers|Openings)\b"
+)
+_EXPLICIT_PRICE_SELECTORS: tuple[str, ...] = (
+    "css:.a-price .a-offscreen::text",
+    "css:.discount_final_price::text",
+    "css:.search_price::text",
+    'css:[itemprop="price"]::attr(content)',
+    'css:[itemprop="price"]::text',
+)
 _UTILITY_CLASS_RE = re.compile(
-    r"^(?:col|row|g|gx|gy|gap|p|pt|pb|pl|pr|px|py|m|mt|mb|ml|mr|mx|my|d|w|h|min-w|max-w|"
+    r"^(?:col|sg-col|row|g|gx|gy|gap|p|pt|pb|pl|pr|px|py|m|mt|mb|ml|mr|mx|my|d|w|h|min-w|max-w|"
     r"flex|grid|items|justify|self|text|font|leading|tracking|bg|border|rounded|shadow|"
     r"overflow|position|relative|absolute|fixed|sticky|z|opacity|cursor|sr-only|"
     r"lh|color-fg|color-bg|f\d|float)(?:-|$)",
@@ -64,6 +117,8 @@ _ID_ATTR_CANDIDATES = (
     "data-id",
     "data-item-id",
     "data-product-id",
+    "data-asin",
+    "data-ds-appid",
     "data-job-id",
     "data-sku",
     "id",
@@ -570,6 +625,23 @@ def synthesize_detail_link_selectors(
                 continue
             selector_hits[cand_sel] += 1
 
+    # Synthesize path-prefix anchor selectors (e.g. a[href*="/products/"]) for utility themes
+    prefix_counts: dict[str, int] = defaultdict(int)
+    for t_url in heuristic_urls:
+        segs = [s for s in urlsplit(t_url).path.split("/") if s]
+        if len(segs) >= 2:
+            parent_seg = segs[-2]
+            if _SAFE_ATTR_VAL_RE.fullmatch(parent_seg):
+                prefix_counts[f"/{parent_seg}/"] += 1
+    for prefix, count in prefix_counts.items():
+        if count * 5 >= len(heuristic_urls) * 3:
+            for cand_sel in (
+                f'css:main a[href*="{prefix}"]::attr(href)',
+                f'css:a[href*="{prefix}"]::attr(href)',
+            ):
+                if not assess_selector_hygiene(cand_sel, role="detail_link").is_fragile:
+                    selector_hits[cand_sel] = max(selector_hits[cand_sel], count)
+
     if not selector_hits:
         return []
 
@@ -681,6 +753,13 @@ def _relative_css_for_element(
             return f"{p_tag}.{p_cls} {tag}"
         if p_tag in _HEADING_TAGS:
             return f"{p_tag} {tag}"
+        if p_tag == "a":
+            gp_fn = getattr(parent, "getparent", None)
+            grandparent = gp_fn() if callable(gp_fn) else None
+            if grandparent is not None and grandparent is not item_root:
+                gp_tag = str(getattr(grandparent, "tag", "")).lower()
+                if gp_tag in _HEADING_TAGS:
+                    return f"{gp_tag} a {tag}"
 
     _ = role
     return tag
@@ -765,6 +844,20 @@ def _pick_best_link_selector(
     return best_css, best_title_expr
 
 
+def _is_visually_hidden_within_item(node: Selector, item_root: Any) -> bool:
+    el = node.root
+    depth = 0
+    while el is not None and el is not item_root and depth < 16:
+        depth += 1
+        attrib = getattr(el, "attrib", {})
+        class_tokens = {tok.lower() for tok in str(attrib.get("class") or "").split()}
+        if class_tokens & _HIDDEN_ACCESSIBILITY_CLASSES:
+            return True
+        getparent = getattr(el, "getparent", None)
+        el = getparent() if callable(getparent) else None
+    return False
+
+
 def _collect_text_candidates(
     sample_nodes: Sequence[Selector],
 ) -> dict[str, list[tuple[str, str]]]:
@@ -773,6 +866,8 @@ def _collect_text_candidates(
     for item in sample_nodes:
         seen_in_item: set[str] = set()
         for el in item.css("h1, h2, h3, h4, p, span, div, time, dd, td, a, strong, em, small"):
+            if _is_visually_hidden_within_item(el, item.root):
+                continue
             direct_text = _collapse_ws(" ".join(el.xpath("./text()").getall()))
             if not direct_text:
                 continue
@@ -914,22 +1009,69 @@ def _pick_date_selector(
     return FieldSelector(expr=(f"css:{best_css}::text",), transform="parse_iso_or_fuzzy_utc")
 
 
+def _is_price_token(text: str) -> tuple[bool, bool]:
+    """Return (is_valid_price_token, is_numeric_price)."""
+    if not text or len(text) > 40:
+        return False, False
+    if coerce_extracted_field(text, ExtractionFieldType.PRICE) is not None:
+        return True, True
+    if _FREE_PRICE_RE.fullmatch(text) is not None:
+        return True, False
+    return False, False
+
+
 def _pick_price_selector(
+    sample_nodes: Sequence[Selector],
     text_cands: Mapping[str, list[tuple[str, str]]],
     *,
     sample_len: int,
 ) -> FieldSelector | None:
-    best_css: str | None = None
+    best_expr: str | None = None
     best_score = -1.0
+
+    # 1. Explicit production price patterns (Amazon .a-price .a-offscreen, Steam, microdata)
+    for expr in _EXPLICIT_PRICE_SELECTORS:
+        if not _is_valid_field_selector(expr):
+            continue
+        css_query = expr[4:]
+        extracted: list[str] = []
+        for item in sample_nodes:
+            vals = item.css(css_query).getall()
+            first = next((_collapse_ws(v) for v in vals if _collapse_ws(v)), None)
+            if first is not None:
+                extracted.append(first)
+        if not extracted:
+            continue
+        valid = 0
+        numeric_hits = 0
+        currency_hits = 0
+        for txt in extracted:
+            is_valid, is_num = _is_price_token(txt)
+            if is_valid:
+                valid += 1
+            if is_num:
+                numeric_hits += 1
+            if _CURRENCY_RE.search(txt) is not None:
+                currency_hits += 1
+        if numeric_hits == 0 or valid / sample_len < 0.5:
+            continue
+        score = (valid / sample_len) * 4.0 + (currency_hits / len(extracted)) * 2.5 + 2.0
+        if score > best_score:
+            best_score = score
+            best_expr = expr
+
+    # 2. General text candidates inside item cards
     for rel_css, rows in text_cands.items():
         texts = [r[0] for r in rows]
-        valid = sum(
-            1
-            for t in texts
-            if len(t) <= 40
-            and coerce_extracted_field(t, ExtractionFieldType.PRICE) is not None
-        )
-        if valid == 0 or valid / sample_len < 0.5:
+        valid = 0
+        numeric_hits = 0
+        for txt in texts:
+            is_valid, is_num = _is_price_token(txt)
+            if is_valid:
+                valid += 1
+            if is_num:
+                numeric_hits += 1
+        if numeric_hits == 0 or valid / sample_len < 0.5:
             continue
         currency_hits = sum(1 for t in texts if _CURRENCY_RE.search(t) is not None)
         cls_bonus = _hint_score(rel_css, [r[1] for r in rows], _FIELD_CLASS_HINTS["price"])
@@ -938,10 +1080,39 @@ def _pick_price_selector(
         score = (valid / sample_len) * 3.0 + (currency_hits / len(texts)) * 2.5 + cls_bonus
         if score > best_score:
             best_score = score
-            best_css = rel_css
-    if best_css is None:
+            best_expr = f"css:{rel_css}::text"
+
+    if best_expr is None:
         return None
-    return FieldSelector(expr=(f"css:{best_css}::text",), transform="strip")
+    return FieldSelector(expr=(best_expr,), transform="parse_price")
+
+
+def _pick_document_company_selector(root: Selector) -> FieldSelector | None:
+    """Derive a clean document-level company selector for single-company ATS job boards."""
+    og_site = _collapse_ws(
+        str(root.xpath('//meta[@property="og:site_name"]/@content').get() or "")
+    )
+    if 2 <= len(og_site) <= 60 and og_site.lower() not in _ATS_VENDOR_NAMES:
+        expr = 'xpath://meta[@property="og:site_name"]/@content'
+        if _is_valid_field_selector(expr):
+            return FieldSelector(expr=(expr,), transform="strip")
+
+    title_text = _collapse_ws(" ".join(root.xpath("//title/text()").getall()))
+    if title_text:
+        for pattern in (_TITLE_AT_COMPANY_PATTERN, _TITLE_PREFIX_COMPANY_PATTERN):
+            match = re.search(pattern, title_text)
+            if match is None:
+                continue
+            company = _collapse_ws(match.group(1))
+            if 2 <= len(company) <= 60 and company.lower() not in _ATS_VENDOR_NAMES:
+                expr = "xpath://title/text()"
+                if _is_valid_field_selector(expr):
+                    return FieldSelector(
+                        expr=(expr,),
+                        transform="regex_group",
+                        pattern=pattern,
+                    )
+    return None
 
 
 def _pick_hinted_extra_selector(
@@ -954,7 +1125,7 @@ def _pick_hinted_extra_selector(
     sample_len: int,
 ) -> FieldSelector | None:
     if field_type == ExtractionFieldType.PRICE or field_name == "price":
-        return _pick_price_selector(text_cands, sample_len=sample_len)
+        return _pick_price_selector(sample_nodes, text_cands, sample_len=sample_len)
 
     if field_name in {"image_url", "image", "thumbnail"}:
         img_hits = sum(1 for item in sample_nodes if item.css("img::attr(src)").get())
@@ -1001,6 +1172,7 @@ def _pick_external_id_selector(
     sample_nodes: Sequence[Selector],
     *,
     link_css: str | None,
+    use_self_href: bool = False,
 ) -> FieldSelector | None:
     sample_len = len(sample_nodes)
     for attr_name in _ID_ATTR_CANDIDATES:
@@ -1013,7 +1185,17 @@ def _pick_external_id_selector(
             return FieldSelector(expr=(f"xpath:@{attr_name}",), required=True)
     if link_css is not None:
         return FieldSelector(expr=(f"css:{link_css}::attr(href)",), required=True)
+    if use_self_href:
+        return FieldSelector(expr=("xpath:./@href",), required=True)
     return None
+
+
+def _has_structured_children(el: Any) -> bool:
+    for child in el:
+        tag = str(getattr(child, "tag", "")).lower()
+        if tag and tag not in _CHROME_TAGS:
+            return True
+    return False
 
 
 def _discover_repeating_groups(
@@ -1029,6 +1211,23 @@ def _discover_repeating_groups(
     start_el = body_nodes[0].root if body_nodes else root.root
     stack: list[Any] = [start_el]
 
+    def _register_candidate(item_sel: str, c_tag: str, *, min_count: int = 2) -> None:
+        if item_sel in groups_by_selector:
+            return
+        if assess_selector_hygiene(item_sel, role="item").is_fragile:
+            return
+        try:
+            matched = list(root.css(item_sel[4:]))
+        except Exception:
+            return
+        if not (min_count <= len(matched) <= 300):
+            return
+        if c_tag == "a":
+            structured = sum(1 for node in matched[:15] if _has_structured_children(node.root))
+            if structured * 2 < min(len(matched), 15):
+                return
+        groups_by_selector[item_sel] = (matched, c_tag)
+
     while stack and walked < _MAX_DOM_NODES_WALKED:
         parent = stack.pop()
         walked += 1
@@ -1039,12 +1238,16 @@ def _discover_repeating_groups(
             continue
 
         buckets: dict[tuple[str, tuple[str, ...]], list[Any]] = defaultdict(list)
+        attr_value_buckets: dict[tuple[str, str, str], list[Any]] = defaultdict(list)
+        attr_presence_buckets: dict[tuple[str, str], list[Any]] = defaultdict(list)
+
         for child in parent:
             c_tag = str(getattr(child, "tag", "")).lower()
             if not c_tag or c_tag in _CHROME_TAGS:
                 continue
             stack.append(child)
-            if c_tag not in _CONTAINER_TAGS:
+            is_anchor_card = c_tag == "a" and _has_structured_children(child)
+            if c_tag not in _CONTAINER_TAGS and not is_anchor_card:
                 continue
             c_attrib = getattr(child, "attrib", {})
             c_role = str(c_attrib.get("role") or "").strip().lower()
@@ -1053,9 +1256,21 @@ def _discover_repeating_groups(
             classes = _clean_semantic_classes(str(c_attrib.get("class") or ""))
             buckets[(c_tag, classes)].append(child)
 
+            for attr_name in _GROUP_VALUE_ATTRS:
+                attr_val = str(c_attrib.get(attr_name) or "").strip()
+                if attr_val and _SAFE_ATTR_VAL_RE.fullmatch(attr_val):
+                    attr_value_buckets[(c_tag, attr_name, attr_val)].append(child)
+            if c_role in _GROUP_ALLOWED_ROLES:
+                attr_value_buckets[(c_tag, "role", c_role)].append(child)
+            for attr_name in _GROUP_PRESENCE_ATTRS:
+                attr_val = str(c_attrib.get(attr_name) or "").strip()
+                if attr_val:
+                    attr_presence_buckets[(c_tag, attr_name)].append(child)
+
         p_cls = _preferred_class(_clean_semantic_classes(str(p_attrib.get("class") or "")))
         for (c_tag, classes), children in buckets.items():
-            if len(children) < 2:
+            min_children = 3 if c_tag == "a" else 2
+            if len(children) < min_children:
                 continue
             cand_selectors: list[str] = []
             best_cls = _preferred_class(classes)
@@ -1067,16 +1282,25 @@ def _discover_repeating_groups(
                 cand_selectors.append(f"css:{c_tag}")
 
             for item_sel in cand_selectors:
-                if item_sel in groups_by_selector:
-                    continue
-                if assess_selector_hygiene(item_sel, role="item").is_fragile:
-                    continue
-                try:
-                    matched = list(root.css(item_sel[4:]))
-                except Exception:
-                    continue
-                if 2 <= len(matched) <= 300:
-                    groups_by_selector[item_sel] = (matched, c_tag)
+                _register_candidate(item_sel, c_tag, min_count=min_children)
+
+        for (c_tag, attr_name, attr_val), children in attr_value_buckets.items():
+            min_children = 3 if c_tag == "a" else 2
+            if len(children) >= min_children:
+                _register_candidate(
+                    f'css:{c_tag}[{attr_name}="{attr_val}"]',
+                    c_tag,
+                    min_count=min_children,
+                )
+
+        for (c_tag, attr_name), children in attr_presence_buckets.items():
+            min_children = 3 if c_tag == "a" else 2
+            if len(children) >= min_children:
+                _register_candidate(
+                    f"css:{c_tag}[{attr_name}]",
+                    c_tag,
+                    min_count=min_children,
+                )
 
     if allow_single and not groups_by_selector:
         for sel in ("css:main", "css:article"):
@@ -1089,6 +1313,7 @@ def _discover_repeating_groups(
 
 def _build_dom_candidate(
     *,
+    root: Selector,
     item_selector: str,
     item_tag: str,
     nodes: Sequence[Selector],
@@ -1106,18 +1331,39 @@ def _build_dom_candidate(
     if sample_len == 0:
         return None
 
-    link_css, link_title_expr = _pick_best_link_selector(
-        sample_nodes,
-        doc_url=doc_url,
-        anchor_urls=anchor_urls,
-        anchor_prefixes=anchor_prefixes,
-    )
+    use_self_href = False
+    link_css: str | None = None
+    link_title_expr: str | None = None
+    if item_tag == "a":
+        valid_self_hrefs = [
+            (item.attrib.get("href") or "").strip()
+            for item in sample_nodes
+            if (item.attrib.get("href") or "").strip()
+            and not (item.attrib.get("href") or "")
+            .strip()
+            .startswith(("#", "javascript:", "mailto:", "tel:"))
+        ]
+        if valid_self_hrefs and len(valid_self_hrefs) * 2 >= sample_len:
+            use_self_href = True
+    if not use_self_href:
+        link_css, link_title_expr = _pick_best_link_selector(
+            sample_nodes,
+            doc_url=doc_url,
+            anchor_urls=anchor_urls,
+            anchor_prefixes=anchor_prefixes,
+        )
     text_cands = _collect_text_candidates(sample_nodes)
     fields: dict[str, FieldSelector] = {}
     extra_fields: dict[str, FieldSelector] = {}
     used_css: set[str] = set()
 
-    if link_css is not None:
+    if use_self_href:
+        fields["canonical_url"] = FieldSelector(
+            expr=("xpath:./@href",),
+            transform="resolve_relative_url",
+            required=True,
+        )
+    elif link_css is not None:
         fields["canonical_url"] = FieldSelector(
             expr=(f"css:{link_css}::attr(href)",),
             transform="resolve_relative_url",
@@ -1140,7 +1386,9 @@ def _build_dom_candidate(
         source.preset == ExtractionPreset.MENTION or "external_id" in current_spec.fields
     )
     if needs_ext_id:
-        ext_sel = _pick_external_id_selector(sample_nodes, link_css=link_css)
+        ext_sel = _pick_external_id_selector(
+            sample_nodes, link_css=link_css, use_self_href=use_self_href
+        )
         if ext_sel is not None:
             fields["external_id"] = ext_sel
 
@@ -1174,6 +1422,16 @@ def _build_dom_candidate(
         if sel is not None:
             extra_fields[extra_name] = sel
             used_css.add(sel.expr[0].removeprefix("css:").split("::", 1)[0])
+        elif extra_name == "company" and (
+            source.preset == ExtractionPreset.JOB
+            or (
+                extra_name in schema_by_name
+                and schema_by_name[extra_name].required
+            )
+        ):
+            doc_company = _pick_document_company_selector(root)
+            if doc_company is not None:
+                extra_fields["company"] = doc_company
 
     body_sel = _pick_body_selector(text_cands, used_css=used_css, sample_len=sample_len)
     if body_sel is not None:
@@ -1204,7 +1462,11 @@ def _build_dom_candidate(
     score = min(len(nodes), 50) * 0.5
     if item_tag in {"article", "li", "tr"}:
         score += 8.0
-    if "." in item_selector:
+    if "[" in item_selector and "=" in item_selector:
+        score += 7.0
+    elif "[" in item_selector:
+        score += 5.0
+    elif "." in item_selector:
         score += 4.0
 
     for fspec in schema.fields:
@@ -1230,6 +1492,11 @@ def _build_dom_candidate(
         if u_expr.startswith("css:"):
             for item in sample_nodes:
                 href = item.css(u_expr[4:]).get()
+                if href and href.strip():
+                    extracted_urls.append(urljoin(doc_url, href.strip()))
+        elif u_expr.startswith("xpath:"):
+            for item in sample_nodes:
+                href = item.xpath(u_expr[6:]).get()
                 if href and href.strip():
                     extracted_urls.append(urljoin(doc_url, href.strip()))
 
@@ -1282,6 +1549,7 @@ def synthesize_repeating_dom_candidates(
 
     for item_selector, nodes, item_tag in groups:
         built = _build_dom_candidate(
+            root=root,
             item_selector=item_selector,
             item_tag=item_tag,
             nodes=nodes,

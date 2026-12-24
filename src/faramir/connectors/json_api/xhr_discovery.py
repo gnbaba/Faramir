@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+from faramir.connectors.transforms import extract_json_path
 from faramir.domain.enums import ConnectorTier, ConnectorType, ParserEngine
 from faramir.domain.field_coercion import coerce_extracted_field, parse_datetime_utc
 from faramir.domain.models import CapturedJsonResponse
@@ -23,6 +24,35 @@ _MAX_WALK_DEPTH = 6
 _SAMPLE_ITEM_LIMIT = 20
 _MAX_EXTRA_FIELDS = 8
 
+_TELEMETRY_VENDORS: tuple[str, ...] = (
+    "posthog.com",
+    "segment.io",
+    "segment.com",
+    "sentry.io",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "doubleclick.net",
+    "googlesyndication.com",
+    "facebook.net",
+    "hotjar.com",
+    "mixpanel.com",
+    "amplitude.com",
+    "datadoghq.com",
+    "intercom.io",
+    "launchdarkly.com",
+    "optimizely.com",
+    "clarity.ms",
+    "fullstory.com",
+    "newrelic.com",
+    "bugsnag.com",
+    "onetrust.com",
+    "cookielaw.org",
+    "cookiebot.com",
+    "heapanalytics.com",
+    "plausible.io",
+    "snowplowanalytics.com",
+    "rudderstack.com",
+)
 _NOISE_HOST_TOKENS: tuple[str, ...] = (
     "google-analytics",
     "googletagmanager",
@@ -35,14 +65,39 @@ _NOISE_HOST_TOKENS: tuple[str, ...] = (
     "hotjar",
     "intercom",
     "clarity",
+    "posthog",
 )
-_NOISE_PATH_TOKENS: tuple[str, ...] = (
-    "/i18n/",
-    "/locales/",
-    "manifest.json",
-    "/health",
-    "/metrics",
+_NOISE_PATH_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "i18n",
+        "locales",
+        "health",
+        "metrics",
+        "decide",
+        "flags",
+        "sessionrecording",
+        "telemetry",
+        "collect",
+        "beacon",
+        "pixel",
+        "event-capture",
+        "array",
+    }
 )
+_NOISE_PATH_FILENAMES: frozenset[str] = frozenset({"manifest.json"})
+_CONFIG_PATH_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "sessionrecording",
+        "featureflags",
+        "experiments",
+        "triggers",
+        "urltriggers",
+        "consent",
+        "translations",
+        "locales",
+    }
+)
+_HANDLE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,160}$")
 _TOKENIZED_QUERY_KEYS: frozenset[str] = frozenset(
     {
         "token",
@@ -195,11 +250,16 @@ def is_promotable_xhr_url(url: str) -> tuple[bool, str | None]:
     if parsed.username is not None or parsed.password is not None:
         return False, "embedded_credentials"
 
-    host = parsed.hostname.lower()
+    host = parsed.hostname.lower().rstrip(".")
     path = parsed.path.lower()
+    path_segments = {seg for seg in path.split("/") if seg}
+    if any(host == vendor or host.endswith(f".{vendor}") for vendor in _TELEMETRY_VENDORS):
+        return False, "telemetry_or_noise"
     if any(token in host for token in _NOISE_HOST_TOKENS):
         return False, "telemetry_or_noise"
-    if any(token in path for token in _NOISE_PATH_TOKENS):
+    if (path_segments & _NOISE_PATH_SEGMENTS) or any(
+        path.endswith(name) for name in _NOISE_PATH_FILENAMES
+    ):
         return False, "telemetry_or_noise"
 
     for key, _ in parse_qsl(parsed.query, keep_blank_values=True):
@@ -236,6 +296,17 @@ def _registrable_domain(url: str) -> str | None:
     return ".".join(labels[-2:])
 
 
+def _is_config_like_json_path(item_selector: str) -> bool:
+    raw_path = item_selector.removeprefix("json:").removeprefix("$").lstrip(".")
+    if not raw_path:
+        return False
+    for segment in raw_path.split("."):
+        cleaned = re.sub(r"\[[0-9]+\]", "", segment).strip().lower()
+        if cleaned in _CONFIG_PATH_SEGMENTS:
+            return True
+    return False
+
+
 def _find_object_arrays(
     node: Any,
     path: str = "json:$",
@@ -247,11 +318,16 @@ def _find_object_arrays(
     if isinstance(node, list):
         dict_items = tuple(item for item in node if isinstance(item, dict))
         if len(dict_items) >= 2:
-            found.append((path, dict_items))
+            if not _is_config_like_json_path(path):
+                found.append((path, dict_items))
+        elif len(dict_items) == 1:
+            found.extend(_find_object_arrays(dict_items[0], f"{path}[0]", depth + 1))
         return found
     if isinstance(node, dict):
         for key, value in node.items():
             if not isinstance(key, str) or not _SAFE_JSON_KEY_RE.match(key):
+                continue
+            if key.lower() in _CONFIG_PATH_SEGMENTS:
                 continue
             found.extend(_find_object_arrays(value, f"{path}.{key}", depth + 1))
     return found
@@ -557,6 +633,26 @@ def draft_json_api_selector(
             expr=(f"json:$.{url_key}",),
             transform="resolve_relative_url",
         )
+    else:
+        handle_key = key_map.get("handle")
+        if handle_key is not None and handle_key not in used_keys:
+            handle_vals = _sample_values(sample, handle_key)
+            is_shopify_like = (
+                "products.json" in source_url.lower()
+                or "variants" in key_map
+                or "product_type" in key_map
+                or "vendor" in key_map
+            )
+            if (
+                is_shopify_like
+                and handle_vals
+                and all(
+                    isinstance(v, str) and _HANDLE_SLUG_RE.fullmatch(v.strip()) is not None
+                    for v in handle_vals
+                )
+            ):
+                used_keys.add(handle_key)
+                fields["canonical_url"] = FieldSelector(expr=(f"json:$.{handle_key}",))
 
     author_key = _pick_matching_key(
         key_map,
@@ -633,6 +729,66 @@ def draft_json_api_selector(
         if (orig := key_map.get(signal_name)) is not None:
             _try_add_extra(orig)
 
+    # Nested Shopify / commerce variants[0].* and images[0].src extraction
+    variants_key = key_map.get("variants")
+    if variants_key is not None:
+        variant_firsts = [
+            v[0]
+            for v in _sample_values(sample, variants_key)
+            if isinstance(v, list) and v and isinstance(v[0], Mapping)
+        ]
+        if variant_firsts and len(variant_firsts) * 2 >= len(sample):
+            if "price" not in extra_fields:
+                v_prices = [v.get("price") for v in variant_firsts if v.get("price") is not None]
+                if v_prices and all(
+                    coerce_extracted_field(p, ExtractionFieldType.PRICE) is not None
+                    for p in v_prices
+                ):
+                    extra_fields["price"] = FieldSelector(
+                        expr=(f"json:$.{variants_key}[0].price",)
+                    )
+            if (
+                "sku" not in extra_fields
+                and len(extra_fields) < _MAX_EXTRA_FIELDS
+                and any(
+                    isinstance(v.get("sku"), str) and v["sku"].strip()
+                    for v in variant_firsts
+                )
+            ):
+                extra_fields["sku"] = FieldSelector(expr=(f"json:$.{variants_key}[0].sku",))
+            if (
+                "availability" not in extra_fields
+                and len(extra_fields) < _MAX_EXTRA_FIELDS
+                and any(isinstance(v.get("available"), bool) for v in variant_firsts)
+            ):
+                extra_fields["availability"] = FieldSelector(
+                    expr=(f"json:$.{variants_key}[0].available",)
+                )
+
+    images_key = key_map.get("images")
+    if (
+        images_key is not None
+        and "image_url" not in extra_fields
+        and len(extra_fields) < _MAX_EXTRA_FIELDS
+    ):
+        image_firsts = [
+            v[0]
+            for v in _sample_values(sample, images_key)
+            if isinstance(v, list) and v and isinstance(v[0], Mapping)
+        ]
+        if image_firsts and len(image_firsts) * 2 >= len(sample):
+            for img_attr in ("src", "url"):
+                if any(
+                    isinstance(img.get(img_attr), str)
+                    and img[img_attr].strip().startswith(("http://", "https://", "/"))
+                    for img in image_firsts
+                ):
+                    extra_fields["image_url"] = FieldSelector(
+                        expr=(f"json:$.{images_key}[0].{img_attr}",),
+                        transform="resolve_relative_url",
+                    )
+                    break
+
     for orig_key in sorted_orig_keys:
         if key_counts[orig_key] / len(sample) >= 0.5:
             _try_add_extra(orig_key)
@@ -648,11 +804,20 @@ def draft_json_api_selector(
     )
 
     # Infer ExtractionPreset & ExtractionFieldSpec tuple safely so contract passes.
+    has_valid_price = False
+    if "price" in extra_fields:
+        price_expr = extra_fields["price"].expr[0]
+        has_valid_price = all(
+            coerce_extracted_field(
+                extract_json_path(item, price_expr), ExtractionFieldType.PRICE
+            )
+            is not None
+            for item in sample
+        )
     if (
         title_key is not None
         and _all_items_non_blank_str(sample, title_key)
-        and "price" in extra_orig_keys
-        and _all_items_satisfy_price(sample, extra_orig_keys["price"])
+        and has_valid_price
     ):
         return selector_config, ExtractionPreset.PRODUCT, ()
 

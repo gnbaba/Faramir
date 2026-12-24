@@ -34,7 +34,12 @@ from faramir.connectors.structural_healer import (
     synthesize_detail_link_selectors,
     synthesize_repeating_dom_candidates,
 )
-from faramir.domain.contracts import MAX_DOM_SNIPPET_BYTES, DataContract, VolumeBaseline
+from faramir.domain.contracts import (
+    MAX_DOM_SNIPPET_BYTES,
+    DataContract,
+    VolumeBaseline,
+    resolve_effective_contract,
+)
 from faramir.domain.enums import ConnectorTier, ConnectorType, ParserEngine
 from faramir.domain.exceptions import (
     BrowserUnavailableError,
@@ -573,6 +578,44 @@ def _is_json_content_type(content_type: str) -> bool:
     return "application/json" in lowered or "+json" in lowered
 
 
+def _is_json_document(doc: RawDocument) -> bool:
+    if _is_json_content_type(doc.content_type):
+        return True
+    stripped = doc.body.lstrip()
+    if not stripped or stripped[0] not in "{[":
+        return False
+    try:
+        parsed: Any = json.loads(stripped)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(parsed, (dict, list))
+
+
+def _passes_xhr_quality_gate(parsed: Sequence[RawMention]) -> bool:
+    """Reject empty/telemetry XHR payloads lacking content titles or distinct item URLs."""
+    if len(parsed) < 2:
+        return False
+    total = len(parsed)
+    missing_titles = sum(
+        1 for m in parsed if not (isinstance(m.title, str) and m.title.strip())
+    )
+    substantial_bodies = sum(
+        1 for m in parsed if isinstance(m.body, str) and len(m.body.strip()) >= 40
+    )
+    if missing_titles * 2 > total and substantial_bodies * 2 < total:
+        return False
+
+    url_counts: dict[str, int] = {}
+    for m in parsed:
+        if isinstance(m.canonical_url, str) and m.canonical_url.strip():
+            key = strip_fragment(m.canonical_url.strip())
+        else:
+            key = ""
+        url_counts[key] = url_counts.get(key, 0) + 1
+    max_same_url = max(url_counts.values(), default=0)
+    return max_same_url * 2 <= total
+
+
 def _is_section_compatible_feed(page_url: str, feed_url: str) -> bool:
     page_segments = [seg.lower() for seg in urlsplit(page_url).path.split("/") if seg]
     feed_segments = [seg.lower() for seg in urlsplit(feed_url).path.split("/") if seg]
@@ -600,24 +643,37 @@ def _resolve_static_html_presets(
     *,
     listing_structured: tuple[PresetSuggestion, ...],
     crawl_details: bool,
+    requested_preset: ExtractionPreset = ExtractionPreset.MENTION,
 ) -> tuple[tuple[PresetSuggestion, ...], str | None]:
-    if listing_structured:
-        return listing_structured, None
+    def _filter_conflicting(
+        suggestions: tuple[PresetSuggestion, ...],
+    ) -> tuple[PresetSuggestion, ...]:
+        if requested_preset == ExtractionPreset.JOB:
+            return tuple(s for s in suggestions if s.preset != ExtractionPreset.ARTICLE)
+        return suggestions
+
+    filtered_listing = _filter_conflicting(listing_structured)
+    if filtered_listing:
+        return filtered_listing, None
 
     if sample_detail_doc is not None and (
-        detail_structured := detect_page_presets(
-            sample_detail_doc.body, include_opengraph=False
+        detail_structured := _filter_conflicting(
+            detect_page_presets(sample_detail_doc.body, include_opengraph=False)
         )
     ):
         return detail_structured, _detail_schema_hint(
             sample_detail_doc, crawl_details=crawl_details
         )
 
-    if listing_og := detect_page_presets(listing_body, include_opengraph=True):
+    if listing_og := _filter_conflicting(
+        detect_page_presets(listing_body, include_opengraph=True)
+    ):
         return listing_og, None
 
     if sample_detail_doc is not None and (
-        detail_og := detect_page_presets(sample_detail_doc.body, include_opengraph=True)
+        detail_og := _filter_conflicting(
+            detect_page_presets(sample_detail_doc.body, include_opengraph=True)
+        )
     ):
         return detail_og, _detail_schema_hint(
             sample_detail_doc, crawl_details=crawl_details
@@ -627,16 +683,17 @@ def _resolve_static_html_presets(
 
 
 def _extract_raw_alternate_feed_urls(doc: RawDocument) -> tuple[str, ...]:
-    if not doc.body.strip() or "\x00" in doc.body:
+    if not doc.body.strip() or "\x00" in doc.body or _is_json_document(doc):
         return ()
     try:
         root = Selector(text=doc.body)
+        links = root.css('link[rel~="alternate"]')
     except Exception:
         return ()
 
     discovered: list[str] = []
     seen: set[str] = set()
-    for link in root.css('link[rel~="alternate"]'):
+    for link in links:
         mime = (link.attrib.get("type") or "").split(";", 1)[0].strip().lower()
         if mime not in _FEED_MIME_TYPES:
             continue
@@ -838,8 +895,8 @@ class SourceDiscoveryService:
         if discourse_preview is not None:
             return discourse_preview
 
-        # 3b. Direct public JSON API endpoint
-        if _is_json_content_type(doc.content_type) and not doc.rendered_by_browser:
+        # 3b. Direct public JSON API endpoint (never fall through to HTML/CSS probing on JSON)
+        if _is_json_document(doc) and not doc.rendered_by_browser:
             direct_json_preview = self._probe_direct_json(
                 doc=doc,
                 source_id=resolved_id,
@@ -849,6 +906,24 @@ class SourceDiscoveryService:
             )
             if direct_json_preview is not None:
                 return direct_json_preview
+            return DiscoveryPreview(
+                source_id=resolved_id,
+                connector_type=ConnectorType.JSON_API,
+                base_url=doc.url,
+                sample_mentions=(),
+                contract_passed=False,
+                contract_violations=(),
+                custom_selector_yaml=None,
+                custom_selector_config=None,
+                needs_manual_selectors=True,
+                notes=(
+                    "Detected JSON API response but automatic field extraction did not "
+                    f"satisfy the '{preset.value}' contract; customize "
+                    f"selectors/{resolved_id}.yaml manually.",
+                ),
+                preset=preset,
+                fields=cleaned_fields,
+            )
 
         # 4. HTML <link rel="alternate"> RSS/Atom Feed Discovery
         alt_notes: tuple[str, ...] = ()
@@ -920,15 +995,20 @@ class SourceDiscoveryService:
             fields=fields,
         )
         extraction_schema = resolve_extraction_schema(source_cfg)
+        effective_contract = resolve_effective_contract(
+            contract,
+            source=source_cfg,
+            selector_config=spec,
+        )
         parser = self._registry.create(connector_type, self._fetcher).parser
         parsed = tuple(parser.parse(target_doc, source_cfg, spec))
         baseline = VolumeBaseline(
             source_id=source_id,
-            window_days=contract.volume_rule.window_days,
+            window_days=effective_contract.volume_rule.window_days,
         )
         report = self._validator.validate(
             parsed,
-            contract,
+            effective_contract,
             baseline,
             extraction_schema=extraction_schema,
         )
@@ -1140,9 +1220,33 @@ class SourceDiscoveryService:
                 source_url=probe_doc.url,
             )
             use_inferred = preset == ExtractionPreset.MENTION and not fields
+            if (
+                use_inferred
+                and inferred_preset == ExtractionPreset.CUSTOM
+                and not any(f.name == "title" for f in inferred_fields)
+            ):
+                notes.append(
+                    f"Skipped XHR endpoint without content titles: {safe_final_url}"
+                )
+                continue
             effective_preset = inferred_preset if use_inferred else preset
             effective_fields = inferred_fields if use_inferred else fields
             draft_yaml = serialize_json_api_selector_yaml(draft_spec)
+            probe_source_cfg = SourceConfig(
+                source_id=source_id,
+                connector_type=ConnectorType.JSON_API,
+                base_url=probe_doc.url,
+                keywords=keywords,
+                preset=effective_preset,
+                fields=effective_fields,
+            )
+            json_parser = self._registry.create(ConnectorType.JSON_API, self._fetcher).parser
+            parsed_items = tuple(json_parser.parse(probe_doc, probe_source_cfg, draft_spec))
+            if not _passes_xhr_quality_gate(parsed_items):
+                notes.append(
+                    f"Skipped XHR endpoint failing content/URL uniqueness gate: {safe_final_url}"
+                )
+                continue
             preview, parsed_count = self._evaluate(
                 connector_type=ConnectorType.JSON_API,
                 source_id=source_id,
@@ -1215,6 +1319,17 @@ class SourceDiscoveryService:
                 preset=preset,
                 fields=fields,
             )
+            if (
+                not preview.contract_passed
+                and preset in (ExtractionPreset.JOB, ExtractionPreset.PRODUCT)
+            ):
+                violations_txt = "; ".join(preview.contract_violations[:2]) or "contract failed"
+                notes.append(
+                    f"Skipped RSS/Atom feed {sanitize_url_for_note(feed_url)} "
+                    f"(failed {preset.value} contract: {violations_txt}); "
+                    "falling back to HTML discovery."
+                )
+                continue
             return preview, ()
         return None, tuple(notes)
 
@@ -1383,7 +1498,9 @@ class SourceDiscoveryService:
         is_js_shell = detect_js_rendered_shell(doc.body)
         sample_detail_doc: RawDocument | None = None
         detail_policy_notes: tuple[str, ...] = ()
-        if not is_js_shell and (crawl_details or not listing_structured):
+        if (not is_js_shell or doc.rendered_by_browser) and (
+            crawl_details or not listing_structured
+        ):
             sample_detail_doc, detail_policy_notes = self._sample_detail_document(doc)
 
         suggested_presets, detail_hint_note = _resolve_static_html_presets(
@@ -1391,6 +1508,7 @@ class SourceDiscoveryService:
             sample_detail_doc,
             listing_structured=listing_structured,
             crawl_details=crawl_details,
+            requested_preset=preset,
         )
 
         preview = self._fallback_static_html_inner(
@@ -1551,9 +1669,22 @@ class SourceDiscoveryService:
             )
             extraction_schema = resolve_extraction_schema(preview_source)
             site_playbook = self._load_playbook_text(doc.url)
+            draft_template_spec = (
+                default_spec.model_copy(
+                    update={
+                        "fields": {
+                            k: v
+                            for k, v in default_spec.fields.items()
+                            if k != "published_at"
+                        }
+                    }
+                )
+                if preset != ExtractionPreset.MENTION and "published_at" in default_spec.fields
+                else default_spec
+            )
             try:
                 if crawl_details and sample_detail_doc is not None:
-                    detail_template_spec = default_spec.model_copy(
+                    detail_template_spec = draft_template_spec.model_copy(
                         update={
                             "detail_page": DetailPageSpec(
                                 link_selector="css:a::attr(href)",
@@ -1591,10 +1722,12 @@ class SourceDiscoveryService:
                     cleaned_doc = doc.model_copy(update={"body": cleaned_body})
                     drafted = (
                         self._selector_drafter(
-                            cleaned_doc, default_spec, extraction_schema, site_playbook
+                            cleaned_doc, draft_template_spec, extraction_schema, site_playbook
                         )
                         if site_playbook is not None
-                        else self._selector_drafter(cleaned_doc, default_spec, extraction_schema)
+                        else self._selector_drafter(
+                            cleaned_doc, draft_template_spec, extraction_schema
+                        )
                     )
             except JobCancelledError:
                 raise
@@ -1876,27 +2009,6 @@ class SourceDiscoveryService:
             )
             if count >= min_items and preview.contract_passed:
                 return preview
-
-            # Default unscoped MENTION pages without timestamps (e.g. GitHub Trending)
-            if (
-                preset == ExtractionPreset.MENTION
-                and not fields
-                and not any(m.published_at is not None for m in parsed)
-            ):
-                article_preview, article_count = self._evaluate(
-                    connector_type=ConnectorType.STATIC_HTML,
-                    source_id=source_id,
-                    base_url=doc.url,
-                    keywords=keywords,
-                    target_doc=doc,
-                    selector_override=cand_spec,
-                    custom_selector_yaml=cand_yaml,
-                    notes=note,
-                    preset=ExtractionPreset.ARTICLE,
-                    fields=(),
-                )
-                if article_count >= min_items and article_preview.contract_passed:
-                    return article_preview
 
         return None
 
