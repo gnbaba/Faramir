@@ -286,7 +286,7 @@ def test_playwright_renderer_missing_package_and_missing_binary(
         renderer.render(target, user_agent="FaramirTest/0.1")
     assert missing_pkg.value.url == target
     assert missing_pkg.value.retryable is False
-    assert 'pip install "faramir[browser]"' in str(missing_pkg.value)
+    assert 'pip install "faramir-cli[browser]"' in str(missing_pkg.value)
 
     # 2. Missing Chromium executable -> BrowserUnavailableError(retryable=False) with binary hint
     monkeypatch.setattr(builtins, "__import__", real_import)
@@ -394,6 +394,7 @@ def test_playwright_renderer_route_filtering_robots_redirect_and_body_cap(
         "https://quotes.toscrape.com/static/app.js",
         "https://quotes.toscrape.com/api/quotes",
         "https://quotes.toscrape.com/api/more",
+        "https://quotes.toscrape.com/app.css",
     ):
         assert by_url[allowed_url].continued is True
         assert by_url[allowed_url].aborted is None
@@ -402,7 +403,6 @@ def test_playwright_renderer_route_filtering_robots_redirect_and_body_cap(
         "https://quotes.toscrape.com/logo.png",
         "https://quotes.toscrape.com/video.mp4",
         "https://quotes.toscrape.com/font.woff2",
-        "https://quotes.toscrape.com/app.css",
         "data:text/plain;base64,SGk=",
         "http://169.254.169.254/latest/meta-data/",
     ):

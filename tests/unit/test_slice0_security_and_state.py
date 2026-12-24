@@ -667,3 +667,185 @@ def test_scheduler_cli_auto_heal_promotes_persisted_scrape_run_to_succeeded_and_
     assert len(mentions) == 3
     assert [a.severity for a in sink.alerts] == [AlertSeverity.INFO]
     assert sink.alerts[0].title == "Auto-healed source 'shop-catalog'"
+
+
+# ---------------------------------------------------------------------------
+# 6. Slice R3.1 Audit Security & Parity Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_r31_robots_txt_redirect_to_private_ip_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FARAMIR_ALLOW_PRIVATE_HOSTS", raising=False)
+    hits: list[str] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        hits.append(str(req.url))
+        if req.url.host == "public.example" and req.url.path == "/robots.txt":
+            return httpx.Response(
+                302, headers={"Location": "http://127.0.0.1/robots.txt"}
+            )
+        return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        policy = ProtegoRobotsPolicy(client)
+        assert policy.is_allowed("https://public.example/page", "FaramirBot/0.1") is False
+
+    assert hits == ["https://public.example/robots.txt"]
+    assert all("127.0.0.1" not in hit for hit in hits)
+
+
+def test_r31_quarantine_replayer_resolves_effective_contract_and_records_changes(
+    tmp_path: Path,
+) -> None:
+    from faramir.connectors.static_html.parser import StaticHtmlParser
+    from faramir.domain.changes import ChangeEventType
+    from faramir.domain.enums import QuarantineStatus
+    from faramir.domain.healing import QuarantinedBatch
+    from faramir.healing.replay import QuarantineReplayer
+    from faramir.infrastructure.db.sqlite import (
+        SqliteChangeEventRepository,
+        SqliteDatabase,
+        SqliteMentionRepository,
+        SqliteQuarantineRepository,
+        SqliteRunRepository,
+    )
+    from faramir.pipeline.deduplicator import TwoStageDeduplicator
+    from faramir.pipeline.normalizer import MentionNormalizer
+    from faramir.pipeline.tagger import RuleBasedTagger
+
+    db = SqliteDatabase(f"sqlite:///{(tmp_path / 'replay_parity.db').as_posix()}")
+    try:
+        ensure_migrations_applied(db)
+        mention_repo = SqliteMentionRepository(db)
+        quarantine_repo = SqliteQuarantineRepository(db)
+        change_repo = SqliteChangeEventRepository(db)
+        run_repo = SqliteRunRepository(db)
+
+        source = SourceConfig(
+            source_id="dateless-board",
+            connector_type=ConnectorType.STATIC_HTML,
+            base_url="https://board.example.com/list",
+        )
+        # Dateless static_html MENTION spec (no published_at field)
+        spec = SelectorConfig.model_validate(
+            {
+                "version": "1.0.0",
+                "connector_type": "static_html",
+                "tier": 2,
+                "engine": "parsel_html",
+                "item_selector": "css:article.row",
+                "fields": {
+                    "external_id": {"expr": ["css:a::attr(href)"], "required": True},
+                    "canonical_url": {
+                        "expr": ["css:a::attr(href)"],
+                        "transform": "resolve_relative_url",
+                        "required": True,
+                    },
+                    "title": {"expr": ["css:a::text"], "transform": "strip"},
+                    "body": {"expr": ["css:p::text"], "transform": "strip", "required": True},
+                },
+            }
+        )
+        registry = build_default_registry()
+        default_contract = load_data_contract(
+            registry.get_default_contract_path(ConnectorType.STATIC_HTML),
+            source_id=source.source_id,
+        )
+
+        # Seed baseline run + 1 existing mention so replay records ADDED + CHANGED events
+        baseline_run_id = uuid4()
+        from faramir.domain.models import Mention, ScrapeRun
+
+        run_repo.create_run(
+            ScrapeRun(
+                run_id=baseline_run_id,
+                source_id=source.source_id,
+                connector_type=ConnectorType.STATIC_HTML,
+                selector_version="1.0.0",
+                status=RunStatus.SUCCEEDED,
+                started_at=_NOW,
+                finished_at=_NOW,
+            )
+        )
+        mention_repo.upsert_batch(
+            (
+                Mention(
+                    source_id=source.source_id,
+                    external_id="/items/1",
+                    canonical_url="https://board.example.com/items/1",
+                    title="Original Title 1",
+                    body="Original body one.",
+                    published_at=_NOW,
+                    fetched_at=_NOW,
+                    content_hash="a" * 64,
+                    simhash=1,
+                    selector_version="1.0.0",
+                ),
+            ),
+            baseline_run_id,
+        )
+
+        replay_run_id = uuid4()
+        run_repo.create_run(
+            ScrapeRun(
+                run_id=replay_run_id,
+                source_id=source.source_id,
+                connector_type=ConnectorType.STATIC_HTML,
+                selector_version="1.0.0",
+                status=RunStatus.QUARANTINED,
+                started_at=_NOW,
+                finished_at=_NOW,
+            )
+        )
+        html_v2 = (
+            "<!doctype html><html><body><main>"
+            '<article class="row"><a href="/items/1">Updated Title 1</a>'
+            "<p>Original body one.</p></article>"
+            '<article class="row"><a href="/items/2">Brand New Item 2</a>'
+            "<p>Second item body text.</p></article>"
+            "</main></body></html>"
+        )
+        batch = QuarantinedBatch(
+            batch_id=uuid4(),
+            run_id=replay_run_id,
+            source_id=source.source_id,
+            selector_version="1.0.0",
+            status=QuarantineStatus.HEALED,
+            item_count=0,
+            violations=(),
+            raw_payload=html_v2,
+            source_url=source.base_url,
+            content_type="text/html; charset=utf-8",
+            created_at=_NOW,
+        )
+        quarantine_repo.save_batch(batch)
+
+        replayer = QuarantineReplayer(
+            mention_repo=mention_repo,
+            quarantine_repo=quarantine_repo,
+            validator=DataContractValidator(clock=lambda: _NOW),
+            normalizer=MentionNormalizer(),
+            deduplicator=TwoStageDeduplicator(),
+            tagger=RuleBasedTagger(),
+            change_repo=change_repo,
+            clock=lambda: _NOW,
+        )
+        outcome = replayer.replay_batch(
+            batch=batch,
+            parser=StaticHtmlParser(),
+            source=source,
+            selector_config=spec,
+            contract=default_contract,
+        )
+        assert outcome.replayed is True
+        assert outcome.items_parsed == 2
+        assert outcome.items_upserted == 2
+
+        events = change_repo.list_changes(source_id=source.source_id)
+        event_types = {(e.external_id, e.event_type, e.field_name) for e in events}
+        assert ("/items/1", ChangeEventType.CHANGED, "title") in event_types
+        assert ("/items/2", ChangeEventType.ADDED, None) in event_types
+    finally:
+        db.close()

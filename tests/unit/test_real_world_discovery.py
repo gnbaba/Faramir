@@ -1311,3 +1311,419 @@ def test_r3_keychron_crawl_details_utility_classes_zero_llm_product_group() -> N
     assert preview.custom_selector_config.embedded_state is not None
     assert preview.custom_selector_config.detail_page is not None
     assert preview.sample_mentions[0].extra_fields["price"] == pytest.approx(199.0)
+
+
+# --- Slice R3.1 Real-World 10/11 Extraction & Parity Regression Tests (Offline, $0 LLM) ---
+
+
+def test_r31_large_dom_pruned_main_amazon_php_currency_steam_and_tech_spec_guards() -> None:
+    from faramir.domain.field_coercion import CURRENCY_PRICE_RE, coerce_extracted_field
+    from faramir.domain.schemas import ExtractionFieldType
+
+    # 1. Currency table parses ISO-4217 & regional symbols cleanly while rejecting tech specs
+    for raw_price, expected in (
+        ("PHP 1,926.92", 1926.92),
+        ("₱1,926.92", 1926.92),
+        ("S$ 149.00", 149.0),
+        ("RM 299.50", 299.5),
+        ("USD 49.95", 49.95),
+        ("1.299,00 €", 1299.0),
+    ):
+        assert CURRENCY_PRICE_RE.search(raw_price) is not None
+        assert coerce_extracted_field(raw_price, ExtractionFieldType.PRICE) == pytest.approx(
+            expected
+        )
+        assert apply_transform(raw_price, "parse_price") == pytest.approx(expected)
+
+    for tech_spec in ("USB 3.0", "DDR 5", "RTX 4090", "QMK 2", "USB 3", "try 3 times"):
+        assert CURRENCY_PRICE_RE.search(tech_spec) is None
+        assert coerce_extracted_field(tech_spec, ExtractionFieldType.PRICE) is None
+        assert apply_transform(tech_spec, "parse_price") is None
+
+    assert coerce_extracted_field("Free", ExtractionFieldType.PRICE) is None
+    assert apply_transform("Free", "parse_price") == pytest.approx(0.0)
+
+    # 2. Amazon-like 3,500+ boilerplate nav/aside/svg nodes before <main> with PHP prices
+    boilerplate_nav = "".join(
+        f'<li><a href="/cat/{i}"><span>Category {i}</span></a>'
+        '<svg><path d="M0 0"></path></svg></li>'
+        for i in range(900)
+    )
+    boilerplate_aside = "".join(
+        f'<div class="facet-row"><label><span>Filter {i}</span></label></div>'
+        for i in range(900)
+    )
+    amz_url = "https://www.amazon.example/s?k=keyboard"
+    amz_items = (
+        ("B09PHP01", "Keychron K2 Wireless Keyboard", "PHP 1,926.92"),
+        ("B09PHP02", "NuPhy Air75 Low Profile", "PHP 6,450.00"),
+        ("B09PHP03", "Epomaker TH80 Hot Swap", "PHP 4,199.50"),
+        ("B09PHP04", "Logitech MX Mechanical", "PHP 8,995.00"),
+        ("B09PHP05", "Royal Kludge RK61 Wireless", "PHP 2,350.25"),
+    )
+    amz_cards = "".join(
+        f'<div data-component-type="s-search-result" data-asin="{asin}" class="s-result-item">'
+        f'  <h2><a class="a-link-normal" href="/dp/{asin}">'
+        f'    <span class="a-text-normal">{title}</span>'
+        f"  </a></h2>"
+        f'  <span class="a-price">'
+        f'    <span class="a-offscreen">{price}</span>'
+        f'    <span aria-hidden="true">{price}</span>'
+        f"  </span>"
+        f"</div>"
+        for asin, title, price in amz_items
+    )
+    amz_html = (
+        "<!doctype html><html><body>"
+        f"<header><nav><ul>{boilerplate_nav}</ul></nav></header>"
+        f"<aside>{boilerplate_aside}</aside>"
+        f'<main><div class="s-main-slot">{amz_cards}</div></main>'
+        "</body></html>"
+    )
+    amz_service, _ = _make_zero_llm_service({amz_url: _doc(amz_url, amz_html)})
+    amz_preview = amz_service.discover(amz_url, preset=ExtractionPreset.PRODUCT)
+    assert amz_preview.contract_passed is True
+    assert amz_preview.custom_selector_yaml is not None
+    assert amz_preview.custom_selector_config is not None
+    assert amz_preview.custom_selector_config.item_selector == (
+        'css:div[data-component-type="s-search-result"]'
+    )
+    amz_spec = parse_selector_yaml(amz_preview.custom_selector_yaml)
+    amz_parsed = StaticHtmlParser().parse(
+        _doc(amz_url, amz_html),
+        SourceConfig(
+            source_id=amz_preview.source_id,
+            connector_type=ConnectorType.STATIC_HTML,
+            base_url=amz_url,
+            preset=ExtractionPreset.PRODUCT,
+        ),
+        amz_spec,
+    )
+    assert len(amz_parsed) == 5
+    assert amz_parsed[0].extra_fields["price"] == pytest.approx(1926.92)
+    assert [m.extra_fields["price"] for m in amz_parsed] == pytest.approx(
+        [1926.92, 6450.0, 4199.5, 8995.0, 2350.25]
+    )
+
+    # 3. Steam-like 3,500+ header/sidebar nodes before 5 <a class="search_result_row"> (no <main>)
+    steam_url = "https://store.steampowered.example/search/?filter=topsellers"
+    steam_games = (
+        ("1091500", "Cyberpunk 2077", "PHP 2,599.00"),
+        ("1245620", "Elden Ring", "PHP 2,399.95"),
+        ("730", "Counter-Strike 2", "Free To Play"),
+        ("1086940", "Baldur's Gate 3", "PHP 2,599.00"),
+        ("413150", "Stardew Valley", "PHP 419.95"),
+    )
+    steam_rows = "".join(
+        f'<a class="search_result_row" data-ds-appid="{appid}" href="/app/{appid}/">'
+        f'  <div class="responsive_search_name_combined">'
+        f'    <span class="title">{name}</span>'
+        f'    <div class="discount_final_price">{price}</div>'
+        f"  </div>"
+        f"</a>"
+        for appid, name, price in steam_games
+    )
+    steam_html = (
+        "<!doctype html><html><body>"
+        f"<header><nav><ul>{boilerplate_nav}</ul></nav></header>"
+        f"<aside>{boilerplate_aside}</aside>"
+        f'<div class="page_content"><div id="search_resultsRows">{steam_rows}</div></div>'
+        "</body></html>"
+    )
+    steam_service, _ = _make_zero_llm_service({steam_url: _doc(steam_url, steam_html)})
+    steam_preview = steam_service.discover(steam_url, preset=ExtractionPreset.PRODUCT)
+    assert steam_preview.contract_passed is True
+    assert steam_preview.custom_selector_yaml is not None
+    steam_spec = parse_selector_yaml(steam_preview.custom_selector_yaml)
+    steam_parsed = StaticHtmlParser().parse(
+        _doc(steam_url, steam_html),
+        SourceConfig(
+            source_id=steam_preview.source_id,
+            connector_type=ConnectorType.STATIC_HTML,
+            base_url=steam_url,
+            preset=ExtractionPreset.PRODUCT,
+        ),
+        steam_spec,
+    )
+    assert len(steam_parsed) == 5
+    assert [m.title for m in steam_parsed] == [name for _, name, _ in steam_games]
+    assert [m.extra_fields["price"] for m in steam_parsed] == pytest.approx(
+        [2599.0, 2399.95, 0.0, 2599.0, 419.95]
+    )
+
+
+def test_r31_headless_next_data_handle_url_resolution_and_anti_url_collapse_gate() -> None:
+    # 1. Gymshark-like #__NEXT_DATA__ hits with handle, price, sku, inStock (no variants/url)
+    gs_url = "https://www.gymshark.example/collections/mens-t-shirts"
+    next_payload = {
+        "props": {
+            "pageProps": {
+                "hits": [
+                    {
+                        "id": "gs-1",
+                        "title": "Crest T-Shirt - Black",
+                        "handle": "gymshark-crest-t-shirt-black-aw24",
+                        "price": 30,
+                        "sku": "B5B5F-BB2J",
+                        "inStock": True,
+                    },
+                    {
+                        "id": "gs-2",
+                        "title": "Arrival Regular Fit T-Shirt - Navy",
+                        "handle": "gymshark-arrival-t-shirt-navy-aw24",
+                        "price": 26,
+                        "sku": "B2A3K-UBCY",
+                        "inStock": True,
+                    },
+                    {
+                        "id": "gs-3",
+                        "title": "Apex Seamless T-Shirt - Charcoal",
+                        "handle": "gymshark-apex-seamless-t-shirt-charcoal",
+                        "price": 44,
+                        "sku": "A4A8Q-GB7N",
+                        "inStock": False,
+                    },
+                    {
+                        "id": "gs-4",
+                        "title": "Power Washed Oversized T-Shirt - Olive",
+                        "handle": "gymshark-power-oversized-t-shirt-olive",
+                        "price": 38,
+                        "sku": "A5A9P-EBTF",
+                        "inStock": True,
+                    },
+                ]
+            }
+        }
+    }
+    gs_html = (
+        "<!doctype html><html><head><title>Mens T-Shirts</title></head><body>"
+        '<div id="__next"></div>'
+        f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(next_payload)}</script>'
+        "</body></html>"
+    )
+    gs_service, _ = _make_zero_llm_service({gs_url: _doc(gs_url, gs_html)})
+    gs_preview = gs_service.discover(gs_url, preset=ExtractionPreset.PRODUCT)
+    assert gs_preview.contract_passed is True
+    assert gs_preview.custom_selector_yaml is not None
+    gs_spec = parse_selector_yaml(gs_preview.custom_selector_yaml)
+    gs_parsed = StaticHtmlParser().parse(
+        _doc(gs_url, gs_html),
+        SourceConfig(
+            source_id=gs_preview.source_id,
+            connector_type=ConnectorType.STATIC_HTML,
+            base_url=gs_url,
+            preset=ExtractionPreset.PRODUCT,
+        ),
+        gs_spec,
+    )
+    assert len(gs_parsed) == 4
+    assert [m.canonical_url for m in gs_parsed] == [
+        "https://www.gymshark.example/products/gymshark-crest-t-shirt-black-aw24",
+        "https://www.gymshark.example/products/gymshark-arrival-t-shirt-navy-aw24",
+        "https://www.gymshark.example/products/gymshark-apex-seamless-t-shirt-charcoal",
+        "https://www.gymshark.example/products/gymshark-power-oversized-t-shirt-olive",
+    ]
+    assert [m.extra_fields["price"] for m in gs_parsed] == pytest.approx([30.0, 26.0, 44.0, 38.0])
+
+    # 2. Anti-URL-collapse gate: 5 items sharing 1 canonical_url MUST fail discovery
+    collapse_url = "https://collapsed.example/api/items"
+    collapsed_json = json.dumps(
+        {
+            "items": [
+                {"id": f"i-{idx}", "title": f"Collapsed Item {idx}", "price": 10 + idx}
+                for idx in range(5)
+            ]
+        }
+    )
+    collapse_doc = RawDocument(
+        url=collapse_url,
+        status_code=200,
+        content_type="application/json",
+        body=collapsed_json,
+        fetched_at=NOW,
+    )
+    collapse_service, _ = _make_zero_llm_service({collapse_url: collapse_doc})
+    collapse_preview = collapse_service.discover(collapse_url, preset=ExtractionPreset.PRODUCT)
+    assert collapse_preview.contract_passed is False
+    assert collapse_preview.needs_manual_selectors is True
+
+    # Direct _evaluate check verifies explicit URL collapse violation message
+    collapse_spec = SelectorConfig.model_validate(
+        {
+            "version": "1.0.0",
+            "connector_type": "json_api",
+            "tier": 1,
+            "engine": "json_path",
+            "item_selector": "json:$.items",
+            "fields": {
+                "external_id": {"expr": ["json:$.id"], "transform": "to_str"},
+                "title": {"expr": ["json:$.title"], "transform": "strip"},
+                "body": {"expr": ["json:$.title"], "transform": "strip"},
+            },
+            "extra_fields": {"price": {"expr": ["json:$.price"]}},
+        }
+    )
+    eval_preview, eval_count = collapse_service._evaluate(
+        connector_type=ConnectorType.JSON_API,
+        source_id="collapsed-example",
+        base_url=collapse_url,
+        keywords=(),
+        target_doc=collapse_doc,
+        selector_override=collapse_spec,
+        preset=ExtractionPreset.PRODUCT,
+    )
+    assert eval_count == 5
+    assert eval_preview.contract_passed is False
+    assert any("URL collapse:" in v for v in eval_preview.contract_violations)
+
+
+def test_r31_detail_link_heuristics_excludes_announcement_banner_and_sibling_collections() -> None:
+    from faramir.connectors.static_html.detail_link_heuristics import find_candidate_detail_urls
+    from faramir.connectors.structural_healer import synthesize_detail_link_selectors
+
+    listing_url = "https://www.keychron.example/collections/all-keyboards"
+    product_slugs = (
+        "keychron-q1-max",
+        "keychron-k2-he",
+        "keychron-v1-max",
+        "keychron-q6-max",
+        "keychron-k8-pro",
+        "keychron-q3-he",
+    )
+    cards = "\n".join(
+        f'<div class="grid-product">'
+        f'  <a class="grid-product__link" href="/collections/all-keyboards/products/{slug}">'
+        f"    {slug.replace('-', ' ').title()}</a>"
+        f"</div>"
+        for slug in product_slugs
+    )
+    html = (
+        "<!doctype html><html><body>"
+        '<div class="announcement__text">'
+        '  <a href="/collections/holiday-sale-2026">Holiday Sale 2026 - Save 20%</a>'
+        "</div>"
+        '<div class="promo-bar">'
+        '  <a href="/collections/clearance-deals">Clearance Deals Now Live</a>'
+        "</div>"
+        "<main>"
+        '<div class="collection-pills">'
+        '  <a href="/collections/wireless-keyboards">Wireless Keyboards</a>'
+        '  <a href="/collections/low-profile-keyboards">Low Profile Keyboards</a>'
+        '  <a href="/collections/custom-keyboards">Custom Keyboards</a>'
+        "</div>"
+        f'<div class="collection-grid">{cards}</div>'
+        "</main></body></html>"
+    )
+    listing_doc = _doc(listing_url, html)
+
+    candidates = find_candidate_detail_urls(listing_doc, max_candidates=10)
+    assert len(candidates) == 6
+    assert all("/products/" in url for url in candidates)
+    assert all("holiday-sale-2026" not in url for url in candidates)
+
+    ranked = synthesize_detail_link_selectors(listing_doc, max_candidates=3)
+    assert ranked
+    top_sel, top_urls = ranked[0]
+    assert "announcement" not in top_sel
+    assert len(set(top_urls)) >= 2
+    assert all("/products/" in url for url in top_urls)
+
+
+def test_r31_static_html_parser_css_xpath_tags_parity() -> None:
+    html = (
+        "<!doctype html><html><body><main>"
+        '<article class="post">'
+        '  <h2><a href="/posts/1">First Post</a></h2>'
+        '  <p class="summary">First summary text here.</p>'
+        '  <div class="tags"><span class="tag">python</span><span class="tag">postgres</span></div>'
+        "</article>"
+        '<article class="post">'
+        '  <h2><a href="/posts/2">Second Post</a></h2>'
+        '  <p class="summary">Second summary text here.</p>'
+        '  <div class="tags"><span class="tag">rust, sqlite</span></div>'
+        "</article>"
+        "</main></body></html>"
+    )
+    spec = SelectorConfig.model_validate(
+        {
+            "version": "1.0.0",
+            "connector_type": "static_html",
+            "tier": 2,
+            "engine": "parsel_html",
+            "item_selector": "css:article.post",
+            "fields": {
+                "external_id": {"expr": ["css:h2 a::attr(href)"]},
+                "canonical_url": {
+                    "expr": ["css:h2 a::attr(href)"],
+                    "transform": "resolve_relative_url",
+                },
+                "title": {"expr": ["css:h2 a::text"], "transform": "strip"},
+                "body": {"expr": ["css:p.summary::text"], "transform": "strip"},
+                "tags": {"expr": ["css:.tag::text"]},
+            },
+        }
+    )
+    source = SourceConfig(
+        source_id="tags-parity",
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url="https://blog.example.com/",
+    )
+    parsed = StaticHtmlParser().parse(_doc("https://blog.example.com/", html), source, spec)
+    assert len(parsed) == 2
+    assert parsed[0].tags == ("python", "postgres")
+    assert parsed[1].tags == ("rust", "sqlite")
+
+
+def test_r31_site_playbook_verified_selector_seed_fast_path() -> None:
+    from faramir.domain.memory import SitePlaybook
+
+    url = "https://known.example.com/catalog"
+    html = (
+        "<!doctype html><html><body><main>"
+        '<div class="promo-slot"><a href="/p/a">Promo A</a><span>$10.00</span></div>'
+        '<div class="promo-slot"><a href="/p/b">Promo B</a><span>$20.00</span></div>'
+        '<div class="promo-slot"><a href="/p/c">Promo C</a><span>$30.00</span></div>'
+        '<div class="promo-slot"><a href="/p/d">Promo D</a><span>$40.00</span></div>'
+        '<section class="verified-product">'
+        '  <h3><a href="/products/alpha">Verified Alpha</a></h3>'
+        '  <span class="price">$199.00</span>'
+        "</section>"
+        '<section class="verified-product">'
+        '  <h3><a href="/products/beta">Verified Beta</a></h3>'
+        '  <span class="price">$249.00</span>'
+        "</section>"
+        "</main></body></html>"
+    )
+
+    class _MemStore:
+        def load(self, domain: str) -> SitePlaybook | None:
+            if domain == "known.example.com":
+                return SitePlaybook(
+                    domain=domain,
+                    verified_item_selector="css:section.verified-product",
+                    strategy_health="healthy",
+                )
+            return None
+
+        def record_facts(self, domain: str, **kwargs: object) -> SitePlaybook | None:
+            return None
+
+        def record_drift(self, domain: str, **kwargs: object) -> SitePlaybook | None:
+            return None
+
+        def list_domains(self) -> tuple[str, ...]:
+            return ("known.example.com",)
+
+    service = SourceDiscoveryService(
+        fetcher=_OfflineFetcher({url: _doc(url, html)}),
+        registry=build_default_registry(),
+        validator=DataContractValidator(clock=lambda: NOW),
+        default_spec_loader=_default_spec_loader,
+        selector_drafter=None,
+        memory_store=_MemStore(),
+    )
+    preview = service.discover(url, preset=ExtractionPreset.PRODUCT)
+    assert preview.contract_passed is True
+    assert preview.custom_selector_config is not None
+    assert preview.custom_selector_config.item_selector == "css:section.verified-product"
+    assert [m.title for m in preview.sample_mentions] == ["Verified Alpha", "Verified Beta"]

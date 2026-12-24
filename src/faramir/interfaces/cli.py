@@ -92,6 +92,7 @@ from faramir.interfaces.bootstrap import (
     build_healing_verification_inputs,
     build_initial_config_yaml,
     build_mcp_client_config,
+    build_source_config_from_preview,
     derive_fixture_base_url,
     discover_fixture_cases,
     ensure_mcp_workspace_initialized,
@@ -767,44 +768,21 @@ def add(
             return
 
     try:
-        effective_allow_browser = (
-            False if preview.connector_type == ConnectorType.JSON_API else allow_browser
-        )
-        use_inferred = (
-            (
-                preview.connector_type == ConnectorType.JSON_API
-                or (
-                    preview.connector_type == ConnectorType.STATIC_HTML
-                    and preview.custom_selector_config is not None
-                    and preview.custom_selector_config.embedded_state is not None
-                )
-            )
-            and parsed_preset == ExtractionPreset.MENTION
-            and not parsed_fields
-        )
-        effective_preset = preview.preset if use_inferred else parsed_preset
-        effective_fields = preview.fields if use_inferred else parsed_fields
-        new_source = SourceConfig(
-            source_id=preview.source_id,
-            connector_type=preview.connector_type,
-            base_url=preview.base_url,
+        new_source, effective_selector_yaml = build_source_config_from_preview(
+            preview,
             keywords=parsed_keywords,
-            preset=effective_preset,
-            fields=effective_fields,
-            allow_browser_fallback=effective_allow_browser,
+            preset=parsed_preset,
+            fields=parsed_fields,
+            allow_browser_fallback=allow_browser,
             http_profile=parsed_http_profile,
             proxy_url=parsed_proxy,
             auto_heal=parsed_auto_heal,
-            selector_path=(
-                f"selectors/{preview.source_id}.yaml"
-                if selector_yaml_to_save is not None
-                else None
-            ),
+            selector_yaml_override=selector_yaml_to_save,
         )
         append_source_to_config(
             config_path=resolved_config,
             source=new_source,
-            custom_selector_yaml=selector_yaml_to_save,
+            custom_selector_yaml=effective_selector_yaml,
         )
         saved_preset_path: Path | None = None
         if template_to_save is not None:

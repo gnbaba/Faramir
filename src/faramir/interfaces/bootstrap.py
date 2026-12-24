@@ -122,6 +122,7 @@ from faramir.infrastructure.http.curl_cffi_fetcher import (
 from faramir.infrastructure.llm import OpenAICompatibleRepairer
 from faramir.infrastructure.memory_store import FileSiteMemoryStore, split_markdown_frontmatter
 from faramir.pipeline.deduplicator import TwoStageDeduplicator
+from faramir.pipeline.differ import ChangeDiffer
 from faramir.pipeline.normalizer import MentionNormalizer
 from faramir.pipeline.orchestrator import PipelineOrchestrator
 from faramir.pipeline.tagger import RuleBasedTagger, matches_source_keywords
@@ -1592,7 +1593,9 @@ def build_discovery_service(
         )
         if cancel_token is not None:
             cancel_token.register(probe_http_client)
-        robots = ProtegoRobotsPolicy(http_client, user_agent=user_agent)
+        robots = ProtegoRobotsPolicy(
+            http_client, user_agent=user_agent, url_validator=url_validator
+        )
         rate_limiter = DomainRateLimiter(default_interval_seconds=default_rate_limit_seconds)
         memory_store = FileSiteMemoryStore(memory_dir) if memory_dir is not None else None
         waf_fast_fail = _WAF_FAST_FAIL_STATUSES if allow_browser_fallback else frozenset()
@@ -1891,7 +1894,9 @@ def build_container(
 
         registry = build_default_registry()
 
-        robots = ProtegoRobotsPolicy(http_client, user_agent=config.user_agent)
+        robots = ProtegoRobotsPolicy(
+            http_client, user_agent=config.user_agent, url_validator=url_validator
+        )
         rate_limiter = DomainRateLimiter(
             default_interval_seconds=config.default_rate_limit_seconds
         )
@@ -2026,6 +2031,8 @@ def build_container(
                 deduplicator=deduplicator,
                 tagger=tagger,
                 keyword_matcher=matches_source_keywords,
+                change_repo=change_repo,
+                change_differ=ChangeDiffer(),
             )
 
         return AppContainer(
@@ -2652,6 +2659,8 @@ def _run_inline_auto_heal(
                 tuple(rule.to_tag_rule() for rule in container.config.tag_rules)
             ),
             keyword_matcher=matches_source_keywords,
+            change_repo=container.change_repo,
+            change_differ=ChangeDiffer(),
         )
         repaired_spec = parse_selector_yaml(outcome.activated_record.spec_yaml)
         repaired_version = format_selector_version(outcome.activated_record)

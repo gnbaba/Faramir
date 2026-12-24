@@ -858,3 +858,187 @@ def test_curl_cffi_imports_strictly_confined_to_curl_cffi_fetcher() -> None:
                     assert alias.name.split(".")[0] != "curl_cffi", f"{py_file}: {alias.name}"
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] != "curl_cffi", f"{py_file}: {node.module}"
+
+
+def test_r31_playwright_spa_hydration_wait_timeout_swallow_and_asset_blocking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_public_dns(monkeypatch)
+    target = "https://example.com/companies"
+
+    class _Req:
+        def __init__(self, url: str, resource_type: str, is_nav: bool = False) -> None:
+            self.url = url
+            self.resource_type = resource_type
+            self._is_nav = is_nav
+
+        def is_navigation_request(self) -> bool:
+            return self._is_nav
+
+    class _Route:
+        def __init__(self, req: _Req) -> None:
+            self.request = req
+            self.aborted: str | None = None
+            self.continued = False
+
+        def abort(self, code: str = "failed") -> None:
+            self.aborted = code
+
+        def continue_(self) -> None:
+            self.continued = True
+
+    hydrated_html = (
+        "<!doctype html><html><body><main>"
+        + "".join(
+            f'<a class="company-card" href="/companies/co-{i}">Company {i} description text</a>'
+            for i in range(15)
+        )
+        + "</main></body></html>"
+    )
+    shell_html = '<!doctype html><html><body><div id="root">Loading...</div></body></html>'
+
+    def _run_with_page(*, raise_hydration_timeout: bool) -> tuple[RawDocument, Any]:
+        route_results: list[_Route] = []
+        wait_fn_calls: list[tuple[str, int]] = []
+        wait_timeout_calls: list[int] = []
+        hydrated_state = {"done": False}
+
+        probes = (
+            _Req(target, "document", is_nav=True),
+            _Req("https://example.com/app.js", "script"),
+            _Req("https://example.com/app.css", "stylesheet"),
+            _Req("https://example.com/api/companies", "xhr"),
+            _Req("https://example.com/api/search", "fetch"),
+            _Req("https://example.com/logo.png", "image"),
+            _Req("https://example.com/clip.mp4", "media"),
+            _Req("https://example.com/font.woff2", "font"),
+        )
+
+        class _SpaPage:
+            url = target
+
+            def __init__(self) -> None:
+                self._handler: Any = None
+
+            def route(self, pattern: str, handler: Any) -> None:
+                self._handler = handler
+
+            def goto(self, url: str, *, wait_until: str, timeout: int) -> Any:
+                for req in probes:
+                    route = _Route(req)
+                    self._handler(route)
+                    route_results.append(route)
+                return types.SimpleNamespace(status=200)
+
+            def wait_for_load_state(self, state: str, *, timeout: int) -> None:
+                return None
+
+            def wait_for_function(self, expression: str, *, timeout: int) -> None:
+                wait_fn_calls.append((expression, timeout))
+                if raise_hydration_timeout:
+                    raise TimeoutError("Page.wait_for_function: Timeout exceeded")
+                hydrated_state["done"] = True
+
+            def wait_for_timeout(self, ms: int) -> None:
+                wait_timeout_calls.append(ms)
+
+            def content(self) -> str:
+                return hydrated_html if hydrated_state["done"] else shell_html
+
+            def close(self) -> None:
+                return None
+
+        page = _SpaPage()
+
+        class _Ctx:
+            def new_page(self) -> _SpaPage:
+                return page
+
+            def close(self) -> None:
+                return None
+
+        class _Browser:
+            def new_context(self, **kwargs: Any) -> _Ctx:
+                return _Ctx()
+
+            def close(self) -> None:
+                return None
+
+        class _Chromium:
+            def launch(self, **kwargs: Any) -> _Browser:
+                return _Browser()
+
+        class _PW:
+            def __enter__(self) -> Any:
+                return types.SimpleNamespace(chromium=_Chromium())
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+        pw_mod = types.ModuleType("playwright")
+        sync_mod = types.ModuleType("playwright.sync_api")
+        sync_mod.sync_playwright = lambda: _PW()  # type: ignore[attr-defined]
+        pw_mod.sync_api = sync_mod  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "playwright", pw_mod)
+        monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_mod)
+
+        renderer = PlaywrightBrowserRenderer(nav_timeout_ms=10_000, clock=lambda: NOW)
+        doc = renderer.render(target, user_agent="FaramirBot/0.1")
+        return doc, (route_results, wait_fn_calls, wait_timeout_calls)
+
+    # 1. Pre-hydration shell triggers bounded wait_for_function + 400ms settle; stylesheet allowed
+    doc_ok, (routes, fn_calls, settle_calls) = _run_with_page(raise_hydration_timeout=False)
+    assert "Company 14" in doc_ok.body
+    assert len(fn_calls) == 1
+    assert 0 < fn_calls[0][1] <= 6_000
+    assert settle_calls == [400]
+    by_type = {r.request.resource_type: r for r in routes}
+    for allowed_type in ("document", "script", "stylesheet", "xhr", "fetch"):
+        assert by_type[allowed_type].continued is True
+        assert by_type[allowed_type].aborted is None
+    for blocked_type in ("image", "media", "font"):
+        assert by_type[blocked_type].aborted == "blockedbyclient"
+        assert by_type[blocked_type].continued is False
+
+    # 2. TimeoutError on optional hydration wait is swallowed gracefully
+    doc_timeout, (_routes2, fn_calls2, settle_calls2) = _run_with_page(
+        raise_hydration_timeout=True
+    )
+    assert doc_timeout.body == shell_html
+    assert len(fn_calls2) == 1
+    assert settle_calls2 == []
+
+
+def test_r31_curl_cffi_streaming_max_bytes_aborts_mid_stream_without_content_length() -> None:
+    chunks_yielded = 0
+    closed_flag = {"closed": False}
+
+    class _StreamingCurlResponse:
+        status_code = 200
+        headers = {"Content-Type": "text/html; charset=utf-8"}
+        encoding = "utf-8"
+
+        def iter_content(self, chunk_size: int = 65_536) -> Any:
+            nonlocal chunks_yielded
+            for chunk in (b"a" * 30, b"b" * 30, b"c" * 30):
+                chunks_yielded += 1
+                yield chunk
+
+        def close(self) -> None:
+            closed_flag["closed"] = True
+
+    session = _FakeCurlSession(lambda url, kw: _StreamingCurlResponse())  # type: ignore[arg-type,return-value]
+    fetcher = CurlCffiHttpFetcher(
+        _StubRobots(allowed=True),
+        _StubRateLimiter(),
+        max_response_bytes=50,
+        url_validator=lambda u: u,
+        session=session,
+    )
+    with pytest.raises(FetchError, match="max_response_bytes") as exc_info:
+        fetcher.fetch("https://example.com/huge-stream")
+
+    assert exc_info.value.retryable is False
+    assert session.calls[0][1]["stream"] is True
+    assert chunks_yielded == 2  # Aborted mid-stream before consuming chunk 3
+    assert closed_flag["closed"] is True

@@ -17,7 +17,7 @@ from textual.worker import Worker, WorkerState
 from faramir.connectors.discovery import DiscoveryPreview
 from faramir.connectors.registry import build_default_registry
 from faramir.domain.enums import ConnectorType
-from faramir.domain.models import Mention, SourceConfig
+from faramir.domain.models import Mention
 from faramir.domain.schemas import (
     CustomPresetTemplate,
     ExtractionFieldSpec,
@@ -37,6 +37,7 @@ from faramir.infrastructure.presets import (
 from faramir.interfaces.bootstrap import (
     append_source_to_config,
     build_discovery_service,
+    build_source_config_from_preview,
 )
 from faramir.interfaces.tui.llm_modal import (
     LlmListModelsFn,
@@ -587,43 +588,18 @@ class AddSourceModal(ModalScreen[bool]):
                     f"# Starter selectors for {preview.source_id} (customize expressions below)\n"
                     f"{starter}"
                 )
-            effective_allow_browser = (
-                False
-                if preview.connector_type == ConnectorType.JSON_API
-                else allow_browser_fallback
-            )
-            use_inferred = (
-                (
-                    preview.connector_type == ConnectorType.JSON_API
-                    or (
-                        preview.connector_type == ConnectorType.STATIC_HTML
-                        and preview.custom_selector_config is not None
-                        and preview.custom_selector_config.embedded_state is not None
-                    )
-                )
-                and preset == ExtractionPreset.MENTION
-                and not fields
-            )
-            effective_preset = preview.preset if use_inferred else preset
-            effective_fields = preview.fields if use_inferred else fields
-            source = SourceConfig(
-                source_id=preview.source_id,
-                connector_type=preview.connector_type,
-                base_url=preview.base_url,
+            source, effective_selector_yaml = build_source_config_from_preview(
+                preview,
                 keywords=keywords,
-                preset=effective_preset,
-                fields=effective_fields,
-                allow_browser_fallback=effective_allow_browser,
-                selector_path=(
-                    f"selectors/{preview.source_id}.yaml"
-                    if selector_yaml is not None
-                    else None
-                ),
+                preset=preset,
+                fields=fields,
+                allow_browser_fallback=allow_browser_fallback,
+                selector_yaml_override=selector_yaml,
             )
             append_source_to_config(
                 config_path=self._config_path,
                 source=source,
-                custom_selector_yaml=selector_yaml,
+                custom_selector_yaml=effective_selector_yaml,
             )
             if save_slug is not None:
                 save_preset_template(
