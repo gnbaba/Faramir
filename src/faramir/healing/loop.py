@@ -9,10 +9,23 @@ from typing import Literal
 
 from faramir.domain.cancellation import CancellationToken
 from faramir.domain.contracts import MAX_DOM_SNIPPET_BYTES, ContractViolation, DataContract
-from faramir.domain.enums import AlertSeverity, ParserEngine, QuarantineStatus, SelectorOrigin
+from faramir.domain.enums import (
+    AlertSeverity,
+    ConnectorType,
+    ParserEngine,
+    QuarantineStatus,
+    SelectorOrigin,
+)
 from faramir.domain.exceptions import LlmPermanentError, LlmTransientError
-from faramir.domain.healing import FailureReport, LlmDiagnostic, QuarantinedBatch, truncate_utf8
+from faramir.domain.healing import (
+    FailureReport,
+    LlmDiagnostic,
+    QuarantinedBatch,
+    SourceVerificationContext,
+    truncate_utf8,
+)
 from faramir.domain.html_cleaner import clean_html_for_llm
+from faramir.domain.interstitial import is_interstitial_violation
 from faramir.domain.memory import (
     format_playbook_for_llm,
     normalize_domain_key,
@@ -20,6 +33,7 @@ from faramir.domain.memory import (
 )
 from faramir.domain.models import RawDocument, SourceConfig
 from faramir.domain.schemas import ExtractionSchema, resolve_extraction_schema
+from faramir.domain.selector_hygiene import assess_selector_hygiene
 from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord, compute_spec_hash
 from faramir.harness.fixture_runner import GoldenFixtureRunner
 from faramir.healing.memory import (
@@ -29,7 +43,7 @@ from faramir.healing.memory import (
     verify_candidate_spec,
 )
 from faramir.ports.connectors import Parser
-from faramir.ports.healing import SelectorRepairer
+from faramir.ports.healing import SelectorRepairer, StructuralSelectorSynthesizer
 from faramir.ports.memory import SiteMemoryStore
 from faramir.ports.quality import ContractValidator
 from faramir.ports.repositories import QuarantineRepository, SelectorRepository
@@ -48,16 +62,23 @@ class HealOutcome:
 
     status: Literal[
         "healed_from_memory",
+        "healed_by_structural",
         "healed_by_llm",
         "needs_human_review",
         "unhealed",
         "skipped",
+        "skipped_interstitial",
     ]
     activated_record: SelectorVersionRecord | None = None
     draft_record: SelectorVersionRecord | None = None
     attempts_used: int = 0
     errors: tuple[str, ...] = ()
     diagnostic: LlmDiagnostic | None = None
+
+    @property
+    def activated(self) -> bool:
+        """Return True when healing promoted a verified selector version to active."""
+        return self.activated_record is not None
 
 
 def validate_repair_boundaries(
@@ -207,22 +228,89 @@ def validate_repair_boundaries(
             if violated:
                 return message
 
-    all_field_selectors = (
-        *((name, sel) for name, sel in candidate_spec.fields.items()),
-        *((f"extra_fields.{name}", sel) for name, sel in candidate_spec.extra_fields.items()),
+    if (
+        candidate_spec.embedded_state is not None
+        and candidate_spec.connector_type != ConnectorType.STATIC_HTML
+    ):
+        return "embedded_state is only permitted on static_html connectors"
+
+    if candidate_spec.item_selector != current_spec.item_selector:
+        item_hygiene = assess_selector_hygiene(candidate_spec.item_selector, role="item")
+        if item_hygiene.is_fragile:
+            return f"fragile item_selector ({', '.join(item_hygiene.reasons)})"
+
+    if candidate_spec.detail_page is not None and (
+        current_spec.detail_page is None
+        or candidate_spec.detail_page.link_selector != current_spec.detail_page.link_selector
+    ):
+        dp_hygiene = assess_selector_hygiene(
+            candidate_spec.detail_page.link_selector, role="detail_link"
+        )
+        if dp_hygiene.is_fragile:
+            return f"fragile detail_page.link_selector ({', '.join(dp_hygiene.reasons)})"
+
+    if (
+        candidate_spec.pagination.next_selector is not None
+        and candidate_spec.pagination.next_selector != current_spec.pagination.next_selector
+    ):
+        pag_hygiene = assess_selector_hygiene(
+            candidate_spec.pagination.next_selector, role="pagination"
+        )
+        if pag_hygiene.is_fragile:
+            return f"fragile pagination.next_selector ({', '.join(pag_hygiene.reasons)})"
+
+    if (
+        candidate_spec.load_more is not None
+        and candidate_spec.load_more.button_selector is not None
+        and (
+            current_spec.load_more is None
+            or candidate_spec.load_more.button_selector != current_spec.load_more.button_selector
+        )
+    ):
+        lm_hygiene = assess_selector_hygiene(
+            candidate_spec.load_more.button_selector, role="field"
+        )
+        if lm_hygiene.is_fragile:
+            return f"fragile load_more.button_selector ({', '.join(lm_hygiene.reasons)})"
+
+    field_groups = (
+        ("", candidate_spec.fields, current_spec.fields),
+        ("extra_fields.", candidate_spec.extra_fields, current_spec.extra_fields),
     )
-    for field_name, field_sel in all_field_selectors:
-        pattern = field_sel.pattern
-        if pattern is None:
-            continue
-        if len(pattern) > _MAX_PATTERN_LENGTH:
-            return f"field {field_name!r} pattern length exceeds {_MAX_PATTERN_LENGTH} chars"
-        if _NESTED_QUANTIFIER_RE.search(pattern) is not None:
-            return f"field {field_name!r} pattern contains nested quantifier (ReDoS risk)"
-        try:
-            re.compile(pattern)
-        except re.error as exc:
-            return f"field {field_name!r} has invalid regex pattern: {exc}"
+    for prefix, cand_fields, cur_fields in field_groups:
+        for raw_name, field_sel in cand_fields.items():
+            field_name = f"{prefix}{raw_name}"
+            cur_field = cur_fields.get(raw_name)
+            cur_exprs: tuple[str, ...] = cur_field.expr if cur_field is not None else ()
+            if field_sel.expr != cur_exprs:
+                added_exprs = [e for e in field_sel.expr if e not in cur_exprs]
+                for expr in added_exprs:
+                    f_hygiene = assess_selector_hygiene(expr, role="field")
+                    if f_hygiene.is_fragile:
+                        return (
+                            f"fragile selector on {field_name!r} "
+                            f"({', '.join(f_hygiene.reasons)})"
+                        )
+                has_clean_expr = any(
+                    not assess_selector_hygiene(expr, role="field").is_fragile
+                    for expr in field_sel.expr
+                )
+                if not has_clean_expr:
+                    return (
+                        f"fragile selector on {field_name!r}: "
+                        "modified field must include at least one non-fragile selector"
+                    )
+            pattern = field_sel.pattern
+            if pattern is None:
+                continue
+            if len(pattern) > _MAX_PATTERN_LENGTH:
+                return f"field {field_name!r} pattern length exceeds {_MAX_PATTERN_LENGTH} chars"
+            if _NESTED_QUANTIFIER_RE.search(pattern) is not None:
+                return f"field {field_name!r} pattern contains nested quantifier (ReDoS risk)"
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                return f"field {field_name!r} has invalid regex pattern: {exc}"
     return None
 
 
@@ -276,8 +364,34 @@ def _build_report(
     )
 
 
+def _has_interstitial_block(batch: QuarantinedBatch) -> bool:
+    return any(
+        violation.rule_name == "interstitial_block"
+        or is_interstitial_violation(violation.message)
+        for violation in batch.violations
+    )
+
+
+def _can_auto_activate(
+    *,
+    fixture_cases: Sequence[FixtureCaseSpec],
+    source_verification: SourceVerificationContext | None,
+    quarantine_passed: bool,
+    second_gate_passed: bool,
+) -> bool:
+    if not quarantine_passed:
+        return False
+    if fixture_cases:
+        return second_gate_passed
+    return (
+        source_verification is not None
+        and source_verification.allow_activation_without_connector_fixtures
+        and second_gate_passed
+    )
+
+
 class SelfHealingEngine:
-    """Bounded on-demand self-healing coordinator (memory first, then <=3 LLM tries)."""
+    """Bounded on-demand self-healing coordinator (memory -> structural -> <=3 LLM tries)."""
 
     def __init__(
         self,
@@ -289,6 +403,7 @@ class SelfHealingEngine:
         validator: ContractValidator,
         fixture_runner: GoldenFixtureRunner,
         repairer: SelectorRepairer | None = None,
+        structural_synthesizer: StructuralSelectorSynthesizer | None = None,
         max_attempts: int = 3,
         clock: Callable[[], datetime] | None = None,
         memory_store: SiteMemoryStore | None = None,
@@ -302,6 +417,7 @@ class SelfHealingEngine:
         self._validator = validator
         self._fixture_runner = fixture_runner
         self._repairer = repairer
+        self._structural_synthesizer = structural_synthesizer
         self._max_attempts = max_attempts
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
         self._memory_store = memory_store
@@ -316,9 +432,10 @@ class SelfHealingEngine:
         current_spec_yaml: str,
         contract: DataContract,
         fixture_cases: Sequence[FixtureCaseSpec] = (),
+        source_verification: SourceVerificationContext | None = None,
         cancel_token: CancellationToken | None = None,
     ) -> HealOutcome:
-        """Attempt $0 memory replay, then bounded LLM repair gated by golden fixtures."""
+        """Run interstitial gate, $0 memory replay, $0 structural healer, then bounded LLM."""
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
         if batch.source_id != source.source_id:
@@ -328,6 +445,11 @@ class SelfHealingEngine:
         if batch.status != QuarantineStatus.PENDING_REVIEW:
             return HealOutcome(
                 status="skipped", errors=(f"invalid_batch_status:{batch.status.value}",)
+            )
+        if _has_interstitial_block(batch):
+            return HealOutcome(
+                status="skipped_interstitial",
+                errors=("interstitial_soft_block_detected",),
             )
         doc = build_quarantine_document(batch)
         if doc is None:
@@ -341,6 +463,7 @@ class SelfHealingEngine:
         memory_hit = self._memory_replayer.find_working_historical(
             batch=batch, current_spec_hash=current_spec_hash, parser=parser,
             source=source, contract=contract, fixture_cases=fixture_cases,
+            source_verification=source_verification,
         )
         if memory_hit is not None:
             record, activated_spec = memory_hit
@@ -371,14 +494,144 @@ class SelfHealingEngine:
             )
             return HealOutcome(status="healed_from_memory", activated_record=saved)
 
+        structural_outcome, structural_draft = self._try_structural_synthesis(
+            batch=batch,
+            doc=doc,
+            parser=parser,
+            source=source,
+            current_spec=current_spec,
+            current_spec_hash=current_spec_hash,
+            contract=contract,
+            fixture_cases=fixture_cases,
+            source_verification=source_verification,
+            cancel_token=cancel_token,
+        )
+        if structural_outcome is not None:
+            return structural_outcome
+
         if self._repairer is None:
+            if structural_draft is not None:
+                draft_spec, draft_yaml, draft_errors = structural_draft
+                draft = SelectorVersionRecord.from_spec(
+                    source_id=source.source_id,
+                    spec=draft_spec,
+                    spec_yaml=draft_yaml,
+                    created_by=SelectorOrigin.SELF_HEAL_STRUCTURAL,
+                    is_active=False,
+                    verified_at=None,
+                )
+                saved_draft = self._selector_repo.save_version(draft, activate=False)
+                return HealOutcome(
+                    status="needs_human_review",
+                    draft_record=saved_draft,
+                    errors=draft_errors,
+                )
             return HealOutcome(status="unhealed", errors=("memory_miss_no_repairer_configured",))
 
         return self._run_llm_repair_loop(
             batch=batch, doc=doc, parser=parser, source=source, current_spec=current_spec,
             current_spec_hash=current_spec_hash, contract=contract, fixture_cases=fixture_cases,
-            cancel_token=cancel_token,
+            source_verification=source_verification, cancel_token=cancel_token,
         )
+
+    def _try_structural_synthesis(
+        self,
+        *,
+        batch: QuarantinedBatch,
+        doc: RawDocument,
+        parser: Parser,
+        source: SourceConfig,
+        current_spec: SelectorConfig,
+        current_spec_hash: str,
+        contract: DataContract,
+        fixture_cases: Sequence[FixtureCaseSpec],
+        source_verification: SourceVerificationContext | None,
+        cancel_token: CancellationToken | None,
+    ) -> tuple[HealOutcome | None, tuple[SelectorConfig, str, tuple[str, ...]] | None]:
+        if self._structural_synthesizer is None:
+            return None, None
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+
+        anchor_titles = source_verification.anchor_titles if source_verification else ()
+        anchor_urls = source_verification.anchor_urls if source_verification else ()
+        try:
+            candidates = self._structural_synthesizer.synthesize(
+                batch=batch,
+                source=source,
+                current_spec=current_spec,
+                anchor_titles=anchor_titles,
+                anchor_urls=anchor_urls,
+            )
+        except Exception as exc:
+            _LOGGER.warning("Structural synthesizer failed for %s: %s", source.source_id, exc)
+            return None, None
+
+        best_draft: tuple[SelectorConfig, str, tuple[str, ...]] | None = None
+        for candidate in candidates:
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            try:
+                candidate_spec = self._spec_loader(candidate.spec_yaml)
+            except Exception:
+                continue
+            if (
+                compute_spec_hash(candidate.spec_yaml) == current_spec_hash
+                or candidate_spec == current_spec
+            ):
+                continue
+            if validate_repair_boundaries(current_spec, candidate_spec) is not None:
+                continue
+
+            q_ok, second_ok, verify_errors = verify_candidate_spec(
+                candidate_spec=candidate_spec,
+                doc=doc,
+                parser=parser,
+                source=source,
+                contract=contract,
+                validator=self._validator,
+                fixture_runner=self._fixture_runner,
+                fixture_cases=fixture_cases,
+                source_verification=source_verification,
+            )
+            if _can_auto_activate(
+                fixture_cases=fixture_cases,
+                source_verification=source_verification,
+                quarantine_passed=q_ok,
+                second_gate_passed=second_ok,
+            ):
+                verified_at = self._clock()
+                rec = SelectorVersionRecord.from_spec(
+                    source_id=source.source_id,
+                    spec=candidate_spec,
+                    spec_yaml=candidate.spec_yaml,
+                    created_by=SelectorOrigin.SELF_HEAL_STRUCTURAL,
+                    is_active=True,
+                    verified_at=verified_at,
+                )
+                saved = self._selector_repo.save_version(rec, activate=True)
+                self._quarantine_repo.mark_resolved(batch.batch_id, QuarantineStatus.HEALED)
+                self._record_memory_facts(
+                    batch.source_url or source.base_url,
+                    requires_js=None,
+                    verified_preset=source.preset.value,
+                    verified_item_selector=candidate_spec.item_selector,
+                    verified_detail_link_selector=(
+                        candidate_spec.detail_page.link_selector
+                        if candidate_spec.detail_page is not None
+                        else None
+                    ),
+                    verified_pagination_mode=candidate_spec.pagination.mode.value,
+                    verified_extra_fields=tuple(sorted(candidate_spec.extra_fields.keys())),
+                    last_verified_at=verified_at,
+                    last_status="healed_by_structural",
+                )
+                return HealOutcome(status="healed_by_structural", activated_record=saved), None
+
+            if q_ok and best_draft is None:
+                best_draft = (candidate_spec, candidate.spec_yaml, verify_errors)
+
+        return None, best_draft
 
     def _run_llm_repair_loop(
         self,
@@ -391,6 +644,7 @@ class SelfHealingEngine:
         current_spec_hash: str,
         contract: DataContract,
         fixture_cases: Sequence[FixtureCaseSpec],
+        source_verification: SourceVerificationContext | None = None,
         cancel_token: CancellationToken | None = None,
     ) -> HealOutcome:
         assert self._repairer is not None
@@ -458,9 +712,15 @@ class SelfHealingEngine:
                 candidate_spec=candidate_spec, doc=doc, parser=parser, source=source,
                 contract=contract, validator=self._validator,
                 fixture_runner=self._fixture_runner, fixture_cases=fixture_cases,
+                source_verification=source_verification,
             )
             last_errors = verify_errors
-            if bool(fixture_cases) and q_ok and f_ok:
+            if _can_auto_activate(
+                fixture_cases=fixture_cases,
+                source_verification=source_verification,
+                quarantine_passed=q_ok,
+                second_gate_passed=f_ok,
+            ):
                 verified_at = self._clock()
                 rec = SelectorVersionRecord.from_spec(
                     source_id=source.source_id, spec=candidate_spec, spec_yaml=proposed_yaml,
