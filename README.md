@@ -15,7 +15,7 @@ Scrape deterministically at **$0 LLM cost**, catch breakage before it pollutes y
   <img src="https://img.shields.io/badge/storage-SQLite%20%7C%20PostgreSQL-bb9af7?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite and PostgreSQL">
   <img src="https://img.shields.io/badge/MCP-stdio%20ready-e0af68?style=flat-square" alt="MCP Ready">
   <img src="https://img.shields.io/badge/lint-ruff%20%2B%20mypy-2ac3de?style=flat-square" alt="Ruff and Mypy">
-  <img src="https://img.shields.io/badge/version-v0.4.0-565f89?style=flat-square" alt="Version v0.4.0">
+  <img src="https://img.shields.io/badge/version-v0.4.1-565f89?style=flat-square" alt="Version v0.4.1">
 </p>
 
 </div>
@@ -106,6 +106,7 @@ Faramir resolves configuration in order: `--config` -> `FARAMIR_CONFIG` / `FARAM
 | `/` | Filter mentions by keyword (`Esc` exits input cleanly) |
 | `x` | Export currently filtered mentions to JSONL or CSV |
 | `h` | Heal highlighted quarantined batch (selector memory first, optional BYOK LLM) |
+| `H` | Cycle per-source `auto_heal` mode (`off`, `deterministic`, `full`) |
 | `k` | Open **BYOK LLM Settings** modal (saves privately to gitignored `.env`) |
 | `e` | Open `config.yaml` in `$VISUAL` / `$EDITOR` |
 | `Ctrl+R` | Reload `config.yaml` from disk and refresh panels |
@@ -127,6 +128,17 @@ Faramir enforces strict Clean / Layered Architecture (domain, ports, pipeline, c
 
 ---
 
+## Tier 0 Embedded State & Opt-In Auto-Heal
+
+- **Tier 0 Embedded State Extraction**: Automatic `$0` extraction from `application/ld+json` (`@graph`, `ItemList`, `Product`, `JobPosting`, `Article`), `#__NEXT_DATA__`, and `window.__INITIAL_STATE__` / `__PRELOADED_STATE__` / `__APOLLO_STATE__`.
+- **Tiered Opt-In Auto-Heal (`off` | `deterministic` | `full`)**:
+  - `off` (default): manual healing via `faramir heal` or TUI `h`.
+  - `deterministic`: `$0` zero-API-key structural auto-healing (historical replay, `json_api` re-discovery, Tier 0 embedded-state upgrade, anchor-guided repeating DOM matching, and detail-link clustering) with source-scoped verification and immediate same-run replay.
+  - `full`: runs Tier 1 `$0` structural healing first, escalating to Tier 2 multi-pass BYOK repair only when an explicit model, base URL, and API key (optional for local Ollama) are configured, protected by a 24h persistent cooldown and pre-heal HTTP `200 OK` interstitial/soft-block abort.
+- **Controls & Rollback**: configure with `faramir add <url> --auto-heal deterministic|full`, cycle per-source mode in the TUI with `H`, pass `auto_heal` to MCP `propose_source(..., auto_heal=...)`, and revert active selectors cleanly with `faramir heal --rollback --source <id>`.
+
+---
+
 ## CLI Reference
 
 | Command | Description |
@@ -136,11 +148,11 @@ Faramir enforces strict Clean / Layered Architecture (domain, ports, pipeline, c
 | `faramir ui [--config FILE]` | Explicitly launch the interactive Textual TUI. |
 | `faramir init [--global] [--output FILE]` | Generate a zero-config SQLite starter `config.yaml` (in `~/.faramir/` with `--global`). |
 | `faramir doctor [--config FILE] [--offline] [--probe-completion] [--json]` | Run read-only diagnostics for workspace config, source specs, DB/migrations, fixtures, Playwright, and BYOK LLM health. |
-| `faramir add <URL> [--config FILE] [--crawl-details]` | Auto-discover connector & selectors for a public URL (with optional 2-level detail-page spidering) and preview results before saving. |
+| `faramir add <URL> [--config FILE] [--crawl-details] [--auto-heal off\|deterministic\|full]` | Auto-discover connector, Tier 0 embedded state, and selectors for a public URL (with optional 2-level detail-page spidering and per-source auto-heal mode) and preview results before saving. |
 | `faramir status [--config FILE]` | Display configured sources, backend status, mention counts, and pending quarantines. |
 | `faramir inspect [--config FILE] [--source SOURCE_ID]` | Inspect recent mentions or quarantined batches directly from the terminal. |
 | `faramir run [--config FILE] [--source SOURCE_ID]` | Execute configured sources once (zero-LLM default path). |
-| `faramir heal [--config FILE] [--source SOURCE_ID] [--fixtures-dir DIR] [--use-llm/--no-llm] [--replay] [--allow-truncated]` | Attempt $0 selector memory recovery, then optional bounded BYOK LLM repair gated by golden fixtures. |
+| `faramir heal [--config FILE] [--source SOURCE_ID] [--fixtures-dir DIR] [--use-llm/--no-llm] [--replay] [--rollback] [--allow-truncated]` | Attempt `$0` structural and selector memory recovery, optional bounded BYOK LLM repair gated by golden fixtures, or `--rollback` to the prior active selector version. |
 | `faramir replay [--config FILE] [--source SOURCE_ID] [--status healed\|pending_review] [--allow-truncated]` | Replay quarantined payloads offline against the active selector version. |
 | `faramir memory list\|show [DOMAIN] [--config FILE]` | Inspect offline per-domain scraping memory playbooks (`memory/<domain>.md`), strategy health, and retired selectors. |
 | `faramir compile [--config FILE] [--recipe SLUG] [--format csv\|jsonl\|markdown\|obsidian\|obsidian_vault\|xlsx\|rss] [--columns COLS] [--output PATH]` | Compile multi-source datasets into CSV, JSONL, Markdown, Obsidian, formula-safe Excel (`.xlsx`), or RSS 2.0 (`.xml`). |
@@ -159,8 +171,8 @@ Connect Claude Desktop, Cursor, VS Code, or Claude Code to your local Faramir wo
 
 ### Claude Desktop (1-Click `.mcpb`)
 
-1. Download `faramir-mcp-0.4.0.mcpb` from the latest [GitHub Release](https://github.com/gnbaba/Faramir/releases).
-2. Double-click `faramir-mcp-0.4.0.mcpb` to install it in Claude Desktop (requires `uv` on your `PATH`).
+1. Download `faramir-mcp-0.4.1.mcpb` from the latest [GitHub Release](https://github.com/gnbaba/Faramir/releases).
+2. Double-click `faramir-mcp-0.4.1.mcpb` to install it in Claude Desktop (requires `uv` on your `PATH`).
 3. Configure the extension settings during installation:
    - **Workspace Directory**: folder where Faramir stores `config.yaml`, `faramir.db`, `selectors/`, and `exports/` (defaults to `~/.faramir`).
    - **Enable Guarded Write Tools**: enabled by default so Claude can propose and save sources, run scrapes, and export datasets with approval prompts. Turn this off for strict read-only mode.
@@ -209,7 +221,7 @@ faramir mcp --print-config --allow-writes
 ### Guarded Write Security Model
 
 - **Read-only by default**: only 5 read-only tools (`search_mentions`, `get_mention`, `get_source_health`, `list_quarantined_batches`, `list_changes`) are registered unless `--allow-writes` or the `.mcpb` toggle is enabled.
-- **Two-phase source creation**: adding a source requires `propose_source` followed by `save_source` with a single-use, expiring SHA-256 proposal token so the client can review preview rows before anything is written.
+- **Two-phase source creation**: adding a source requires `propose_source` (with optional `auto_heal` mode) followed by `save_source` with a single-use, expiring SHA-256 proposal token so the client can review preview rows before anything is written.
 - **SSRF default-deny**: loopback and private network targets are blocked by default across discovery and scraping.
 - **Jailed exports**: `compile_export` writes exclusively inside the workspace `exports/` directory and rejects path traversal.
 - **Narrow tool surface**: zero delete, shell execution, or `.env` editing tools are exposed over MCP.

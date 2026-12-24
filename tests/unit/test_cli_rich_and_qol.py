@@ -935,7 +935,7 @@ def test_rich_renderers_preserve_literal_substrings_with_external_default_highli
     monkeypatch.setenv("TERM", "xterm-256color")
     doc_buf = io.StringIO()
     report = DoctorReport(
-        version="0.4.0",
+        version="0.4.1",
         python_version="3.11.9",
         config_path="/tmp/faramir/config.yaml",
         config_source="explicit --config",
@@ -950,7 +950,7 @@ def test_rich_renderers_preserve_literal_substrings_with_external_default_highli
     render_doctor_report(report, use_rich=True, stream=doc_buf)
     doc_rendered = doc_buf.getvalue()
     assert "\x1b[" in doc_rendered
-    assert "v0.4.0 (Python 3.11.9)" in doc_rendered
+    assert "v0.4.1 (Python 3.11.9)" in doc_rendered
     assert "/tmp/faramir/config.yaml (explicit --config)" in doc_rendered
 
 
