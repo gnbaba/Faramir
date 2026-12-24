@@ -5,6 +5,7 @@ import inspect
 import re
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,7 +34,30 @@ from faramir.infrastructure.http.ssrf import is_unsafe_ip, validate_public_http_
 _MAX_CAPTURED_JSON_RESPONSES = 15
 _MAX_CANDIDATE_JSON_HANDLES = 25
 _MAX_CAPTURED_JSON_BYTES = 524_288
-_BLOCKED_RESOURCE_TYPES: frozenset[str] = frozenset({"image", "media", "font", "stylesheet"})
+_BLOCKED_RESOURCE_TYPES: frozenset[str] = frozenset({"image", "media", "font"})
+_SPA_HYDRATION_MAX_WAIT_SECONDS = 6.0
+_SPA_POST_HYDRATION_SETTLE_MS = 400
+_SPA_SHELL_MIN_LINKS = 10
+_SPA_SHELL_MIN_TEXT_CHARS = 400
+_SPA_HYDRATION_JS = (
+    "() => {"
+    "  const links = document.querySelectorAll('a[href]').length;"
+    "  if (links >= 12) return true;"
+    "  const textLen = (document.body && document.body.innerText"
+    "    ? document.body.innerText.trim().length : 0);"
+    "  return textLen >= 600 && links >= 5;"
+    "}"
+)
+_BODY_SLICE_RE = re.compile(r"<body\b[^>]*>(.*)</body\s*>", re.IGNORECASE | re.DOTALL)
+_SCRIPT_STYLE_RE = re.compile(
+    r"<(script|style|noscript)\b[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_ANCHOR_HREF_RE = re.compile(
+    r"""<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))""",
+    re.IGNORECASE,
+)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 _STRIPPED_EXTRA_HEADERS: frozenset[str] = frozenset(
     {"user-agent", "if-none-match", "if-modified-since"}
 )
@@ -55,7 +79,7 @@ _FETCH_BLOCK_REASON: dict[int, str] = {
 }
 _SECRET_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+@)")
 _MISSING_EXTRA_HINT = (
-    'Playwright browser extra is not installed. Run: pip install "faramir[browser]" '
+    'Playwright browser extra is not installed. Run: pip install "faramir-cli[browser]" '
     "&& playwright install chromium"
 )
 _MISSING_BINARY_HINT = (
@@ -180,6 +204,28 @@ def _check_http_status(final_url: str, status: int) -> None:
             retryable=(status == 429 or status >= 500),
             block_reason=_FETCH_BLOCK_REASON.get(status),
         )
+
+
+def _is_pre_hydration_shell(html: str) -> bool:
+    """Detect minimal SPA shells (< 10 non-empty <a href> in <body> or < 400 body text chars)."""
+    if not html or not html.strip():
+        return True
+    body_match = _BODY_SLICE_RE.search(html)
+    body_html = body_match.group(1) if body_match is not None else html
+    stripped_body = _SCRIPT_STYLE_RE.sub(" ", body_html)
+
+    link_count = 0
+    for match in _ANCHOR_HREF_RE.finditer(stripped_body):
+        href = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        if href and href != "#":
+            link_count += 1
+            if link_count >= _SPA_SHELL_MIN_LINKS:
+                break
+    if link_count < _SPA_SHELL_MIN_LINKS:
+        return True
+
+    visible_text = " ".join(_HTML_TAG_RE.sub(" ", stripped_body).split())
+    return len(visible_text) < _SPA_SHELL_MIN_TEXT_CHARS
 
 
 def _is_missing_executable_error(exc: Exception) -> bool:
@@ -525,6 +571,7 @@ class PlaywrightBrowserRenderer:
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()
 
+                nav_started = time.monotonic()
                 try:
                     response = page.goto(
                         url,
@@ -559,6 +606,33 @@ class PlaywrightBrowserRenderer:
                 if self._settle_timeout_ms > 0:
                     with contextlib.suppress(Exception):
                         page.wait_for_load_state("networkidle", timeout=self._settle_timeout_ms)
+
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
+
+                wait_for_fn = getattr(page, "wait_for_function", None)
+                if callable(wait_for_fn):
+                    initial_html = str(page.content())
+                    if _is_pre_hydration_shell(initial_html):
+                        elapsed = time.monotonic() - nav_started
+                        remaining = max(0.0, (self._nav_timeout_ms / 1000.0) - elapsed)
+                        hydration_wait_s = min(_SPA_HYDRATION_MAX_WAIT_SECONDS, remaining)
+                        if hydration_wait_s > 0.0:
+                            try:
+                                wait_for_fn(
+                                    _SPA_HYDRATION_JS,
+                                    timeout=int(hydration_wait_s * 1000),
+                                )
+                                if cancel_token is not None:
+                                    cancel_token.raise_if_cancelled()
+                                wait_for_timeout = getattr(page, "wait_for_timeout", None)
+                                if callable(wait_for_timeout):
+                                    wait_for_timeout(_SPA_POST_HYDRATION_SETTLE_MS)
+                            except JobCancelledError:
+                                raise
+                            except Exception:
+                                if cancel_token is not None and cancel_token.is_cancelled:
+                                    raise JobCancelledError("Cancelled by operator") from None
 
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()

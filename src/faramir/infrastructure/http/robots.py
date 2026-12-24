@@ -4,12 +4,17 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 import protego
 
+from faramir.domain.exceptions import FetchError, PolicyBlockedError
 from faramir.domain.models import validate_http_url
+from faramir.infrastructure.http.ssrf import validate_public_http_url
+
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_DEFAULT_MAX_REDIRECTS = 5
 
 
 @dataclass(frozen=True)
@@ -96,12 +101,18 @@ class ProtegoRobotsPolicy:
         user_agent: str = "FaramirBot/0.1",
         cache_ttl_seconds: float = 3600.0,
         max_robots_bytes: int = 524_288,
+        max_redirects: int = _DEFAULT_MAX_REDIRECTS,
+        url_validator: Callable[[str], str] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._client = client
         self._user_agent = user_agent
         self._cache_ttl_seconds = cache_ttl_seconds
         self._max_robots_bytes = max_robots_bytes
+        self._max_redirects = max(0, max_redirects)
+        self._url_validator: Callable[[str], str] = (
+            url_validator if url_validator is not None else validate_public_http_url
+        )
         self._clock = clock or time.monotonic
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, str], _RobotsEntry] = {}
@@ -148,37 +159,51 @@ class ProtegoRobotsPolicy:
         return entry
 
     def _fetch_robots(self, scheme: str, authority: str) -> tuple[_RobotsEntry, bool]:
-        robots_url = f"{scheme}://{authority}/robots.txt"
+        fail_closed = (_RobotsEntry(expires_at=0.0, parser=None, static_allowed=False), False)
+        current_url = f"{scheme}://{authority}/robots.txt"
         try:
-            with self._client.stream(
-                "GET",
-                robots_url,
-                headers={"User-Agent": self._user_agent},
-                follow_redirects=True,
-            ) as resp:
-                if resp.status_code == 200:
-                    text = self._read_capped_body(resp)
-                    parser = protego.Protego.parse(text)
-                    entry = _RobotsEntry(
-                        expires_at=self._clock() + self._cache_ttl_seconds,
-                        parser=parser,
-                        static_allowed=True,
-                        sitemaps=_extract_sitemaps(parser),
-                        content_signals=_parse_content_signals(text),
+            for hops in range(self._max_redirects + 1):
+                with self._client.stream(
+                    "GET",
+                    current_url,
+                    headers={"User-Agent": self._user_agent},
+                    follow_redirects=False,
+                ) as resp:
+                    if resp.status_code in _REDIRECT_STATUSES:
+                        location = resp.headers.get("location")
+                        if not location or hops >= self._max_redirects:
+                            return fail_closed
+                        next_url = urljoin(current_url, location)
+                        try:
+                            self._url_validator(next_url)
+                        except (PolicyBlockedError, FetchError, ValueError):
+                            return fail_closed
+                        current_url = next_url
+                        continue
+                    if resp.status_code == 200:
+                        text = self._read_capped_body(resp)
+                        parser = protego.Protego.parse(text)
+                        entry = _RobotsEntry(
+                            expires_at=self._clock() + self._cache_ttl_seconds,
+                            parser=parser,
+                            static_allowed=True,
+                            sitemaps=_extract_sitemaps(parser),
+                            content_signals=_parse_content_signals(text),
+                        )
+                        return entry, True
+                    allowed, should_cache = _classify_non_200(resp.status_code)
+                    ttl = self._cache_ttl_seconds if should_cache else 0.0
+                    return (
+                        _RobotsEntry(
+                            expires_at=self._clock() + ttl,
+                            parser=None,
+                            static_allowed=allowed,
+                        ),
+                        should_cache,
                     )
-                    return entry, True
-                allowed, should_cache = _classify_non_200(resp.status_code)
-                ttl = self._cache_ttl_seconds if should_cache else 0.0
-                return (
-                    _RobotsEntry(
-                        expires_at=self._clock() + ttl,
-                        parser=None,
-                        static_allowed=allowed,
-                    ),
-                    should_cache,
-                )
         except (httpx.HTTPError, httpx.InvalidURL):
-            return _RobotsEntry(expires_at=0.0, parser=None, static_allowed=False), False
+            return fail_closed
+        return fail_closed
 
     def _read_capped_body(self, resp: httpx.Response) -> str:
         buf = bytearray()

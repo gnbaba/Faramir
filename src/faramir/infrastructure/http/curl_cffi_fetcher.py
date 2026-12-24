@@ -165,14 +165,33 @@ def _read_capped_body(url: str, resp: Any, max_bytes: int) -> str:
     if len_text.isascii() and len_text.isdigit() and int(len_text) > max_bytes:
         raise d.FetchError(url, msg, status_code=status_code, retryable=False)
 
-    raw_content = getattr(resp, "content", None)
-    if isinstance(raw_content, (bytes, bytearray)):
-        raw_bytes = bytes(raw_content)
+    iter_content = getattr(resp, "iter_content", None)
+    if callable(iter_content):
+        buf = bytearray()
+        try:
+            chunks = iter_content(chunk_size=65_536)
+        except TypeError:
+            chunks = iter_content()
+        for chunk in chunks:
+            if not chunk:
+                continue
+            chunk_bytes = (
+                bytes(chunk)
+                if isinstance(chunk, (bytes, bytearray))
+                else str(chunk).encode("utf-8", errors="replace")
+            )
+            buf.extend(chunk_bytes)
+            if len(buf) > max_bytes:
+                raise d.FetchError(url, msg, status_code=status_code, retryable=False)
+        raw_bytes = bytes(buf)
     else:
-        raw_bytes = str(getattr(resp, "text", "") or "").encode("utf-8", errors="replace")
-
-    if len(raw_bytes) > max_bytes:
-        raise d.FetchError(url, msg, status_code=status_code, retryable=False)
+        raw_content = getattr(resp, "content", None)
+        if isinstance(raw_content, (bytes, bytearray)):
+            raw_bytes = bytes(raw_content)
+        else:
+            raw_bytes = str(getattr(resp, "text", "") or "").encode("utf-8", errors="replace")
+        if len(raw_bytes) > max_bytes:
+            raise d.FetchError(url, msg, status_code=status_code, retryable=False)
 
     content_type = _headers_get(resp_headers, "content-type") or ""
     if _is_gzip_payload(url, content_type, raw_bytes):
@@ -451,6 +470,7 @@ class CurlCffiHttpFetcher:
             "allow_redirects": False,
             "timeout": self._timeout,
             "impersonate": self._impersonate,
+            "stream": True,
         }
         if self._proxy_url is not None:
             request_kwargs["proxies"] = {
@@ -476,7 +496,13 @@ class CurlCffiHttpFetcher:
                 self._sleep_cancellable(self._compute_backoff(attempt, None))
                 continue
 
-            outcome = self._handle_response(url, resp, attempt)
+            try:
+                outcome = self._handle_response(url, resp, attempt)
+            finally:
+                close_resp = getattr(resp, "close", None)
+                if callable(close_resp):
+                    with contextlib.suppress(Exception):
+                        close_resp()
             if isinstance(outcome, float):
                 self._sleep_cancellable(outcome)
                 continue
