@@ -7,11 +7,12 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from faramir.domain.field_coercion import coerce_extracted_field
-from faramir.domain.schemas import ExtractionFieldType
-from faramir.domain.selectors import FieldSelector
+from faramir.domain.models import validate_http_url
+from faramir.domain.schemas import ExtractionFieldType, ExtractionPreset
+from faramir.domain.selectors import FieldSelector, SelectorConfig
 
 _SEGMENT_RE = re.compile(r"([^.\[\]]*)((?:\[[0-9]+\])*)")
 _INDEX_VALUE_RE = re.compile(r"\[([0-9]+)\]")
@@ -19,6 +20,11 @@ _SKIP_TAGS = frozenset({"script", "style"})
 _FREE_PRICE_RE = re.compile(
     r"^(?:free(?:\s+to\s+play)?|free\s+download|gratis)$", re.IGNORECASE
 )
+_BARE_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,160}$")
+_PRODUCT_ITEM_KEYS = frozenset(
+    {"variants", "product_type", "vendor", "price", "sku", "in_stock", "instock"}
+)
+_HANDLE_EXPR_SUFFIXES = (".handle", ".slug")
 _TransformFn = Callable[[Any, str | None, str | None], Any]
 
 
@@ -210,6 +216,71 @@ def as_optional_str(value: Any) -> str | None:
     if value is None or isinstance(value, (bool, Mapping)) or is_non_str_seq:
         return None
     return str(value).strip() or None
+
+def resolve_handle_or_slug_url(
+    raw_value: Any,
+    *,
+    item: Mapping[str, Any],
+    base_url: str,
+    selector_config: SelectorConfig,
+    preset: ExtractionPreset | None = None,
+) -> str | None:
+    """Resolve bare handle/slug identifiers cleanly to distinct absolute HTTP(S) URLs."""
+    if not isinstance(raw_value, str):
+        return None
+    cleaned = raw_value.replace("\x00", "").strip()
+    if "/" in cleaned or ":" in cleaned or _BARE_HANDLE_RE.fullmatch(cleaned) is None:
+        return None
+
+    url_sel = selector_config.fields.get("canonical_url") or selector_config.fields.get("url")
+    from_handle_or_slug_expr = url_sel is not None and any(
+        expr.strip().lower().endswith(_HANDLE_EXPR_SUFFIXES) for expr in url_sel.expr
+    )
+    item_lower_keys = {str(k).lower() for k in item}
+    is_shopify_like = (
+        "products.json" in base_url.lower()
+        or "variants" in item_lower_keys
+        or "product_type" in item_lower_keys
+    )
+    if not from_handle_or_slug_expr and not is_shopify_like:
+        return None
+
+    try:
+        parsed = urlsplit(base_url)
+        _ = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+
+    origin = urlunsplit((parsed.scheme, parsed.netloc, "/", "", ""))
+    is_product_context = (
+        preset == ExtractionPreset.PRODUCT
+        or is_shopify_like
+        or "/collections/" in parsed.path.lower()
+        or bool(item_lower_keys & _PRODUCT_ITEM_KEYS)
+    )
+    if is_product_context:
+        target_path = f"/products/{cleaned}"
+    else:
+        segs = [s for s in parsed.path.split("/") if s]
+        if segs and segs[-1].lower().endswith(".json"):
+            segs.pop()
+        target_path = f"/{segs[0]}/{cleaned}" if len(segs) == 1 else f"/{cleaned}"
+
+    try:
+        resolved = urljoin(origin, target_path)
+        validated = validate_http_url(resolved)
+        val_parsed = urlsplit(validated)
+        _ = val_parsed.port
+    except ValueError:
+        return None
+    if val_parsed.username is not None or val_parsed.password is not None:
+        return None
+    return urlunsplit((val_parsed.scheme, val_parsed.netloc, val_parsed.path, val_parsed.query, ""))
+
 
 as_optional_datetime = parse_datetime_utc
 as_optional_float = coerce_float

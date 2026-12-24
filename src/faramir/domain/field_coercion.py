@@ -33,6 +33,105 @@ _NUMERIC_TOKEN_RE = re.compile(r"([+-]?)\s*(\d(?:[\d.,\u00a0\u202f ]*\d)?|\.\d+)
 _LIST_SPLIT_RE = re.compile(r"[,;|\n]+")
 _UNSAFE_URL_SCHEMES = ("javascript:", "data:", "vbscript:")
 
+ISO_4217_CURRENCY_CODES: frozenset[str] = frozenset(
+    {
+        "USD",
+        "EUR",
+        "GBP",
+        "JPY",
+        "CNY",
+        "PHP",
+        "SGD",
+        "MYR",
+        "THB",
+        "IDR",
+        "VND",
+        "KRW",
+        "INR",
+        "AUD",
+        "CAD",
+        "NZD",
+        "CHF",
+        "HKD",
+        "TWD",
+        "BRL",
+        "MXN",
+        "SEK",
+        "NOK",
+        "DKK",
+        "PLN",
+        "ZAR",
+        "AED",
+        "SAR",
+        "TRY",
+        "ILS",
+        "CZK",
+        "HUF",
+        "RON",
+        "CLP",
+        "COP",
+        "PEN",
+        "ARS",
+        "PKR",
+        "BDT",
+        "LKR",
+        "NGN",
+        "EGP",
+        "KES",
+    }
+)
+CURRENCY_SYMBOLS: tuple[str, ...] = (
+    "HK$",
+    "NT$",
+    "NZ$",
+    "R$",
+    "S$",
+    "A$",
+    "C$",
+    "Rp",
+    "RM",
+    "zł",
+    "kr",
+    "$",
+    "€",
+    "£",
+    "¥",
+    "₱",
+    "₹",
+    "₩",
+    "₫",
+    "฿",
+)
+_WORD_CURRENCY_TOKENS: tuple[str, ...] = tuple(
+    sorted(
+        (*ISO_4217_CURRENCY_CODES, "Rp", "RM", "zł", "kr"),
+        key=lambda tok: (-len(tok), tok),
+    )
+)
+_DOLLAR_PREFIX_SYMBOLS: tuple[str, ...] = ("HK$", "NT$", "NZ$", "R$", "S$", "A$", "C$")
+_UNICODE_CURRENCY_SYMBOLS: tuple[str, ...] = ("$", "€", "£", "¥", "₱", "₹", "₩", "₫", "฿")
+
+_WORD_CURRENCY_ALT = "|".join(re.escape(tok) for tok in _WORD_CURRENCY_TOKENS)
+_DOLLAR_PREFIX_ALT = "|".join(re.escape(tok) for tok in _DOLLAR_PREFIX_SYMBOLS)
+_UNICODE_CURRENCY_ALT = "|".join(re.escape(tok) for tok in _UNICODE_CURRENCY_SYMBOLS)
+_CURRENCY_TOKEN_PATTERN = (
+    rf"(?:(?<![A-Za-z0-9])(?:{_WORD_CURRENCY_ALT})(?![A-Za-z])"
+    rf"|(?<![A-Za-z0-9])(?:{_DOLLAR_PREFIX_ALT})"
+    rf"|(?:{_UNICODE_CURRENCY_ALT}))"
+)
+CURRENCY_PRICE_RE: re.Pattern[str] = re.compile(
+    rf"(?:{_CURRENCY_TOKEN_PATTERN}\s*[+-]?\d"
+    rf"|\d(?:[\d.,\u00a0\u202f ]*\d)?\s*{_CURRENCY_TOKEN_PATTERN})"
+)
+_BARE_NUMBER_RE = re.compile(r"([+-]?)\s*(\d(?:[\d.,\u00a0\u202f ]*\d)?|\.\d+)")
+_STRICT_CURRENCY_PRICE_RE = re.compile(
+    rf"^(?:(?i:from)\s+)?(?P<sign1>[+-])?\s*"
+    rf"(?P<prefix>{_CURRENCY_TOKEN_PATTERN})?\s*"
+    rf"(?P<sign2>[+-])?\s*"
+    rf"(?P<num>\d(?:[\d.,\u00a0\u202f ]*\d)?|\.\d+)\s*"
+    rf"(?P<suffix>{_CURRENCY_TOKEN_PATTERN})?$"
+)
+
 _TRUTHY_STRINGS = frozenset({"true", "yes", "y", "1", "in stock", "available", "on"})
 _FALSY_STRINGS = frozenset(
     {"false", "no", "n", "0", "out of stock", "unavailable", "sold out", "off"}
@@ -90,20 +189,8 @@ def _coerce_string(raw_value: Any) -> str | None:
     return None
 
 
-def _parse_number_string(text: str) -> float | None:
-    cleaned = text.replace("\x00", "").strip()
-    if not cleaned:
-        return None
-    lowered = cleaned.lower()
-    if lowered in _NON_NUMERIC_TOKENS or _NON_NUMERIC_WORD_RE.search(cleaned) is not None:
-        return None
-
-    match = _NUMERIC_TOKEN_RE.search(cleaned)
-    if match is None:
-        return None
-
-    sign = match.group(1)
-    num_str = re.sub(r"[\u00a0\u202f ]+", "", match.group(2))
+def _normalize_number_groups(sign: str, raw_num: str) -> float | None:
+    num_str = re.sub(r"[\u00a0\u202f ]+", "", raw_num)
     if not num_str:
         return None
 
@@ -147,6 +234,44 @@ def _parse_number_string(text: str) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
+def _parse_number_string(text: str) -> float | None:
+    cleaned = text.replace("\x00", "").strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+    if lowered in _NON_NUMERIC_TOKENS or _NON_NUMERIC_WORD_RE.search(cleaned) is not None:
+        return None
+
+    match = _NUMERIC_TOKEN_RE.search(cleaned)
+    if match is None:
+        return None
+    return _normalize_number_groups(match.group(1), match.group(2))
+
+
+def _parse_price_string(text: str) -> float | None:
+    cleaned = " ".join(text.replace("\x00", "").split())
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+    if lowered in _NON_NUMERIC_TOKENS or _NON_NUMERIC_WORD_RE.search(cleaned) is not None:
+        return None
+
+    bare_match = _BARE_NUMBER_RE.fullmatch(cleaned)
+    if bare_match is not None:
+        return _normalize_number_groups(bare_match.group(1), bare_match.group(2))
+
+    price_match = _STRICT_CURRENCY_PRICE_RE.fullmatch(cleaned)
+    if price_match is None:
+        return None
+    if price_match.group("prefix") is None and price_match.group("suffix") is None:
+        return None
+    sign1 = price_match.group("sign1") or ""
+    sign2 = price_match.group("sign2") or ""
+    if sign1 and sign2:
+        return None
+    return _normalize_number_groups(sign1 or sign2, price_match.group("num"))
+
+
 def _coerce_number(raw_value: Any) -> float | None:
     if raw_value is None or isinstance(raw_value, bool):
         return None
@@ -155,6 +280,17 @@ def _coerce_number(raw_value: Any) -> float | None:
         return val if math.isfinite(val) else None
     if isinstance(raw_value, str):
         return _parse_number_string(raw_value)
+    return None
+
+
+def _coerce_price(raw_value: Any) -> float | None:
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+    if isinstance(raw_value, (int, float)):
+        val = float(raw_value)
+        return val if math.isfinite(val) else None
+    if isinstance(raw_value, str):
+        return _parse_price_string(raw_value)
     return None
 
 
@@ -234,8 +370,10 @@ def coerce_extracted_field(
     """Deterministically coerce a raw extracted value according to field_type without raising."""
     if field_type == ExtractionFieldType.STRING:
         return _coerce_string(raw_value)
-    if field_type in (ExtractionFieldType.NUMBER, ExtractionFieldType.PRICE):
+    if field_type == ExtractionFieldType.NUMBER:
         return _coerce_number(raw_value)
+    if field_type == ExtractionFieldType.PRICE:
+        return _coerce_price(raw_value)
     if field_type == ExtractionFieldType.URL:
         return _coerce_url(raw_value, base_url=base_url)
     if field_type == ExtractionFieldType.DATE:
