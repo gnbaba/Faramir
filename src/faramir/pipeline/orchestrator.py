@@ -161,6 +161,7 @@ class PipelineOrchestrator:
         self, *, source: dm.SourceConfig, connector: Connector,
         selector_config: SelectorConfig, selector_version: str, contract: dc.DataContract,
         cancel_token: CancellationToken | None = None,
+        defer_quarantine_alert: bool = False,
     ) -> dm.ScrapeRun:
         """Execute a full end-to-end ingestion run for source."""
         run = self._run_repo.create_run(dm.ScrapeRun(
@@ -172,7 +173,14 @@ class PipelineOrchestrator:
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
             return self._run(
-                run, source, connector, selector_config, selector_version, contract, cancel_token
+                run,
+                source,
+                connector,
+                selector_config,
+                selector_version,
+                contract,
+                cancel_token,
+                defer_quarantine_alert=defer_quarantine_alert,
             )
         except dx.JobCancelledError:
             self._finish_cancelled(run)
@@ -192,6 +200,8 @@ class PipelineOrchestrator:
         self, run: dm.ScrapeRun, source: dm.SourceConfig, connector: Connector,
         selector_config: SelectorConfig, selector_version: str, contract: dc.DataContract,
         cancel_token: CancellationToken | None = None,
+        *,
+        defer_quarantine_alert: bool = False,
     ) -> dm.ScrapeRun:
         cp = self._checkpoint_repo.get(source.source_id)
         raw, doc, not_mod, all_304, cursor, used_browser, partial_reasons = self._collect(
@@ -219,6 +229,7 @@ class PipelineOrchestrator:
                 doc,
                 raw,
                 not_mod,
+                defer_quarantine_alert=defer_quarantine_alert,
             )
         norm = self._normalizer.normalize(_filter_by_checkpoint(raw, cp), source)
         matched = [m for m in norm.mentions if matches_source_keywords(m, source)]
@@ -492,6 +503,8 @@ class PipelineOrchestrator:
         doc: dm.RawDocument | None,
         all_raw: Sequence[dm.RawMention],
         not_mod: int,
+        *,
+        defer_quarantine_alert: bool = False,
     ) -> dm.ScrapeRun:
         pol = contract.quarantine_policy
         payload, trunc, snippet, is_js_shell = _prepare_quarantine_payloads(doc, pol)
@@ -537,6 +550,9 @@ class PipelineOrchestrator:
         if interstitial is not None:
             run_meta["interstitial_block"] = interstitial.kind.value
             run_meta["interstitial_evidence"] = interstitial.evidence
+        if defer_quarantine_alert:
+            run_meta["quarantine_batch_id"] = str(batch.batch_id)
+            run_meta["quarantine_alert_deferred"] = True
         finished = run.model_copy(update={
             "status": de.RunStatus.QUARANTINED, "finished_at": finished_at,
             "items_fetched": len(all_raw), "http_not_modified": not_mod,
@@ -562,10 +578,11 @@ class PipelineOrchestrator:
             requires_js=True if (is_js_shell and interstitial is None) else None,
             last_status="js_shell" if (is_js_shell and interstitial is None) else "quarantined",
         )
-        self._emit_alert(
-            source.source_id, de.AlertSeverity.CRITICAL, f"Quarantined: {source.source_id}",
-            summary, run.run_id, {"batch_id": str(batch.batch_id)},
-        )
+        if not defer_quarantine_alert:
+            self._emit_alert(
+                source.source_id, de.AlertSeverity.CRITICAL, f"Quarantined: {source.source_id}",
+                summary, run.run_id, {"batch_id": str(batch.batch_id)},
+            )
         return finished
 
     def _finish_cancelled(self, run: dm.ScrapeRun) -> None:

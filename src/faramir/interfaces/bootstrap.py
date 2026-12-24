@@ -32,15 +32,20 @@ from faramir.connectors.discovery import (
 from faramir.connectors.registry import ConnectorRegistry, build_default_registry
 from faramir.connectors.structural_healer import DeterministicStructuralSynthesizer
 from faramir.domain.cancellation import CancellationToken
-from faramir.domain.contracts import DataContract
+from faramir.domain.contracts import DataContract, HealthAlert
 from faramir.domain.enums import (
+    AlertSeverity,
     AutoHealMode,
     ConnectorType,
     QuarantineStatus,
     RunStatus,
     SelectorOrigin,
 )
-from faramir.domain.exceptions import BrowserUnavailableError, SelectorConfigError
+from faramir.domain.exceptions import (
+    BrowserUnavailableError,
+    JobCancelledError,
+    SelectorConfigError,
+)
 from faramir.domain.healing import SourceVerificationContext
 from faramir.domain.memory import (
     _NON_CONSUMING_AUTO_HEAL_STATUSES,
@@ -61,9 +66,9 @@ from faramir.domain.schemas import (
 from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord, build_versioned_id
 from faramir.harness.fixture_runner import GoldenFixtureRunner
 from faramir.harness.validator import DataContractValidator
-from faramir.healing.loop import SelfHealingEngine, validate_repair_boundaries
+from faramir.healing.loop import HealOutcome, SelfHealingEngine, validate_repair_boundaries
 from faramir.healing.memory import FixtureCaseSpec, SelectorMemoryReplayer
-from faramir.healing.replay import QuarantineReplayer
+from faramir.healing.replay import QuarantineReplayer, ReplayOutcome
 from faramir.infrastructure.alerts import (
     AppriseAlertSink,
     CompositeAlertSink,
@@ -1543,6 +1548,10 @@ def build_discovery_service(
     try:
         env = os.environ if environ is None else environ
         allow_private_hosts = _parse_bool_env(env, "FARAMIR_ALLOW_PRIVATE_HOSTS", False)
+        url_validator = functools.partial(
+            validate_public_http_url,
+            allow_private_hosts=allow_private_hosts,
+        )
         http_client = httpx.Client(timeout=30.0)
         if cancel_token is not None:
             cancel_token.register(http_client)
@@ -1558,6 +1567,7 @@ def build_discovery_service(
             rate_limiter,
             http_cache=None,
             user_agent=user_agent,
+            url_validator=url_validator,
         )
         direct_http_fetcher = CompliantHttpFetcher(
             probe_http_client,
@@ -1565,6 +1575,7 @@ def build_discovery_service(
             rate_limiter,
             http_cache=None,
             user_agent=user_agent,
+            url_validator=url_validator,
         )
         fetcher: Fetcher = (
             FallbackBrowserFetcher(
@@ -1581,10 +1592,6 @@ def build_discovery_service(
             )
             if allow_browser_fallback
             else http_fetcher
-        )
-        url_validator = functools.partial(
-            validate_public_http_url,
-            allow_private_hosts=allow_private_hosts,
         )
         registry = build_default_registry()
         validator = DataContractValidator()
@@ -1750,6 +1757,8 @@ class AppContainer:
         if self.cancel_token is not None:
             if self.llm_client is not None:
                 self.cancel_token.unregister(self.llm_client)
+            if self.webhook_client is not None:
+                self.cancel_token.unregister(self.webhook_client)
             self.cancel_token.unregister(self.http_client)
         _close_quietly(self.llm_client, "llm_client")
         _close_quietly(self.webhook_client, "webhook_client")
@@ -1802,11 +1811,20 @@ def build_container(
             change_repo = PostgresChangeEventRepository(pool)
             http_cache = PostgresHttpCache(pool)
 
+        active_env = os.environ if environ is None else environ
+        allow_private_hosts = _parse_bool_env(active_env, "FARAMIR_ALLOW_PRIVATE_HOSTS", False)
+        url_validator = functools.partial(
+            validate_public_http_url,
+            allow_private_hosts=allow_private_hosts,
+        )
+
         http_client = httpx.Client(timeout=30.0)
         if cancel_token is not None:
             cancel_token.register(http_client)
         if config.alert_webhook_url is not None:
             webhook_client = httpx.Client(timeout=10.0)
+            if cancel_token is not None:
+                cancel_token.register(webhook_client)
 
         registry = build_default_registry()
 
@@ -1820,6 +1838,7 @@ def build_container(
             rate_limiter,
             http_cache=http_cache,
             user_agent=config.user_agent,
+            url_validator=url_validator,
         )
 
         sinks: list[AlertSink] = []
@@ -1829,11 +1848,17 @@ def build_container(
                     config.alert_webhook_url,
                     client=webhook_client,
                     payload_format=config.alert_webhook_format,
+                    url_validator=url_validator,
                 )
             )
         if config.alert_apprise_urls:
             if importlib.util.find_spec("apprise") is not None:
-                sinks.append(AppriseAlertSink(config.alert_apprise_urls))
+                sinks.append(
+                    AppriseAlertSink(
+                        config.alert_apprise_urls,
+                        url_validator=url_validator,
+                    )
+                )
             else:
                 logger.warning(
                     "%d Apprise alert URL(s) configured, but 'apprise' is not installed. "
@@ -1857,12 +1882,6 @@ def build_container(
         deduplicator = TwoStageDeduplicator(mention_repo)
         tagger = RuleBasedTagger(tuple(rule.to_tag_rule() for rule in config.tag_rules))
         memory_store = FileSiteMemoryStore(memory_dir) if memory_dir is not None else None
-        active_env = os.environ if environ is None else environ
-        allow_private_hosts = _parse_bool_env(active_env, "FARAMIR_ALLOW_PRIVATE_HOSTS", False)
-        url_validator = functools.partial(
-            validate_public_http_url,
-            allow_private_hosts=allow_private_hosts,
-        )
         orchestrator = PipelineOrchestrator(
             run_repo=run_repo,
             mention_repo=mention_repo,
@@ -1979,6 +1998,8 @@ def build_container(
         if cancel_token is not None:
             if llm_client is not None:
                 cancel_token.unregister(llm_client)
+            if webhook_client is not None:
+                cancel_token.unregister(webhook_client)
             if http_client is not None:
                 cancel_token.unregister(http_client)
         _close_quietly(llm_client, "llm_client")
@@ -2286,6 +2307,152 @@ def _build_inline_llm_repairer(
     return repairer, llm_client, None
 
 
+def promote_replayed_scrape_run(
+    run_repo: RunRepository,
+    run: ScrapeRun,
+    *,
+    outcome: HealOutcome,
+    replay_outcome: ReplayOutcome | None,
+    auto_heal_mode: str,
+    auto_heal_status: str | None = None,
+    extra_run_meta: Mapping[str, Any] | None = None,
+) -> ScrapeRun:
+    """Persist auto-heal metadata and promote a replayed quarantined run to SUCCEEDED."""
+    resolved_status = auto_heal_status if auto_heal_status is not None else outcome.status
+    auto_heal_replayed = bool(replay_outcome is not None and replay_outcome.replayed)
+    auto_heal_replay_status = replay_outcome.status if replay_outcome is not None else None
+    auto_heal_items_recovered = (
+        replay_outcome.items_upserted if auto_heal_replayed and replay_outcome is not None else 0
+    )
+    replayed_deduped = (
+        replay_outcome.items_deduped if auto_heal_replayed and replay_outcome is not None else 0
+    )
+    replayed_dropped = (
+        replay_outcome.items_dropped if auto_heal_replayed and replay_outcome is not None else 0
+    )
+    repaired_version = (
+        format_selector_version(outcome.activated_record)
+        if outcome.activated and outcome.activated_record is not None
+        else None
+    )
+
+    updated_meta: dict[str, Any] = {
+        **run.run_meta,
+        "auto_heal_mode": auto_heal_mode,
+        "auto_heal_status": resolved_status,
+        "auto_heal_activated": outcome.activated,
+        "auto_heal_replayed": auto_heal_replayed,
+        "auto_heal_replay_status": auto_heal_replay_status,
+        "auto_heal_items_recovered": auto_heal_items_recovered,
+    }
+    if repaired_version is not None:
+        updated_meta["auto_heal_selector_version"] = repaired_version
+    if extra_run_meta:
+        updated_meta.update(extra_run_meta)
+
+    updates: dict[str, Any] = {"run_meta": updated_meta}
+    if auto_heal_replayed:
+        updates["status"] = RunStatus.SUCCEEDED
+        updates["items_upserted"] = run.items_upserted + auto_heal_items_recovered
+        updates["items_deduped"] = run.items_deduped + replayed_deduped
+        updates["items_dropped"] = run.items_dropped + replayed_dropped
+        updates["contract_passed"] = True
+        updates["error_message"] = None
+        if repaired_version is not None:
+            updates["selector_version"] = repaired_version
+
+    updated_run = run.model_copy(update=updates)
+    run_repo.finish_run(updated_run)
+    return updated_run
+
+
+def _emit_deferred_quarantine_or_recovery_alert(
+    container: AppContainer,
+    source: SourceConfig,
+    run: ScrapeRun,
+    *,
+    fallback_status: str | None = None,
+) -> None:
+    """Emit exactly one accurate alert after deferred quarantine auto-heal completes."""
+    meta = run.run_meta
+    raw_batch_id = meta.get("quarantine_batch_id")
+    batch_id = str(raw_batch_id) if raw_batch_id is not None else None
+    raw_status = meta.get("auto_heal_status")
+    auto_heal_status = (
+        str(raw_status)
+        if raw_status is not None
+        else (fallback_status or "unhealed")
+    )
+    activated = bool(meta.get("auto_heal_activated"))
+    replayed = bool(meta.get("auto_heal_replayed"))
+    replay_status = meta.get("auto_heal_replay_status")
+    raw_recovered = meta.get("auto_heal_items_recovered", 0)
+    items_recovered = int(raw_recovered) if isinstance(raw_recovered, int) else 0
+    selector_version = str(meta.get("auto_heal_selector_version") or run.selector_version)
+
+    severity: AlertSeverity
+    title: str
+    message: str
+    details: dict[str, Any]
+
+    if activated and (
+        replayed or replay_status == "listing_stage_requires_live_crawl"
+    ):
+        severity = AlertSeverity.INFO
+        title = f"Auto-healed source '{source.source_id}'"
+        if replayed:
+            message = (
+                f"Auto-healed via {auto_heal_status} ({selector_version}); "
+                f"recovered {items_recovered} item(s)."
+            )
+        else:
+            message = (
+                f"Auto-healed listing selector via {auto_heal_status} "
+                f"({selector_version}); live crawl required on next run."
+            )
+        details = {
+            "batch_id": batch_id,
+            "auto_heal_status": auto_heal_status,
+            "selector_version": selector_version,
+            "items_recovered": items_recovered,
+        }
+    elif auto_heal_status == "skipped_interstitial":
+        severity = AlertSeverity.WARNING
+        title = f"Source '{source.source_id}' soft-blocked (interstitial)"
+        message = (
+            (run.error_message or "").strip()
+            or f"Source '{source.source_id}' returned an interstitial soft-block page."
+        )
+        details = {
+            "batch_id": batch_id,
+            "interstitial_block": meta.get("interstitial_block"),
+            "interstitial_evidence": meta.get("interstitial_evidence"),
+        }
+    else:
+        severity = AlertSeverity.CRITICAL
+        title = f"Quarantined: {source.source_id}"
+        message = (run.error_message or "").strip() or "Contract failed"
+        details = {
+            "batch_id": batch_id,
+            "auto_heal_status": auto_heal_status,
+        }
+
+    try:
+        container.alert_sink.send(
+            HealthAlert(
+                source_id=source.source_id,
+                severity=severity,
+                title=title,
+                message=message,
+                created_at=datetime.now(UTC),
+                run_id=run.run_id,
+                details=details,
+            )
+        )
+    except Exception as exc:
+        logger.warning("Failed to dispatch deferred alert %s: %s", title, exc)
+
+
 def _run_inline_auto_heal(
     container: AppContainer,
     source: SourceConfig,
@@ -2408,13 +2575,7 @@ def _run_inline_auto_heal(
             auto_heal_status=auto_heal_status,
         )
 
-    auto_heal_replayed = False
-    auto_heal_replay_status: str | None = None
-    auto_heal_items_recovered = 0
-    replayed_deduped = 0
-    replayed_dropped = 0
-    repaired_version: str | None = None
-
+    replay_outcome: ReplayOutcome | None = None
     if outcome.activated and outcome.activated_record is not None:
         replayer = container.replayer or QuarantineReplayer(
             mention_repo=container.mention_repo,
@@ -2437,39 +2598,21 @@ def _run_inline_auto_heal(
             contract=contract,
             selector_version=repaired_version,
         )
-        auto_heal_replay_status = replay_outcome.status
-        if replay_outcome.replayed:
-            auto_heal_replayed = True
-            auto_heal_items_recovered = replay_outcome.items_upserted
-            replayed_deduped = replay_outcome.items_deduped
-            replayed_dropped = replay_outcome.items_dropped
 
-    updated_meta: dict[str, Any] = {
-        **run.run_meta,
-        "auto_heal_mode": source.auto_heal.value,
-        "auto_heal_status": auto_heal_status,
-        "auto_heal_activated": outcome.activated,
-        "auto_heal_replayed": auto_heal_replayed,
-        "auto_heal_replay_status": auto_heal_replay_status,
-        "auto_heal_items_recovered": auto_heal_items_recovered,
-    }
-    if byok_skipped_reason is not None and not outcome.activated:
-        updated_meta["auto_heal_tier1_status"] = outcome.status
-
-    updates: dict[str, Any] = {"run_meta": updated_meta}
-    if auto_heal_replayed:
-        updates["status"] = RunStatus.SUCCEEDED
-        updates["items_upserted"] = run.items_upserted + auto_heal_items_recovered
-        updates["items_deduped"] = run.items_deduped + replayed_deduped
-        updates["items_dropped"] = run.items_dropped + replayed_dropped
-        updates["contract_passed"] = True
-        updates["error_message"] = None
-        if repaired_version is not None:
-            updates["selector_version"] = repaired_version
-
-    updated_run = run.model_copy(update=updates)
-    container.run_repo.finish_run(updated_run)
-    return updated_run
+    extra_meta: dict[str, Any] | None = (
+        {"auto_heal_tier1_status": outcome.status}
+        if byok_skipped_reason is not None and not outcome.activated
+        else None
+    )
+    return promote_replayed_scrape_run(
+        container.run_repo,
+        run,
+        outcome=outcome,
+        replay_outcome=replay_outcome,
+        auto_heal_mode=source.auto_heal.value,
+        auto_heal_status=auto_heal_status,
+        extra_run_meta=extra_meta,
+    )
 
 
 def run_single_source(
@@ -2479,6 +2622,7 @@ def run_single_source(
     cancel_token: CancellationToken | None = None,
     deadline_monotonic: float | None = None,
     environ: Mapping[str, str] | None = None,
+    defer_quarantine_alert: bool | None = None,
 ) -> ScrapeRun:
     """Execute one scrape run using the freshest active selector version from DB."""
     effective_token = cancel_token or container.cancel_token
@@ -2522,6 +2666,8 @@ def run_single_source(
             ),
         )
     connector = container.registry.create(source.connector_type, effective_fetcher)
+    inline_auto_heal = source.auto_heal != AutoHealMode.OFF
+    effective_defer = inline_auto_heal if defer_quarantine_alert is None else defer_quarantine_alert
     run = container.orchestrator.run_source(
         source=source,
         connector=connector,
@@ -2529,24 +2675,53 @@ def run_single_source(
         selector_version=selector_version,
         contract=contract,
         cancel_token=effective_token,
+        defer_quarantine_alert=effective_defer,
     )
     if (
-        source.auto_heal != AutoHealMode.OFF
+        inline_auto_heal
         and isinstance(run, ScrapeRun)
         and run.status == RunStatus.QUARANTINED
-        and (effective_token is None or not effective_token.is_cancelled)
     ):
-        return _run_inline_auto_heal(
-            container,
-            source,
-            run,
-            active_record=active_record,
-            connector=connector,
-            contract=contract,
-            cancel_token=effective_token,
-            deadline_monotonic=deadline_monotonic,
-            environ=environ,
-        )
+        deferred = bool(run.run_meta.get("quarantine_alert_deferred"))
+        if effective_token is not None and effective_token.is_cancelled:
+            if deferred:
+                _emit_deferred_quarantine_or_recovery_alert(
+                    container,
+                    source,
+                    run,
+                    fallback_status="cancelled",
+                )
+            return run
+        try:
+            healed_run = _run_inline_auto_heal(
+                container,
+                source,
+                run,
+                active_record=active_record,
+                connector=connector,
+                contract=contract,
+                cancel_token=effective_token,
+                deadline_monotonic=deadline_monotonic,
+                environ=environ,
+            )
+        except BaseException as exc:
+            if deferred:
+                fallback_status = "cancelled" if isinstance(exc, JobCancelledError) else "error"
+                _emit_deferred_quarantine_or_recovery_alert(
+                    container,
+                    source,
+                    run,
+                    fallback_status=fallback_status,
+                )
+            raise
+        if deferred:
+            _emit_deferred_quarantine_or_recovery_alert(
+                container,
+                source,
+                healed_run,
+                fallback_status="missing_batch",
+            )
+        return healed_run
     return run
 
 
