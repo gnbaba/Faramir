@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
+import re
+import sys
 import threading
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from faramir.domain.cancellation import CancellationToken
 from faramir.domain.exceptions import (
@@ -15,7 +19,14 @@ from faramir.domain.exceptions import (
     NeedsPaidApiError,
     PolicyBlockedError,
 )
-from faramir.domain.models import CapturedJsonResponse, RawDocument, validate_http_url
+from faramir.domain.models import (
+    CapturedJsonResponse,
+    RawDocument,
+    redact_proxy_url,
+    validate_http_url,
+    validate_proxy_url,
+    validate_storage_state_path,
+)
 from faramir.domain.selectors import LoadMoreSpec
 from faramir.infrastructure.http.ssrf import is_unsafe_ip, validate_public_http_url
 
@@ -26,6 +37,23 @@ _BLOCKED_RESOURCE_TYPES: frozenset[str] = frozenset({"image", "media", "font", "
 _STRIPPED_EXTRA_HEADERS: frozenset[str] = frozenset(
     {"user-agent", "if-none-match", "if-modified-since"}
 )
+_CHROMIUM_HARDENING_ARGS: tuple[str, ...] = ("--disable-blink-features=AutomationControlled",)
+_WEBDRIVER_INIT_SCRIPT = (
+    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+)
+_DEFAULT_VIEWPORT: dict[str, int] = {"width": 1366, "height": 768}
+_DEFAULT_LOCALE = "en-US"
+_POLICY_BLOCK_REASON: dict[int, str] = {
+    401: "http_401",
+    403: "http_403_waf",
+    451: "http_451",
+}
+_FETCH_BLOCK_REASON: dict[int, str] = {
+    429: "http_429",
+    430: "http_430",
+    503: "http_503",
+}
+_SECRET_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+@)")
 _MISSING_EXTRA_HINT = (
     'Playwright browser extra is not installed. Run: pip install "faramir[browser]" '
     "&& playwright install chromium"
@@ -33,6 +61,65 @@ _MISSING_EXTRA_HINT = (
 _MISSING_BINARY_HINT = (
     "Playwright Chromium binary is missing. Run: playwright install chromium"
 )
+
+
+def _default_chrome_user_agent() -> str:
+    if sys.platform == "darwin":
+        platform_token = "Macintosh; Intel Mac OS X 10_15_7"
+    elif sys.platform.startswith("linux"):
+        platform_token = "X11; Linux x86_64"
+    else:
+        platform_token = "Windows NT 10.0; Win64; x64"
+    return (
+        f"Mozilla/5.0 ({platform_token}) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+
+
+def _resolve_browser_user_agent(user_agent: str) -> str:
+    cleaned = user_agent.strip()
+    lowered = cleaned.lower()
+    if not cleaned or "headlesschrome" in lowered or lowered.startswith("faramirbot"):
+        return _default_chrome_user_agent()
+    return cleaned
+
+
+def _parse_playwright_proxy(proxy_url: str) -> dict[str, str]:
+    parsed = urlsplit(proxy_url)
+    host = parsed.hostname or ""
+    host_part = f"[{host}]" if ":" in host else host
+    port_part = f":{parsed.port}" if parsed.port is not None else ""
+    cfg: dict[str, str] = {"server": f"{parsed.scheme.lower()}://{host_part}{port_part}"}
+    if parsed.username is not None:
+        cfg["username"] = unquote(parsed.username)
+    if parsed.password is not None:
+        cfg["password"] = unquote(parsed.password)
+    return cfg
+
+
+def _redact_error_text(text: str, proxy_url: str | None) -> str:
+    redacted = text
+    if proxy_url:
+        safe_proxy = redact_proxy_url(proxy_url)
+        if safe_proxy is not None:
+            redacted = redacted.replace(proxy_url, safe_proxy)
+        parsed = urlsplit(proxy_url)
+        if parsed.password:
+            redacted = redacted.replace(parsed.password, "***")
+            unquoted_pw = unquote(parsed.password)
+            if unquoted_pw:
+                redacted = redacted.replace(unquoted_pw, "***")
+    return _SECRET_URL_RE.sub(r"\1***@", redacted)
+
+
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if kwarg in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _origin(url: str) -> tuple[str, str, int]:
@@ -76,8 +163,13 @@ def _filter_extra_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
 
 
 def _check_http_status(final_url: str, status: int) -> None:
-    if status in (401, 403, 451):
-        raise PolicyBlockedError(final_url, f"HTTP {status}", status_code=status)
+    if status in _POLICY_BLOCK_REASON:
+        raise PolicyBlockedError(
+            final_url,
+            f"HTTP {status}",
+            status_code=status,
+            block_reason=_POLICY_BLOCK_REASON[status],
+        )
     if status == 402:
         raise NeedsPaidApiError(final_url, "HTTP 402 Payment Required", status_code=402)
     if status >= 400:
@@ -86,6 +178,7 @@ def _check_http_status(final_url: str, status: int) -> None:
             f"HTTP {status}",
             status_code=status,
             retryable=(status == 429 or status >= 500),
+            block_reason=_FETCH_BLOCK_REASON.get(status),
         )
 
 
@@ -158,6 +251,8 @@ class PlaywrightBrowserRenderer:
         settle_timeout_ms: int = 5_000,
         max_response_bytes: int = 5 * 1024 * 1024,
         allow_private_hosts: bool = False,
+        proxy_url: str | None = None,
+        storage_state_path: Path | str | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         if max_concurrent_browsers < 1:
@@ -173,6 +268,15 @@ class PlaywrightBrowserRenderer:
         self._settle_timeout_ms = settle_timeout_ms
         self._max_response_bytes = max_response_bytes
         self._allow_private_hosts = allow_private_hosts
+        self._proxy_url = validate_proxy_url(proxy_url)
+        if isinstance(storage_state_path, Path):
+            validate_storage_state_path(str(storage_state_path))
+            self._storage_state_path: Path | None = storage_state_path
+        elif storage_state_path is not None:
+            validated_path = validate_storage_state_path(storage_state_path)
+            self._storage_state_path = Path(validated_path) if validated_path is not None else None
+        else:
+            self._storage_state_path = None
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
 
     def render(
@@ -191,6 +295,12 @@ class PlaywrightBrowserRenderer:
             cancel_token.raise_if_cancelled()
 
         _validate_browser_url(url, allow_private_hosts=self._allow_private_hosts)
+        if self._storage_state_path is not None and not self._storage_state_path.is_file():
+            raise FetchError(
+                url,
+                f"Playwright storage_state file not found: {self._storage_state_path.name}",
+                retryable=False,
+            )
 
         try:
             from playwright.sync_api import sync_playwright
@@ -318,7 +428,9 @@ class PlaywrightBrowserRenderer:
                 if is_nav_doc:
                     blocked_errors.append(
                         PolicyBlockedError(
-                            req_url, f"Disallowed URL scheme: {scheme or 'unknown'}"
+                            req_url,
+                            f"Disallowed URL scheme: {scheme or 'unknown'}",
+                            block_reason="ssrf_blocked",
                         )
                     )
                 route.abort("blockedbyclient")
@@ -332,7 +444,16 @@ class PlaywrightBrowserRenderer:
                 _validate_browser_url(req_url, allow_private_hosts=self._allow_private_hosts)
             except PolicyBlockedError as exc:
                 if is_nav_doc:
-                    blocked_errors.append(exc)
+                    blocked_errors.append(
+                        exc
+                        if exc.block_reason is not None
+                        else PolicyBlockedError(
+                            exc.url,
+                            exc.reason,
+                            status_code=exc.status_code,
+                            block_reason="ssrf_blocked",
+                        )
+                    )
                 route.abort("blockedbyclient")
                 return
             except FetchError:
@@ -345,35 +466,57 @@ class PlaywrightBrowserRenderer:
                 and is_url_allowed is not None
                 and not is_url_allowed(req_url)
             ):
-                blocked_errors.append(PolicyBlockedError(req_url, "Blocked by robots.txt"))
+                blocked_errors.append(
+                    PolicyBlockedError(
+                        req_url, "Blocked by robots.txt", block_reason="robots_disallowed"
+                    )
+                )
                 route.abort("blockedbyclient")
                 return
 
             route.continue_()
+
+        proxy_cfg = _parse_playwright_proxy(self._proxy_url) if self._proxy_url else None
+        effective_ua = _resolve_browser_user_agent(user_agent)
 
         with sync_playwright() as pw:
             browser: Any = None
             context: Any = None
             page: Any = None
             try:
+                launch_kwargs: dict[str, Any] = {"headless": True}
+                if _supports_kwarg(pw.chromium.launch, "args"):
+                    launch_kwargs["args"] = list(_CHROMIUM_HARDENING_ARGS)
+                if proxy_cfg is not None and _supports_kwarg(pw.chromium.launch, "proxy"):
+                    launch_kwargs["proxy"] = proxy_cfg
                 try:
-                    browser = pw.chromium.launch(headless=True)
+                    browser = pw.chromium.launch(**launch_kwargs)
                 except Exception as exc:
                     if cancel_token is not None and cancel_token.is_cancelled:
                         raise JobCancelledError("Cancelled by operator") from exc
                     if _is_missing_executable_error(exc):
                         raise BrowserUnavailableError(url, _MISSING_BINARY_HINT) from exc
+                    safe_msg = _redact_error_text(str(exc), self._proxy_url)
                     raise FetchError(
-                        url, f"Failed to launch Chromium: {exc}", retryable=False
+                        url, f"Failed to launch Chromium: {safe_msg}", retryable=False
                     ) from exc
 
                 context_kwargs: dict[str, Any] = {
-                    "user_agent": user_agent,
+                    "user_agent": effective_ua,
                     "ignore_https_errors": False,
+                    "viewport": dict(_DEFAULT_VIEWPORT),
+                    "locale": _DEFAULT_LOCALE,
                 }
                 if extra_headers:
                     context_kwargs["extra_http_headers"] = extra_headers
+                if proxy_cfg is not None:
+                    context_kwargs["proxy"] = proxy_cfg
+                if self._storage_state_path is not None:
+                    context_kwargs["storage_state"] = str(self._storage_state_path)
                 context = browser.new_context(**context_kwargs)
+                add_init_script = getattr(context, "add_init_script", None)
+                if callable(add_init_script):
+                    add_init_script(_WEBDRIVER_INIT_SCRIPT)
                 page = context.new_page()
                 page.route("**/*", _handle_route)
                 if capture_json_responses:
@@ -393,8 +536,9 @@ class PlaywrightBrowserRenderer:
                         raise blocked_errors[0] from exc
                     if cancel_token is not None and cancel_token.is_cancelled:
                         raise JobCancelledError("Cancelled by operator") from exc
+                    safe_msg = _redact_error_text(str(exc), self._proxy_url)
                     raise FetchError(
-                        url, f"Browser navigation failed: {exc}", retryable=True
+                        url, f"Browser navigation failed: {safe_msg}", retryable=True
                     ) from exc
 
                 if blocked_errors and response is None:

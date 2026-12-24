@@ -4,6 +4,7 @@ import gzip
 import io
 import math
 import random
+import re
 import time
 import zlib
 from collections.abc import Callable, Mapping
@@ -23,6 +24,26 @@ _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 _CROSS_ORIGIN_STRIP_HEADERS = ("authorization", "proxy-authorization", "cookie", "host")
 _CONDITIONAL_HEADERS = ("if-none-match", "if-modified-since")
 _CACHE_BYPASS_DIRECTIVES = frozenset({"no-cache", "no-store"})
+_POLICY_BLOCK_REASON: dict[int, str] = {
+    401: "http_401",
+    403: "http_403_waf",
+    451: "http_451",
+}
+_FETCH_BLOCK_REASON: dict[int, str] = {
+    429: "http_429",
+    430: "http_430",
+    503: "http_503",
+}
+_SECRET_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+@)")
+
+
+def _redact_error_text(text: str, proxy_url: str | None) -> str:
+    redacted = text
+    if proxy_url:
+        safe_proxy = d.redact_proxy_url(proxy_url)
+        if safe_proxy is not None:
+            redacted = redacted.replace(proxy_url, safe_proxy)
+    return _SECRET_URL_RE.sub(r"\1***@", redacted)
 
 
 def _bypasses_http_cache(headers: httpx.Headers) -> bool:
@@ -146,6 +167,8 @@ class CompliantHttpFetcher:
         clock: Callable[[], datetime] | None = None,
         cancel_token: CancellationToken | None = None,
         url_validator: Callable[[str], str] | None = None,
+        proxy_url: str | None = None,
+        fast_fail_waf_statuses: frozenset[int] = frozenset(),
     ) -> None:
         self._client, self._robots, self._rate_limiter = client, robots, rate_limiter
         self._http_cache, self._user_agent = http_cache, user_agent
@@ -159,23 +182,35 @@ class CompliantHttpFetcher:
         self._url_validator: Callable[[str], str] = (
             url_validator if url_validator is not None else validate_public_http_url
         )
+        self._proxy_url = d.validate_proxy_url(proxy_url)
+        self._fast_fail_waf_statuses = frozenset(fast_fail_waf_statuses)
 
     def _validate_target_url(self, url: str) -> str:
         _validate_url(url)
         try:
             validated = self._url_validator(url)
         except d.PolicyBlockedError as exc:
+            reason_code = exc.block_reason or "ssrf_blocked"
             if "FARAMIR_ALLOW_PRIVATE_HOSTS" in exc.reason:
+                if exc.block_reason is None:
+                    raise d.PolicyBlockedError(
+                        exc.url,
+                        exc.reason,
+                        status_code=exc.status_code,
+                        block_reason=reason_code,
+                    ) from exc
                 raise
             raise d.PolicyBlockedError(
                 exc.url,
                 f"{exc.reason} (set FARAMIR_ALLOW_PRIVATE_HOSTS=1 for local dev)",
                 status_code=exc.status_code,
+                block_reason=reason_code,
             ) from exc
         except ValueError as exc:
             raise d.PolicyBlockedError(
                 url,
                 f"{exc} (set FARAMIR_ALLOW_PRIVATE_HOSTS=1 for local dev)",
+                block_reason="ssrf_blocked",
             ) from exc
         return validated if isinstance(validated, str) and validated else url
 
@@ -186,7 +221,9 @@ class CompliantHttpFetcher:
         try:
             port = parsed.port
         except ValueError as exc:
-            raise d.PolicyBlockedError(url, f"Invalid URL port: {exc}") from exc
+            raise d.PolicyBlockedError(
+                url, f"Invalid URL port: {exc}", block_reason="ssrf_blocked"
+            ) from exc
         authority = f"{host_part}:{port}" if port is not None else host_part
         return f"{parsed.scheme.lower()}://{authority}/robots.txt"
 
@@ -241,7 +278,9 @@ class CompliantHttpFetcher:
         allowed = self._robots.is_allowed(url, effective_ua)
         self._check_cancelled()
         if not allowed:
-            raise d.PolicyBlockedError(url, "Blocked by robots.txt")
+            raise d.PolicyBlockedError(
+                url, "Blocked by robots.txt", block_reason="robots_disallowed"
+            )
         delay = self._robots.crawl_delay(url, effective_ua)
         self._check_cancelled()
         domain = (urlsplit(url).hostname or "").lower()
@@ -293,7 +332,11 @@ class CompliantHttpFetcher:
                 if isinstance(exc, RuntimeError):
                     raise
                 if attempt >= self._max_retries:
-                    raise d.FetchError(url, str(exc), retryable=True) from exc
+                    raise d.FetchError(
+                        url,
+                        _redact_error_text(str(exc), self._proxy_url),
+                        retryable=True,
+                    ) from exc
                 self._sleep_cancellable(self._compute_backoff(attempt, None))
                 continue
             if isinstance(outcome, float):
@@ -311,10 +354,18 @@ class CompliantHttpFetcher:
         handler = _STATUS_DISPATCH.get(status)
         if handler is not None:
             return handler(self, url, resp)
-        if status in _RETRYABLE_STATUSES and attempt < self._max_retries:
+        if (
+            status in _RETRYABLE_STATUSES
+            and status not in self._fast_fail_waf_statuses
+            and attempt < self._max_retries
+        ):
             return self._compute_backoff(attempt, resp.headers.get("retry-after"))
         raise d.FetchError(
-            url, f"HTTP {status}", status_code=status, retryable=status in _RETRYABLE_STATUSES
+            url,
+            f"HTTP {status}",
+            status_code=status,
+            retryable=status in _RETRYABLE_STATUSES,
+            block_reason=_FETCH_BLOCK_REASON.get(status),
         )
 
     def _read_success_response(self, url: str, resp: httpx.Response) -> d.RawDocument:
@@ -344,7 +395,15 @@ _STATUS_DISPATCH: dict[int, _StatusHandler] = {
     402: lambda _f, u, r: _raise_err(
         d.NeedsPaidApiError(u, "HTTP 402 Payment Required", status_code=r.status_code)
     ),
-    **{c: lambda _f, u, r: _raise_err(
-        d.PolicyBlockedError(u, f"HTTP {r.status_code}", status_code=r.status_code)
-    ) for c in (401, 403, 451)},
+    **{
+        c: lambda _f, u, r: _raise_err(
+            d.PolicyBlockedError(
+                u,
+                f"HTTP {r.status_code}",
+                status_code=r.status_code,
+                block_reason=_POLICY_BLOCK_REASON[r.status_code],
+            )
+        )
+        for c in (401, 403, 451)
+    },
 }
