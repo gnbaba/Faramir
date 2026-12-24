@@ -51,9 +51,9 @@ from faramir.domain.exceptions import (
     PolicyBlockedError,
 )
 from faramir.domain.field_coercion import coerce_extracted_field, parse_datetime_utc
-from faramir.domain.html_cleaner import detect_js_rendered_shell, extract_llm_dom_snippet
+from faramir.domain.html_cleaner import build_llm_dom_skeleton, detect_js_rendered_shell
 from faramir.domain.interstitial import classify_interstitial, format_interstitial_violation
-from faramir.domain.memory import format_playbook_for_llm, normalize_domain_key
+from faramir.domain.memory import SitePlaybook, format_playbook_for_llm, normalize_domain_key
 from faramir.domain.models import (
     CapturedJsonResponse,
     RawDocument,
@@ -1012,17 +1012,34 @@ class SourceDiscoveryService:
             baseline,
             extraction_schema=extraction_schema,
         )
+        contract_passed = report.passed
+        violations = [v.message for v in report.violations]
+        all_notes = list(notes)
+        if len(parsed) >= 3:
+            unique_urls = {
+                strip_fragment(m.canonical_url)
+                for m in parsed
+                if isinstance(m.canonical_url, str) and m.canonical_url.strip()
+            }
+            if len(unique_urls) < max(2, int(len(parsed) * 0.5)):
+                collapse_msg = (
+                    f"URL collapse: {len(parsed)} items collapsed to "
+                    f"{len(unique_urls)} unique URL(s)"
+                )
+                contract_passed = False
+                violations.append(collapse_msg)
+                all_notes.append(collapse_msg)
         preview = DiscoveryPreview(
             source_id=source_id,
             connector_type=connector_type,
             base_url=base_url,
             sample_mentions=parsed[:_MAX_PREVIEW_ITEMS],
-            contract_passed=report.passed,
-            contract_violations=tuple(v.message for v in report.violations),
+            contract_passed=contract_passed,
+            contract_violations=tuple(violations),
             custom_selector_yaml=custom_selector_yaml,
             custom_selector_config=selector_override if custom_selector_yaml is not None else None,
             needs_manual_selectors=False,
-            notes=notes,
+            notes=tuple(all_notes),
             preset=preset,
             fields=fields,
         )
@@ -1093,6 +1110,7 @@ class SourceDiscoveryService:
         draft_spec, inferred_preset, inferred_fields = draft_json_api_selector(
             candidate,
             source_url=doc.url,
+            requested_preset=preset,
         )
         use_inferred = preset == ExtractionPreset.MENTION and not fields
         effective_preset = inferred_preset if use_inferred else preset
@@ -1218,6 +1236,7 @@ class SourceDiscoveryService:
             draft_spec, inferred_preset, inferred_fields = draft_json_api_selector(
                 candidate,
                 source_url=probe_doc.url,
+                requested_preset=preset,
             )
             use_inferred = preset == ExtractionPreset.MENTION and not fields
             if (
@@ -1696,14 +1715,14 @@ class SourceDiscoveryService:
                     )
                     cleaned_listing_doc = doc.model_copy(
                         update={
-                            "body": extract_llm_dom_snippet(
+                            "body": build_llm_dom_skeleton(
                                 doc.body, max_bytes=_LISTING_DOM_SNIPPET_BYTES
                             )
                         }
                     )
                     cleaned_detail_doc = sample_detail_doc.model_copy(
                         update={
-                            "body": extract_llm_dom_snippet(
+                            "body": build_llm_dom_skeleton(
                                 sample_detail_doc.body, max_bytes=_DETAIL_DOM_SNIPPET_BYTES
                             )
                         }
@@ -1716,7 +1735,7 @@ class SourceDiscoveryService:
                         detail_doc=cleaned_detail_doc,
                     )
                 else:
-                    cleaned_body = extract_llm_dom_snippet(
+                    cleaned_body = build_llm_dom_skeleton(
                         doc.body, max_bytes=MAX_DOM_SNIPPET_BYTES
                     )
                     cleaned_doc = doc.model_copy(update={"body": cleaned_body})
@@ -1802,7 +1821,21 @@ class SourceDiscoveryService:
         listing_doc: RawDocument,
         sample_detail_doc: RawDocument,
     ) -> tuple[str, tuple[str, ...]] | None:
-        ranked = synthesize_detail_link_selectors(listing_doc, max_candidates=5)
+        playbook = self._load_playbook(listing_doc.url)
+        seed_links: tuple[str, ...] = (
+            (playbook.verified_detail_link_selector,)
+            if (
+                playbook is not None
+                and playbook.strategy_health == "healthy"
+                and playbook.verified_detail_link_selector is not None
+            )
+            else ()
+        )
+        ranked = synthesize_detail_link_selectors(
+            listing_doc,
+            seed_link_selectors=seed_links,
+            max_candidates=5,
+        )
         if not ranked:
             return None
         sample_clean = strip_fragment(sample_detail_doc.url)
@@ -1934,11 +1967,22 @@ class SourceDiscoveryService:
             preset=preset,
             fields=fields,
         )
+        playbook = self._load_playbook(doc.url)
+        seed_items: tuple[str, ...] = (
+            (playbook.verified_item_selector,)
+            if (
+                playbook is not None
+                and playbook.strategy_health == "healthy"
+                and playbook.verified_item_selector is not None
+            )
+            else ()
+        )
         candidates = synthesize_repeating_dom_candidates(
             doc.body,
             source=source_cfg,
             base_spec=default_spec,
             doc_url=doc.url,
+            seed_item_selectors=seed_items,
             allow_single=False,
             max_candidates=3,
             bump_version=False,
@@ -2012,17 +2056,20 @@ class SourceDiscoveryService:
 
         return None
 
-    def _load_playbook_text(self, url: str) -> str | None:
+    def _load_playbook(self, url: str) -> SitePlaybook | None:
         if self._memory_store is None:
             return None
         domain = normalize_domain_key(url)
         if domain is None:
             return None
         try:
-            playbook = self._memory_store.load(domain)
+            return self._memory_store.load(domain)
         except Exception as exc:
             _LOGGER.warning("Failed to load site memory for %s: %s", domain, exc)
             return None
+
+    def _load_playbook_text(self, url: str) -> str | None:
+        playbook = self._load_playbook(url)
         return format_playbook_for_llm(playbook) if playbook is not None else None
 
     def _record_js_fact(self, url: str, *, last_status: str | None) -> None:

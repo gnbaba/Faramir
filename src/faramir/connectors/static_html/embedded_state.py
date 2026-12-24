@@ -1099,6 +1099,7 @@ def _draft_hydration_selector(
     json_spec, inferred_preset, inferred_fields = draft_json_api_selector(
         xhr_candidate,
         source_url=base_url,
+        requested_preset=preset,
     )
     extra_fields = dict(json_spec.extra_fields)
     _wire_requested_extra_fields(items[:_SAMPLE_LIMIT], fields_spec, extra_fields)
@@ -1183,6 +1184,14 @@ def _verify_embedded_candidate(
     min_required = 1 if allow_single_entity else 2
     if len(parsed) < min_required:
         return False
+    if len(parsed) >= 3:
+        unique_urls = {
+            m.canonical_url.split("#", 1)[0]
+            for m in parsed
+            if isinstance(m.canonical_url, str) and m.canonical_url.strip()
+        }
+        if len(unique_urls) < max(2, int(len(parsed) * 0.5)):
+            return False
 
     contract = _default_embedded_contract(source_id)
     baseline = VolumeBaseline(

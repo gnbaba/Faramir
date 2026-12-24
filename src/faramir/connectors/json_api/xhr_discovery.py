@@ -552,9 +552,9 @@ def draft_json_api_selector(
     candidate: XhrCandidate,
     *,
     source_url: str,
+    requested_preset: ExtractionPreset | None = None,
 ) -> tuple[SelectorConfig, ExtractionPreset, tuple[ExtractionFieldSpec, ...]]:
     """Synthesize a declarative JSON_API SelectorConfig, preset, and field specs."""
-    _ = source_url
     sample = candidate.items[:_SAMPLE_ITEM_LIMIT]
     key_counts: dict[str, int] = {}
     for item in sample:
@@ -634,25 +634,42 @@ def draft_json_api_selector(
             transform="resolve_relative_url",
         )
     else:
-        handle_key = key_map.get("handle")
-        if handle_key is not None and handle_key not in used_keys:
-            handle_vals = _sample_values(sample, handle_key)
-            is_shopify_like = (
-                "products.json" in source_url.lower()
-                or "variants" in key_map
-                or "product_type" in key_map
-                or "vendor" in key_map
+        has_handle_or_slug_cues = (
+            "products.json" in source_url.lower()
+            or "/collections/" in source_url.lower()
+            or bool(
+                set(key_map)
+                & {
+                    "variants",
+                    "product_type",
+                    "vendor",
+                    "price",
+                    "sku",
+                    "in_stock",
+                    "title",
+                    "name",
+                }
             )
-            if (
-                is_shopify_like
-                and handle_vals
-                and all(
+            or requested_preset
+            in {
+                ExtractionPreset.PRODUCT,
+                ExtractionPreset.ARTICLE,
+                ExtractionPreset.JOB,
+            }
+        )
+        if has_handle_or_slug_cues:
+            for slug_field in ("handle", "slug"):
+                slug_key = key_map.get(slug_field)
+                if slug_key is None or (slug_key in used_keys and slug_key != id_key):
+                    continue
+                slug_vals = _sample_values(sample, slug_key)
+                if slug_vals and all(
                     isinstance(v, str) and _HANDLE_SLUG_RE.fullmatch(v.strip()) is not None
-                    for v in handle_vals
-                )
-            ):
-                used_keys.add(handle_key)
-                fields["canonical_url"] = FieldSelector(expr=(f"json:$.{handle_key}",))
+                    for v in slug_vals
+                ):
+                    used_keys.add(slug_key)
+                    fields["canonical_url"] = FieldSelector(expr=(f"json:$.{slug_key}",))
+                    break
 
     author_key = _pick_matching_key(
         key_map,

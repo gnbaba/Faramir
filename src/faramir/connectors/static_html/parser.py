@@ -19,6 +19,7 @@ from faramir.connectors.transforms import (
     extract_field_from_mapping,
     extract_json_path,
     parse_datetime_utc,
+    resolve_handle_or_slug_url,
     strip_html,
 )
 from faramir.domain.enums import PaginationMode
@@ -339,6 +340,53 @@ def _extract_field(
     return extract_field_from_node(node, field_selector, base_url=base_url)
 
 
+def _extract_tags_from_node(
+    node: Selector,
+    selector_config: SelectorConfig,
+    *,
+    base_url: str,
+) -> tuple[str, ...]:
+    field_selector = selector_config.fields.get("tags")
+    if field_selector is None:
+        return ()
+    for expr in field_selector.expr:
+        raw_values = extract_values(node, expr)
+        if not raw_values:
+            continue
+        cleaned_values = [
+            cleaned
+            for raw in raw_values
+            if raw.strip()
+            and (cleaned := _clean_html_candidate(expr, raw, field_selector.transform)) is not None
+            and cleaned.strip()
+        ]
+        if not cleaned_values:
+            continue
+        if field_selector.transform is not None:
+            transformed = [
+                out
+                for val in cleaned_values
+                if (
+                    out := apply_transform(
+                        val,
+                        field_selector.transform,
+                        pattern=field_selector.pattern,
+                        base_url=base_url,
+                    )
+                )
+                is not None
+            ]
+            if not transformed:
+                continue
+            raw_input: Any = transformed if len(transformed) > 1 else transformed[0]
+        else:
+            raw_input = cleaned_values if len(cleaned_values) > 1 else cleaned_values[0]
+        coerced = coerce_extracted_field(raw_input, ExtractionFieldType.LIST)
+        if isinstance(coerced, list) and coerced:
+            return tuple(coerced)
+    return ()
+
+
 def _extract_embedded_core_field(
     item: Mapping[str, Any],
     selector_config: SelectorConfig,
@@ -423,8 +471,17 @@ def _parse_embedded_state(
         raw_url = _extract_embedded_core_field(
             item, selector_config, "canonical_url", base_url=doc.url, aliases=("url",)
         )
+        handle_url = resolve_handle_or_slug_url(
+            raw_url,
+            item=item,
+            base_url=doc.url,
+            selector_config=selector_config,
+            preset=schema.preset,
+        )
         canonical_url: str | None
-        if is_typed_schema:
+        if handle_url is not None:
+            canonical_url = handle_url
+        elif is_typed_schema:
             coerced_url = coerce_extracted_field(
                 raw_url, ExtractionFieldType.URL, base_url=doc.url
             )
@@ -643,6 +700,7 @@ class StaticHtmlParser:
                     rating=coerce_float(
                         _extract_field(node, selector_config, "rating", base_url=doc.url)
                     ),
+                    tags=_extract_tags_from_node(node, selector_config, base_url=doc.url),
                     schema_preset=schema.preset.value,
                     extra_fields=extra_fields,
                 )

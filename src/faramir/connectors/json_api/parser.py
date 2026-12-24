@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -15,6 +14,7 @@ from faramir.connectors.transforms import (
     as_optional_str,
     extract_field_from_mapping,
     extract_json_path,
+    resolve_handle_or_slug_url,
 )
 from faramir.domain.enums import PaginationMode
 from faramir.domain.field_coercion import coerce_extracted_field
@@ -27,41 +27,6 @@ from faramir.domain.schemas import (
 from faramir.domain.selectors import FieldSelector, SelectorConfig
 
 _UNSAFE_URL_SCHEMES = ("javascript:", "data:", "vbscript:")
-_BARE_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,160}$")
-
-
-def _resolve_shopify_handle_url(
-    raw_value: Any,
-    *,
-    item: Mapping[str, Any],
-    base_url: str,
-    selector_config: SelectorConfig,
-) -> str | None:
-    if not isinstance(raw_value, str):
-        return None
-    cleaned = raw_value.replace("\x00", "").strip()
-    if "/" in cleaned or ":" in cleaned or _BARE_HANDLE_RE.fullmatch(cleaned) is None:
-        return None
-    url_sel = selector_config.fields.get("canonical_url") or selector_config.fields.get("url")
-    from_handle_expr = url_sel is not None and any(
-        expr.strip() == "json:$.handle" for expr in url_sel.expr
-    )
-    is_shopify_like = (
-        from_handle_expr
-        or "products.json" in base_url.lower()
-        or "variants" in item
-        or "product_type" in item
-    )
-    if not is_shopify_like:
-        return None
-    try:
-        parsed = urlsplit(base_url)
-    except ValueError:
-        return None
-    if not parsed.scheme or not parsed.netloc:
-        return None
-    origin = urlunsplit((parsed.scheme, parsed.netloc, "/", "", ""))
-    return _clean_http_url(f"/products/{cleaned}", base_url=origin)
 
 
 def _clean_http_url(raw_value: Any, *, base_url: str) -> str | None:
@@ -250,11 +215,12 @@ class JsonApiParser:
                 base_url=doc.url,
                 aliases=("url",),
             )
-            cleaned_url = _resolve_shopify_handle_url(
+            cleaned_url = resolve_handle_or_slug_url(
                 raw_url,
                 item=item,
                 base_url=doc.url,
                 selector_config=selector_config,
+                preset=schema.preset,
             ) or _clean_http_url(raw_url, base_url=doc.url)
             used_url_fallback = cleaned_url is None
             canonical_url = fallback_url if cleaned_url is None else cleaned_url

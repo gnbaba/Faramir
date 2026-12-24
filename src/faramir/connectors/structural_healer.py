@@ -22,7 +22,11 @@ from faramir.connectors.static_html.detail_link_heuristics import find_candidate
 from faramir.connectors.static_html.embedded_state import discover_embedded_state_candidate
 from faramir.connectors.static_html.parser import extract_detail_urls
 from faramir.domain.enums import ConnectorTier, ConnectorType, ParserEngine
-from faramir.domain.field_coercion import coerce_extracted_field, parse_datetime_utc
+from faramir.domain.field_coercion import (
+    CURRENCY_PRICE_RE,
+    coerce_extracted_field,
+    parse_datetime_utc,
+)
 from faramir.domain.healing import QuarantinedBatch, StructuralCandidate
 from faramir.domain.models import (
     CapturedJsonResponse,
@@ -44,7 +48,7 @@ from faramir.domain.selectors import DetailPageSpec, FieldSelector, SelectorConf
 _VERSION_HASH_SUFFIX_RE = re.compile(r"\+[0-9a-fA-F]{8}$")
 _SAFE_CSS_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _SAFE_JSON_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_CURRENCY_RE = re.compile(r"(?:[$€£¥₹]|USD|EUR|GBP|CAD|AUD)\s*\d|\d[\d,.]*\s*(?:USD|EUR|GBP)")
+_CURRENCY_RE = CURRENCY_PRICE_RE
 _FREE_PRICE_RE = re.compile(
     r"^(?:free(?:\s+to\s+play)?|free\s+download|gratis)$", re.IGNORECASE
 )
@@ -52,8 +56,30 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _SAFE_ATTR_VAL_RE = re.compile(r"^[A-Za-z0-9_.:/-]{2,80}$")
 
 _CHROME_TAGS = frozenset(
-    {"nav", "header", "footer", "aside", "form", "script", "style", "noscript", "svg"}
+    {
+        "nav",
+        "header",
+        "footer",
+        "aside",
+        "form",
+        "script",
+        "style",
+        "noscript",
+        "svg",
+        "template",
+        "iframe",
+    }
 )
+_BANNER_CHROME_TOKENS: tuple[str, ...] = (
+    "announcement",
+    "topbar",
+    "promo-bar",
+    "megamenu",
+    "cookie",
+    "drawer",
+    "cart",
+)
+_DETAIL_CHROME_ROLES = frozenset({"navigation", "banner", "contentinfo", "dialog", "alertdialog"})
 _HIDDEN_ACCESSIBILITY_CLASSES = frozenset(
     {
         "d-none",
@@ -163,8 +189,12 @@ _GENERIC_CLASS_TOKENS = frozenset(
         "clearfix",
     }
 )
-_MAX_DOM_NODES_WALKED = 2_500
+_MAX_DOM_NODES_WALKED = 12_000
 _MAX_CANDIDATES_PER_STRATEGY = 3
+_PRESCAN_SEMANTIC_XPATH = (
+    ".//*[@data-component-type or @data-testid or @data-product-id "
+    "or @data-asin or @itemtype or @role='listitem']"
+)
 
 
 def _bump_version(raw_version: str) -> str:
@@ -551,6 +581,24 @@ def _is_in_chrome(node: Selector) -> bool:
     return False
 
 
+def _is_in_detail_link_chrome(node: Selector) -> bool:
+    el = node.root
+    depth = 0
+    while el is not None and depth < 64:
+        depth += 1
+        tag = str(getattr(el, "tag", "")).lower()
+        attrib = getattr(el, "attrib", {})
+        role = str(attrib.get("role") or "").strip().lower()
+        if tag in _CHROME_TAGS or role in _DETAIL_CHROME_ROLES:
+            return True
+        marker_blob = f"{attrib.get('class') or ''} {attrib.get('id') or ''}".lower()
+        if any(tok in marker_blob for tok in _BANNER_CHROME_TOKENS):
+            return True
+        getparent = getattr(el, "getparent", None)
+        el = getparent() if callable(getparent) else None
+    return False
+
+
 def _derive_link_selectors_for_anchor(link: Selector) -> list[str]:
     selectors: list[str] = []
     a_classes = _clean_semantic_classes(link.attrib.get("class"))
@@ -595,6 +643,7 @@ def synthesize_detail_link_selectors(
     *,
     anchor_urls: Sequence[str] = (),
     detail_page_template: DetailPageSpec | None = None,
+    seed_link_selectors: Sequence[str] = (),
     max_candidates: int = _MAX_CANDIDATES_PER_STRATEGY,
 ) -> list[tuple[str, tuple[str, ...]]]:
     """Synthesize ranked non-fragile detail_page.link_selector candidates for a listing doc."""
@@ -611,8 +660,19 @@ def synthesize_detail_link_selectors(
         return []
 
     selector_hits: dict[str, int] = defaultdict(int)
+    seed_set: set[str] = set()
+    for raw_seed in seed_link_selectors:
+        cleaned_seed = raw_seed.strip()
+        if (
+            cleaned_seed
+            and cleaned_seed.startswith(("css:", "xpath:"))
+            and not assess_selector_hygiene(cleaned_seed, role="detail_link").is_fragile
+        ):
+            seed_set.add(cleaned_seed)
+            selector_hits[cleaned_seed] = max(selector_hits[cleaned_seed], len(heuristic_urls))
+
     for link in root.css("a[href]")[:1_500]:
-        if _is_in_chrome(link):
+        if _is_in_detail_link_chrome(link):
             continue
         href = (link.attrib.get("href") or "").strip()
         if not href:
@@ -668,14 +728,17 @@ def synthesize_detail_link_selectors(
         if not extracted:
             continue
         extracted_set = set(extracted)
+        if len(extracted_set) < 2:
+            continue
         overlap = len(extracted_set & target_set)
         if overlap == 0:
             continue
         recall = overlap / len(target_set)
         precision = overlap / len(extracted_set)
         anchor_bonus = 0.25 * _anchor_url_overlap(extracted, anchor_urls, anchor_prefixes)
+        seed_bonus = 1.0 if cand_sel in seed_set else 0.0
         simplicity = max(0.0, 0.1 - len(cand_sel) * 0.001)
-        score = recall * 2.0 + precision * 2.5 + anchor_bonus + simplicity
+        score = recall * 2.0 + precision * 2.5 + anchor_bonus + seed_bonus + simplicity
         scored.append((score, cand_sel, extracted))
 
     scored.sort(key=lambda row: (-row[0], len(row[1]), row[1]))
@@ -1198,18 +1261,66 @@ def _has_structured_children(el: Any) -> bool:
     return False
 
 
+def _prescan_semantic_containers(
+    scope_roots: Sequence[Selector],
+    root: Selector,
+    register_candidate: Any,
+) -> None:
+    """Fast C-level XPath pre-scan for high-signal repeating cards regardless of DOM size."""
+    value_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+    presence_counts: dict[tuple[str, str], int] = defaultdict(int)
+
+    for scope_node in scope_roots:
+        for node in scope_node.xpath(_PRESCAN_SEMANTIC_XPATH)[:600]:
+            if _is_in_chrome(node):
+                continue
+            tag = str(getattr(node.root, "tag", "")).lower()
+            is_anchor_card = tag == "a" and _has_structured_children(node.root)
+            if tag not in _CONTAINER_TAGS and not is_anchor_card:
+                continue
+            attrib = getattr(node.root, "attrib", {})
+            role = str(attrib.get("role") or "").strip().lower()
+            if role in _CHROME_ROLES:
+                continue
+            for attr_name in _GROUP_VALUE_ATTRS:
+                attr_val = str(attrib.get(attr_name) or "").strip()
+                if attr_val and _SAFE_ATTR_VAL_RE.fullmatch(attr_val):
+                    value_counts[(tag, attr_name, attr_val)] += 1
+            if role == "listitem":
+                value_counts[(tag, "role", role)] += 1
+            for attr_name in ("data-product-id", "data-asin"):
+                attr_val = str(attrib.get(attr_name) or "").strip()
+                if attr_val:
+                    presence_counts[(tag, attr_name)] += 1
+
+    _ = root
+    for (c_tag, attr_name, attr_val), count in value_counts.items():
+        min_children = 3 if c_tag == "a" else 2
+        if count >= min_children:
+            register_candidate(
+                f'css:{c_tag}[{attr_name}="{attr_val}"]',
+                c_tag,
+                min_count=min_children,
+            )
+    for (c_tag, attr_name), count in presence_counts.items():
+        min_children = 3 if c_tag == "a" else 2
+        if count >= min_children:
+            register_candidate(
+                f"css:{c_tag}[{attr_name}]",
+                c_tag,
+                min_count=min_children,
+            )
+
+
 def _discover_repeating_groups(
     root: Selector,
     *,
     allow_single: bool,
+    scope_roots: Sequence[Selector] | None = None,
 ) -> list[tuple[str, list[Selector], str]]:
     """Find non-fragile semantic repeating sibling container groups in HTML."""
     groups_by_selector: dict[str, tuple[list[Selector], str]] = {}
     walked = 0
-
-    body_nodes = root.css("body")
-    start_el = body_nodes[0].root if body_nodes else root.root
-    stack: list[Any] = [start_el]
 
     def _register_candidate(item_sel: str, c_tag: str, *, min_count: int = 2) -> None:
         if item_sel in groups_by_selector:
@@ -1228,14 +1339,23 @@ def _discover_repeating_groups(
                 return
         groups_by_selector[item_sel] = (matched, c_tag)
 
+    effective_scopes = (
+        list(scope_roots)
+        if scope_roots is not None
+        else (list(root.css("body")[:1]) or [root])
+    )
+    _prescan_semantic_containers(effective_scopes, root, _register_candidate)
+
+    stack: list[Any] = [node.root for node in reversed(effective_scopes)]
+
     while stack and walked < _MAX_DOM_NODES_WALKED:
         parent = stack.pop()
-        walked += 1
         p_tag = str(getattr(parent, "tag", "")).lower()
         p_attrib = getattr(parent, "attrib", {})
         p_role = str(p_attrib.get("role") or "").strip().lower()
         if p_tag in _CHROME_TAGS or p_role in _CHROME_ROLES:
             continue
+        walked += 1
 
         buckets: dict[tuple[str, tuple[str, ...]], list[Any]] = defaultdict(list)
         attr_value_buckets: dict[tuple[str, str, str], list[Any]] = defaultdict(list)
@@ -1245,13 +1365,13 @@ def _discover_repeating_groups(
             c_tag = str(getattr(child, "tag", "")).lower()
             if not c_tag or c_tag in _CHROME_TAGS:
                 continue
-            stack.append(child)
-            is_anchor_card = c_tag == "a" and _has_structured_children(child)
-            if c_tag not in _CONTAINER_TAGS and not is_anchor_card:
-                continue
             c_attrib = getattr(child, "attrib", {})
             c_role = str(c_attrib.get("role") or "").strip().lower()
             if c_role in _CHROME_ROLES:
+                continue
+            stack.append(child)
+            is_anchor_card = c_tag == "a" and _has_structured_children(child)
+            if c_tag not in _CONTAINER_TAGS and not is_anchor_card:
                 continue
             classes = _clean_semantic_classes(str(c_attrib.get("class") or ""))
             buckets[(c_tag, classes)].append(child)
@@ -1519,6 +1639,37 @@ def _build_dom_candidate(
     return score, candidate_spec
 
 
+def _eval_seed_item_selectors(
+    root: Selector,
+    seed_item_selectors: Sequence[str],
+    *,
+    allow_single: bool,
+) -> list[tuple[str, list[Selector], str]]:
+    min_count = 1 if allow_single else 2
+    seeded: list[tuple[str, list[Selector], str]] = []
+    seen: set[str] = set()
+    for raw_sel in seed_item_selectors:
+        cleaned = raw_sel.strip()
+        if not cleaned or cleaned in seen:
+            continue
+        prefix, sep, query = cleaned.partition(":")
+        query = query.strip()
+        if sep != ":" or not query or prefix not in {"css", "xpath"}:
+            continue
+        if assess_selector_hygiene(cleaned, role="item").is_fragile:
+            continue
+        try:
+            matched = list(root.css(query) if prefix == "css" else root.xpath(query))
+        except Exception:
+            continue
+        if not (min_count <= len(matched) <= 300):
+            continue
+        item_tag = str(getattr(matched[0].root, "tag", "")).lower() or "div"
+        seen.add(cleaned)
+        seeded.append((cleaned, matched, item_tag))
+    return seeded
+
+
 def synthesize_repeating_dom_candidates(
     html: str,
     *,
@@ -1527,6 +1678,7 @@ def synthesize_repeating_dom_candidates(
     doc_url: str,
     anchor_titles: Sequence[str] = (),
     anchor_urls: Sequence[str] = (),
+    seed_item_selectors: Sequence[str] = (),
     allow_single: bool = False,
     max_candidates: int = _MAX_CANDIDATES_PER_STRATEGY,
     bump_version: bool = True,
@@ -1539,33 +1691,59 @@ def synthesize_repeating_dom_candidates(
     except Exception:
         return []
 
-    groups = _discover_repeating_groups(root, allow_single=allow_single)
-    if not groups:
-        return []
-
     schema = resolve_extraction_schema(source)
     anchor_prefixes = _anchor_url_prefixes(anchor_urls)
-    scored: list[tuple[float, str, SelectorConfig]] = []
+    scored_by_sel: dict[str, tuple[float, SelectorConfig]] = {}
 
-    for item_selector, nodes, item_tag in groups:
-        built = _build_dom_candidate(
-            root=root,
-            item_selector=item_selector,
-            item_tag=item_tag,
-            nodes=nodes,
-            source=source,
-            schema=schema,
-            current_spec=base_spec,
-            doc_url=doc_url,
-            anchor_titles=anchor_titles,
-            anchor_urls=anchor_urls,
-            anchor_prefixes=anchor_prefixes,
-            bump_version=bump_version,
+    def _score_groups(
+        groups: Sequence[tuple[str, list[Selector], str]],
+        *,
+        seed_bonus: float = 0.0,
+    ) -> None:
+        for item_selector, nodes, item_tag in groups:
+            if item_selector in scored_by_sel:
+                continue
+            built = _build_dom_candidate(
+                root=root,
+                item_selector=item_selector,
+                item_tag=item_tag,
+                nodes=nodes,
+                source=source,
+                schema=schema,
+                current_spec=base_spec,
+                doc_url=doc_url,
+                anchor_titles=anchor_titles,
+                anchor_urls=anchor_urls,
+                anchor_prefixes=anchor_prefixes,
+                bump_version=bump_version,
+            )
+            if built is not None:
+                score, cand_spec = built
+                scored_by_sel[item_selector] = (score + seed_bonus, cand_spec)
+
+    # 1. Priority SitePlaybook verified_item_selector seeds (if any)
+    if seed_item_selectors:
+        seed_groups = _eval_seed_item_selectors(
+            root, seed_item_selectors, allow_single=allow_single
         )
-        if built is not None:
-            score, cand_spec = built
-            scored.append((score, item_selector, cand_spec))
+        _score_groups(seed_groups, seed_bonus=25.0)
 
+    # 2. Scope priority: walk <main> or [role="main"] first; fall back to pruned <body>
+    main_scopes = list(root.css('main, [role="main"]'))
+    if main_scopes:
+        main_groups = _discover_repeating_groups(
+            root, allow_single=False, scope_roots=main_scopes
+        )
+        _score_groups(main_groups)
+
+    if not scored_by_sel:
+        body_groups = _discover_repeating_groups(root, allow_single=allow_single)
+        _score_groups(body_groups)
+
+    if not scored_by_sel:
+        return []
+
+    scored = [(score, sel, spec) for sel, (score, spec) in scored_by_sel.items()]
     scored.sort(key=lambda row: (-row[0], row[1]))
     return scored[:max_candidates]
 

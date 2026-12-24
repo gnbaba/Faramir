@@ -13,8 +13,37 @@ from faramir.connectors.static_html.parser import _normalized_origin
 from faramir.domain.models import RawDocument, validate_http_url
 
 _IGNORED_SCHEMES = ("javascript:", "mailto:", "tel:")
-_CHROME_TAGS = frozenset({"header", "nav", "footer", "aside"})
-_CHROME_ROLES = frozenset({"navigation", "banner", "contentinfo"})
+_CHROME_TAGS = frozenset({"header", "nav", "footer", "aside", "form"})
+_CHROME_ROLES = frozenset({"navigation", "banner", "contentinfo", "dialog", "alertdialog"})
+_CHROME_ATTR_TOKENS: tuple[str, ...] = (
+    "announcement",
+    "topbar",
+    "promo-bar",
+    "megamenu",
+    "cookie",
+    "drawer",
+    "cart",
+)
+_COLLECTION_PREFIX_SEGMENTS = frozenset(
+    {"collections", "collection", "category", "categories"}
+)
+_ITEM_LEVEL_SEGMENTS = frozenset(
+    {
+        "products",
+        "product",
+        "dp",
+        "item",
+        "items",
+        "jobs",
+        "job",
+        "p",
+        "app",
+        "articles",
+        "article",
+        "post",
+        "posts",
+    }
+)
 _MAIN_TAGS = frozenset({"main", "article"})
 _IGNORED_REL_TOKENS = frozenset({"next", "prev"})
 _PAGINATION_QUERY_KEYS = frozenset({"page", "p", "sort", "order"})
@@ -96,9 +125,24 @@ def _is_utility_segment(segment: str) -> bool:
     return lowered in _UTILITY_SEGMENTS or stem in _UTILITY_SEGMENTS
 
 
+def _has_chrome_marker(cls: str, elem_id: str) -> bool:
+    combined = f"{cls} {elem_id}".lower()
+    if "pagination" in combined or "pager" in combined:
+        return True
+    return any(tok in combined for tok in _CHROME_ATTR_TOKENS)
+
+
 def _inspect_link_context(link: Selector) -> tuple[bool, bool]:
     rel_tokens = set((link.attrib.get("rel") or "").lower().split())
     if rel_tokens & _IGNORED_REL_TOKENS:
+        return True, False
+    link_role = str(link.attrib.get("role") or "").strip().lower()
+    if link_role in _CHROME_ROLES:
+        return True, False
+    if _has_chrome_marker(
+        str(link.attrib.get("class") or ""),
+        str(link.attrib.get("id") or ""),
+    ):
         return True, False
     in_main_or_article = False
     getparent = getattr(link.root, "getparent", None)
@@ -109,10 +153,11 @@ def _inspect_link_context(link: Selector) -> tuple[bool, bool]:
         tag = str(getattr(parent, "tag", "")).lower()
         attrib = getattr(parent, "attrib", {})
         role = str(attrib.get("role") or "").strip().lower()
-        cls = str(attrib.get("class") or "").lower()
+        cls = str(attrib.get("class") or "")
+        elem_id = str(attrib.get("id") or "")
         if tag in _CHROME_TAGS or role in _CHROME_ROLES:
             return True, False
-        if "pagination" in cls or "pager" in cls:
+        if _has_chrome_marker(cls, elem_id):
             return True, False
         if tag in _MAIN_TAGS or role == "main":
             in_main_or_article = True
@@ -178,10 +223,32 @@ def _resolve_clean_candidate(
     return normalized, parsed
 
 
+def _is_item_level_prefix(parent_prefix: tuple[str, ...]) -> bool:
+    return any(seg.lower() in _ITEM_LEVEL_SEGMENTS for seg in parent_prefix)
+
+
+def _is_sibling_collection_cluster(
+    parent_prefix: tuple[str, ...],
+    listing_segments: tuple[str, ...],
+) -> bool:
+    if not listing_segments:
+        return False
+    listing_root = listing_segments[0].lower()
+    if listing_root not in _COLLECTION_PREFIX_SEGMENTS:
+        return False
+    return (
+        len(parent_prefix) == 1
+        and parent_prefix[0].lower() == listing_root
+        and not _is_item_level_prefix(parent_prefix)
+    )
+
+
 def _cluster_sort_key(
     cluster: list[_CandidateLink],
     listing_segments: tuple[str, ...],
-) -> tuple[bool, bool, bool, int, float, int]:
+    *,
+    has_item_level_cluster: bool = False,
+) -> tuple[bool, bool, bool, bool, bool, int, float, int]:
     parent_prefix = cluster[0].parent_prefix
     segment_count = cluster[0].segment_count
     listing_count = len(listing_segments)
@@ -192,8 +259,15 @@ def _cluster_sort_key(
     )
     in_main_majority = sum(1 for item in cluster if item.in_main_or_article) * 2 >= len(cluster)
     deeper_than_listing = segment_count >= listing_count + 1
+    is_item_level = _is_item_level_prefix(parent_prefix)
+    not_sibling_collection = not (
+        has_item_level_cluster
+        and _is_sibling_collection_cluster(parent_prefix, listing_segments)
+    )
     median_text_len = float(statistics.median(item.text_len for item in cluster))
     return (
+        not_sibling_collection,
+        is_item_level if has_item_level_cluster else False,
         under_listing_prefix,
         in_main_majority,
         deeper_than_listing,
@@ -285,8 +359,13 @@ def find_candidate_detail_urls(
     if not qualifying:
         return ()
 
+    has_item_level = any(
+        _is_item_level_prefix(cluster[0].parent_prefix) for cluster in qualifying
+    )
     top_cluster = max(
         qualifying,
-        key=lambda cluster: _cluster_sort_key(cluster, listing_segments),
+        key=lambda cluster: _cluster_sort_key(
+            cluster, listing_segments, has_item_level_cluster=has_item_level
+        ),
     )
     return tuple(item.url for item in top_cluster[:max_candidates])
