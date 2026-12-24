@@ -83,6 +83,7 @@ from faramir.interfaces.bootstrap import (
     build_container,
     build_db_container,
     build_discovery_service,
+    build_healing_verification_inputs,
     build_initial_config_yaml,
     build_mcp_client_config,
     derive_fixture_base_url,
@@ -1293,12 +1294,21 @@ def heal(
                             selector_version=format_selector_version(prior_record),
                             allow_truncated_replay=allow_truncated,
                         )
-                        typer.echo(
-                            f"  replay={replay_outcome.replayed} "
-                            f"upserted={replay_outcome.items_upserted}"
-                        )
-                        if not replay_outcome.replayed:
-                            had_failure = True
+                        if replay_outcome.status == "listing_stage_requires_live_crawl":
+                            hint = (
+                                replay_outcome.message
+                                or "Run a live scrape to fetch detail pages."
+                            )
+                            typer.echo(
+                                f"  replay=skipped (listing_stage_requires_live_crawl): {hint}"
+                            )
+                        else:
+                            typer.echo(
+                                f"  replay={replay_outcome.replayed} "
+                                f"upserted={replay_outcome.items_upserted}"
+                            )
+                            if not replay_outcome.replayed:
+                                had_failure = True
                     continue
 
                 active_record = container.selector_repo.get_active(batch.source_id)
@@ -1310,7 +1320,12 @@ def heal(
                     had_failure = True
                     continue
 
-                fixture_cases = discover_fixture_cases(src.connector_type, fixtures_root)
+                fixture_cases, source_verification = build_healing_verification_inputs(
+                    container,
+                    src,
+                    fixtures_root,
+                    contract=contract,
+                )
                 outcome = container.healing_engine.heal_batch(
                     batch=batch,
                     parser=connector.parser,
@@ -1319,11 +1334,17 @@ def heal(
                     current_spec_yaml=active_record.spec_yaml,
                     contract=contract,
                     fixture_cases=fixture_cases,
+                    source_verification=source_verification,
                 )
                 typer.echo(
                     f"{batch.batch_id} ({batch.source_id}): status={outcome.status} "
                     f"attempts={outcome.attempts_used}"
                 )
+                if outcome.status == "skipped_interstitial":
+                    typer.echo(
+                        "  interstitial soft-block detected; active selector left untouched."
+                    )
+                    continue
                 if outcome.status in {"unhealed", "needs_human_review"}:
                     had_failure = True
                     continue
@@ -1342,12 +1363,21 @@ def heal(
                             selector_version=repaired_version,
                             allow_truncated_replay=allow_truncated,
                         )
-                        typer.echo(
-                            f"  replay={replay_outcome.replayed} "
-                            f"upserted={replay_outcome.items_upserted}"
-                        )
-                        if not replay_outcome.replayed:
-                            had_failure = True
+                        if replay_outcome.status == "listing_stage_requires_live_crawl":
+                            hint = (
+                                replay_outcome.message
+                                or "Run a live scrape to fetch detail pages."
+                            )
+                            typer.echo(
+                                f"  replay=skipped (listing_stage_requires_live_crawl): {hint}"
+                            )
+                        else:
+                            typer.echo(
+                                f"  replay={replay_outcome.replayed} "
+                                f"upserted={replay_outcome.items_upserted}"
+                            )
+                            if not replay_outcome.replayed:
+                                had_failure = True
     except SelectorConfigError as exc:
         typer.echo(f"Heal failed: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
@@ -1434,12 +1464,22 @@ def replay(
                     selector_version=format_selector_version(active_record),
                     allow_truncated_replay=allow_truncated,
                 )
-                typer.echo(
-                    f"{batch.batch_id} ({batch.source_id}): replayed={outcome.replayed} "
-                    f"upserted={outcome.items_upserted} reason={outcome.reason or 'ok'}"
-                )
-                if not outcome.replayed:
-                    had_failure = True
+                if outcome.status == "listing_stage_requires_live_crawl":
+                    hint = (
+                        outcome.message
+                        or "Run a live scrape to fetch detail pages."
+                    )
+                    typer.echo(
+                        f"{batch.batch_id} ({batch.source_id}): "
+                        f"replay=skipped (listing_stage_requires_live_crawl): {hint}"
+                    )
+                else:
+                    typer.echo(
+                        f"{batch.batch_id} ({batch.source_id}): replayed={outcome.replayed} "
+                        f"upserted={outcome.items_upserted} reason={outcome.reason or 'ok'}"
+                    )
+                    if not outcome.replayed:
+                        had_failure = True
     except SelectorConfigError as exc:
         typer.echo(f"Replay failed: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc

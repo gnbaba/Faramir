@@ -28,12 +28,20 @@ from faramir.connectors.discovery import (
     SourceDiscoveryService,
 )
 from faramir.connectors.registry import ConnectorRegistry, build_default_registry
+from faramir.connectors.structural_healer import DeterministicStructuralSynthesizer
 from faramir.domain.cancellation import CancellationToken
 from faramir.domain.contracts import DataContract
 from faramir.domain.enums import ConnectorType, SelectorOrigin
 from faramir.domain.exceptions import BrowserUnavailableError, SelectorConfigError
+from faramir.domain.healing import SourceVerificationContext
 from faramir.domain.models import RawDocument, ScrapeRun, SourceConfig
-from faramir.domain.schemas import ExtractionFieldSpec, ExtractionPreset, ExtractionSchema
+from faramir.domain.schemas import (
+    ExtractionFieldSpec,
+    ExtractionFieldType,
+    ExtractionPreset,
+    ExtractionSchema,
+    resolve_extraction_schema,
+)
 from faramir.domain.selectors import SelectorConfig, SelectorVersionRecord, build_versioned_id
 from faramir.harness.fixture_runner import GoldenFixtureRunner
 from faramir.harness.validator import DataContractValidator
@@ -1672,6 +1680,7 @@ def build_container(
                 validator=validator,
                 fixture_runner=fixture_runner,
                 repairer=repairer,
+                structural_synthesizer=DeterministicStructuralSynthesizer(),
                 memory_store=memory_store,
             )
             replayer = QuarantineReplayer(
@@ -1724,6 +1733,73 @@ def build_container(
         _close_quietly(http_client, "http_client")
         _close_quietly(pool, "pool")
         raise
+
+
+def build_healing_verification_inputs(
+    container: AppContainer,
+    source: SourceConfig,
+    fixtures_dir: Path | None = None,
+    *,
+    contract: DataContract | None = None,
+) -> tuple[tuple[FixtureCaseSpec, ...], SourceVerificationContext]:
+    """Build fixture cases and source-scoped verification context for self-healing."""
+    effective_contract = (
+        contract
+        if contract is not None
+        else resolve_source_contract(
+            source,
+            container.registry,
+            base_dir=container.config_dir,
+        )
+    )
+    baseline = container.run_repo.get_volume_baseline(
+        source.source_id,
+        effective_contract.volume_rule.window_days,
+    )
+    is_builtin_template = (
+        source.selector_path is None
+        and source.preset == ExtractionPreset.MENTION
+        and not source.fields
+    )
+    if is_builtin_template:
+        resolved_fixtures_dir = (
+            fixtures_dir if fixtures_dir is not None else resolve_default_fixtures_dir()
+        )
+        fixture_cases = discover_fixture_cases(source.connector_type, resolved_fixtures_dir)
+        return (
+            fixture_cases,
+            SourceVerificationContext(
+                volume_baseline=baseline,
+                allow_activation_without_connector_fixtures=False,
+            ),
+        )
+
+    recent = container.mention_repo.list_mentions(source_id=source.source_id, limit=5)
+    anchor_urls = tuple(m.canonical_url for m in recent if m.canonical_url)
+    anchor_titles = tuple(m.title for m in recent if m.title)
+
+    schema = resolve_extraction_schema(source)
+    numeric_fields: list[str] = []
+    for field_spec in schema.fields:
+        if field_spec.field_type not in (ExtractionFieldType.PRICE, ExtractionFieldType.NUMBER):
+            continue
+        if field_spec.required or any(
+            (m.extra_fields.get(field_spec.name) is not None)
+            or (getattr(m, field_spec.name, None) is not None)
+            for m in recent
+        ):
+            numeric_fields.append(field_spec.name)
+
+    return (
+        (),
+        SourceVerificationContext(
+            volume_baseline=baseline,
+            anchor_urls=anchor_urls,
+            anchor_titles=anchor_titles,
+            anchor_numeric_fields=tuple(numeric_fields),
+            allow_activation_without_connector_fixtures=True,
+        ),
+    )
 
 
 def resolve_or_seed_source_selector(

@@ -15,7 +15,7 @@ from faramir.healing.loop import HealOutcome
 from faramir.infrastructure.config import parse_selector_yaml
 from faramir.interfaces.bootstrap import (
     AppContainer,
-    discover_fixture_cases,
+    build_healing_verification_inputs,
     format_selector_version,
     resolve_default_fixtures_dir,
     resolve_source_contract,
@@ -26,7 +26,8 @@ from faramir.interfaces.health import HealthServer, check_db_health
 
 logger = logging.getLogger(__name__)
 
-_HEALED_STATUSES = frozenset({"healed_from_memory", "healed_by_llm"})
+_HEALED_STATUSES = frozenset({"healed_from_memory", "healed_by_structural", "healed_by_llm"})
+_NON_POISONING_STATUSES = frozenset({"skipped_interstitial", "cancelled"})
 
 
 def _default_auto_heal_source(container: AppContainer, source: SourceConfig) -> HealOutcome | None:
@@ -47,7 +48,12 @@ def _default_auto_heal_source(container: AppContainer, source: SourceConfig) -> 
         container.registry,
         base_dir=container.config_dir,
     )
-    fixture_cases = discover_fixture_cases(source.connector_type, resolve_default_fixtures_dir())
+    fixture_cases, source_verification = build_healing_verification_inputs(
+        container,
+        source,
+        resolve_default_fixtures_dir(),
+        contract=contract,
+    )
     outcome = container.healing_engine.heal_batch(
         batch=batch,
         parser=connector.parser,
@@ -56,6 +62,7 @@ def _default_auto_heal_source(container: AppContainer, source: SourceConfig) -> 
         current_spec_yaml=active_record.spec_yaml,
         contract=contract,
         fixture_cases=fixture_cases,
+        source_verification=source_verification,
     )
     if (
         (outcome.status in _HEALED_STATUSES or outcome.activated_record is not None)
@@ -73,12 +80,20 @@ def _default_auto_heal_source(container: AppContainer, source: SourceConfig) -> 
                 contract=contract,
                 selector_version=repaired_version,
             )
-            logger.info(
-                "Scheduled auto-heal replay source=%s replayed=%s upserted=%d",
-                source.source_id,
-                replay_outcome.replayed,
-                replay_outcome.items_upserted,
-            )
+            if replay_outcome.status == "listing_stage_requires_live_crawl":
+                logger.info(
+                    "Scheduled auto-heal verified listing links source=%s status=%s (%s)",
+                    source.source_id,
+                    replay_outcome.status,
+                    replay_outcome.message or "live scrape required",
+                )
+            else:
+                logger.info(
+                    "Scheduled auto-heal replay source=%s replayed=%s upserted=%d",
+                    source.source_id,
+                    replay_outcome.replayed,
+                    replay_outcome.items_upserted,
+                )
         except Exception as exc:
             logger.warning(
                 "Scheduled auto-heal replay failed source=%s (%s: %s)",
@@ -164,10 +179,13 @@ class SourceScheduler:
 
             outcome = self._heal_runner(self._container, source)
             healed = outcome is not None and outcome.status in _HEALED_STATUSES
+            transient_skip = (
+                outcome is not None and outcome.status in _NON_POISONING_STATUSES
+            )
             with self._heal_guard_lock:
                 if healed:
                     self._attempted_heal_fingerprints.pop(source.source_id, None)
-                elif spec_hash is not None:
+                elif spec_hash is not None and not transient_skip:
                     self._attempted_heal_fingerprints[source.source_id] = spec_hash
 
             if healed and outcome is not None:
@@ -181,6 +199,12 @@ class SourceScheduler:
                     source.source_id,
                     outcome.status,
                     version,
+                )
+            elif outcome is not None and outcome.status == "skipped_interstitial":
+                logger.warning(
+                    "Scheduled auto-heal skipped interstitial soft-block for source=%s; "
+                    "active selector untouched",
+                    source.source_id,
                 )
             else:
                 status = outcome.status if outcome is not None else "skipped"

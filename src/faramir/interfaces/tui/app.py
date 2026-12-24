@@ -44,7 +44,7 @@ from faramir.interfaces.bootstrap import (
     build_container,
     build_db_container,
     build_discovery_service,
-    discover_fixture_cases,
+    build_healing_verification_inputs,
     ensure_migrations_applied,
     format_selector_version,
     is_sqlite_url,
@@ -1763,7 +1763,12 @@ class FaramirTuiApp(App[None]):
                     container.registry,
                     base_dir=container.config_dir or self._config_path.resolve().parent,
                 )
-                fixture_cases = discover_fixture_cases(source.connector_type, fixtures_root)
+                fixture_cases, source_verification = build_healing_verification_inputs(
+                    container,
+                    source,
+                    fixtures_root,
+                    contract=contract,
+                )
                 outcome = container.healing_engine.heal_batch(
                     batch=batch,
                     parser=connector.parser,
@@ -1772,10 +1777,13 @@ class FaramirTuiApp(App[None]):
                     current_spec_yaml=active_record.spec_yaml,
                     contract=contract,
                     fixture_cases=fixture_cases,
+                    source_verification=source_verification,
                     cancel_token=cancel_token,
                 )
 
                 replayed_upserted = 0
+                replay_status: str | None = None
+                replay_message: str | None = None
                 if outcome.activated_record is not None and container.replayer is not None:
                     repaired_spec = parse_selector_yaml(outcome.activated_record.spec_yaml)
                     repaired_version = format_selector_version(outcome.activated_record)
@@ -1788,6 +1796,8 @@ class FaramirTuiApp(App[None]):
                         selector_version=repaired_version,
                     )
                     replayed_upserted = replay_outcome.items_upserted
+                    replay_status = replay_outcome.status
+                    replay_message = replay_outcome.message
         except JobCancelledError:
             self.call_from_thread(self._on_job_cancelled)
             return
@@ -1802,15 +1812,23 @@ class FaramirTuiApp(App[None]):
             self._end_active_job_from_thread(cancel_token)
 
         severity: SeverityLevel = "information"
-        if outcome.status == "healed_from_memory":
+        if outcome.status in {"healed_from_memory", "healed_by_structural", "healed_by_llm"}:
+            if replay_status == "listing_stage_requires_live_crawl":
+                hint = (
+                    replay_message
+                    or "listing links verified; run a live scrape to fetch detail pages."
+                )
+                message = f"{outcome.status}: {batch.source_id} ({hint})"
+            else:
+                message = (
+                    f"{outcome.status}: {batch.source_id} "
+                    f"(replayed {replayed_upserted} mention(s))."
+                )
+        elif outcome.status == "skipped_interstitial":
+            severity = "warning"
             message = (
-                f"healed_from_memory: {batch.source_id} "
-                f"(replayed {replayed_upserted} mention(s))."
-            )
-        elif outcome.status == "healed_by_llm":
-            message = (
-                f"healed_by_llm: {batch.source_id} "
-                f"(replayed {replayed_upserted} mention(s))."
+                f"skipped_interstitial: {batch.source_id} hit a bot/challenge/login wall; "
+                "active selector left untouched."
             )
         elif outcome.diagnostic is not None:
             severity = "error" if outcome.diagnostic.permanent else "warning"
