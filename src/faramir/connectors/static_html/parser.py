@@ -521,6 +521,37 @@ def _parse_embedded_state(
 class StaticHtmlParser:
     """Declarative Tier 2 HTML parser powered by parsel CSS and XPath selectors."""
 
+    def extract_detail_urls(
+        self,
+        doc: RawDocument,
+        source: SourceConfig,
+        selector_config: SelectorConfig,
+    ) -> tuple[str, ...]:
+        """Extract candidate detail-page URLs from a listing document."""
+        _ = source
+        return extract_detail_urls(doc, selector_config)
+
+    def extract_next_page_url(
+        self,
+        doc: RawDocument,
+        source: SourceConfig,
+        selector_config: SelectorConfig,
+    ) -> str | None:
+        """Validate next_selector syntax and extract a same-origin next-page URL."""
+        _ = source
+        pagination = selector_config.pagination
+        if pagination.next_selector is not None and doc.body.strip():
+            parsed = _split_html_selector(pagination.next_selector)
+            if parsed is not None:
+                root = _build_selector(doc.body)
+                if root is not None:
+                    prefix, query = parsed
+                    if prefix == "css":
+                        root.css(query)
+                    else:
+                        root.xpath(query)
+        return extract_next_page_url(doc, selector_config)
+
     def parse(
         self,
         doc: RawDocument,

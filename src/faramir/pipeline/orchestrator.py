@@ -526,6 +526,8 @@ class PipelineOrchestrator:
             violations=violations, sample_mentions=samples,
             source_url=doc.url if doc else None, content_type=doc.content_type if doc else None,
             raw_payload=payload, raw_payload_truncated=trunc, dom_snippet=snippet,
+            crawl_stage=doc.crawl_stage if doc else "single",
+            rendered_by_browser=doc.rendered_by_browser if doc else False,
             created_at=self._clock(),
         )
         self._quarantine_repo.save_batch(batch)

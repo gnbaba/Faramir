@@ -1,0 +1,1318 @@
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+
+from parsel import Selector
+
+from faramir.connectors.json_api.xhr_discovery import (
+    XhrCandidate,
+    _find_object_arrays,
+    _score_candidate_array,
+    _to_snake_name,
+    draft_json_api_selector,
+    serialize_json_api_selector_yaml,
+)
+from faramir.connectors.static_html.detail_crawler import strip_fragment
+from faramir.connectors.static_html.detail_link_heuristics import find_candidate_detail_urls
+from faramir.connectors.static_html.embedded_state import discover_embedded_state_candidate
+from faramir.connectors.static_html.parser import extract_detail_urls
+from faramir.domain.enums import ConnectorType
+from faramir.domain.field_coercion import coerce_extracted_field, parse_datetime_utc
+from faramir.domain.healing import QuarantinedBatch, StructuralCandidate
+from faramir.domain.models import (
+    CapturedJsonResponse,
+    RawDocument,
+    SourceConfig,
+    validate_http_url,
+)
+from faramir.domain.schemas import (
+    ExtractionFieldSpec,
+    ExtractionFieldType,
+    ExtractionPreset,
+    ExtractionSchema,
+    resolve_core_field,
+    resolve_extraction_schema,
+)
+from faramir.domain.selector_hygiene import assess_selector_hygiene
+from faramir.domain.selectors import FieldSelector, SelectorConfig
+
+_VERSION_HASH_SUFFIX_RE = re.compile(r"\+[0-9a-fA-F]{8}$")
+_SAFE_CSS_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_SAFE_JSON_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_CURRENCY_RE = re.compile(r"(?:[$€£¥₹]|USD|EUR|GBP|CAD|AUD)\s*\d|\d[\d,.]*\s*(?:USD|EUR|GBP)")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+_CHROME_TAGS = frozenset({"nav", "header", "footer", "aside", "script", "style", "noscript", "svg"})
+_CHROME_ROLES = frozenset({"navigation", "banner", "contentinfo"})
+_CONTAINER_TAGS = frozenset({"article", "li", "tr", "div", "section"})
+_HEADING_TAGS = ("h1", "h2", "h3", "h4")
+_ID_ATTR_CANDIDATES = (
+    "data-id",
+    "data-item-id",
+    "data-product-id",
+    "data-job-id",
+    "data-sku",
+    "id",
+)
+_FIELD_CLASS_HINTS: dict[str, tuple[str, ...]] = {
+    "title": ("title", "headline", "name", "heading", "subject"),
+    "body": ("body", "desc", "description", "summary", "excerpt", "content", "snippet", "text"),
+    "author_handle": ("author", "user", "username", "byline", "handle", "seller", "creator"),
+    "published_at": ("date", "time", "posted", "published", "timestamp", "created"),
+    "rating": ("rating", "stars", "score", "review"),
+    "price": ("price", "cost", "amount", "currency"),
+    "company": ("company", "employer", "org", "organization", "firm", "brand"),
+    "location": ("location", "city", "place", "region", "remote", "country"),
+    "salary": ("salary", "comp", "compensation", "pay", "wage"),
+    "availability": ("avail", "stock", "status", "inventory"),
+    "sku": ("sku", "code", "model"),
+    "category": ("category", "cat", "section", "department", "tag"),
+    "summary": ("summary", "excerpt", "dek", "subtitle", "lead", "description"),
+}
+_GENERIC_CLASS_TOKENS = frozenset(
+    {
+        "row",
+        "col",
+        "column",
+        "container",
+        "wrapper",
+        "wrap",
+        "inner",
+        "outer",
+        "content",
+        "flex",
+        "grid",
+        "block",
+        "inline",
+        "hidden",
+        "active",
+        "selected",
+        "first",
+        "last",
+        "odd",
+        "even",
+        "clearfix",
+    }
+)
+_MAX_DOM_NODES_WALKED = 2_500
+_MAX_CANDIDATES_PER_STRATEGY = 3
+
+
+def _bump_version(raw_version: str) -> str:
+    base = _VERSION_HASH_SUFFIX_RE.sub("", raw_version.strip()) or "1.0.0"
+    parts = base.split(".")
+    if parts and parts[-1].isdigit():
+        parts[-1] = str(int(parts[-1]) + 1)
+        return ".".join(parts)
+    return f"{base}.1"
+
+
+def _collapse_ws(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", text).strip()
+
+
+def _clean_semantic_classes(raw_class: str | None) -> tuple[str, ...]:
+    if not raw_class:
+        return ()
+    cleaned: list[str] = []
+    for tok in raw_class.split():
+        if not _SAFE_CSS_IDENT_RE.fullmatch(tok):
+            continue
+        if assess_selector_hygiene(f"css:.{tok}", role="item").is_fragile:
+            continue
+        cleaned.append(tok)
+    return tuple(dict.fromkeys(cleaned))
+
+
+def _preferred_class(classes: Sequence[str]) -> str | None:
+    if not classes:
+        return None
+    non_generic = [c for c in classes if c.lower() not in _GENERIC_CLASS_TOKENS]
+    pool = non_generic or list(classes)
+    return pool[0]
+
+
+def _serialize_field_map(
+    lines: list[str],
+    header: str,
+    mapping: Mapping[str, FieldSelector],
+) -> None:
+    if not mapping:
+        return
+    lines.append(f"{header}:")
+    for field_name, field_sel in mapping.items():
+        lines.append(f"  {field_name}:")
+        lines.append("    expr:")
+        for expr in field_sel.expr:
+            lines.append(f"      - {json.dumps(expr)}")
+        if field_sel.attr is not None:
+            lines.append(f"    attr: {json.dumps(field_sel.attr)}")
+        if field_sel.transform is not None:
+            lines.append(f"    transform: {field_sel.transform}")
+        if field_sel.pattern is not None:
+            lines.append(f"    pattern: {json.dumps(field_sel.pattern)}")
+        if field_sel.join_with != "\n":
+            lines.append(f"    join_with: {json.dumps(field_sel.join_with)}")
+        if field_sel.required:
+            lines.append("    required: true")
+
+
+def serialize_selector_yaml(spec: SelectorConfig) -> str:
+    """Serialize any SelectorConfig to canonical YAML using only Python stdlib."""
+    lines: list[str] = [
+        f"version: {json.dumps(spec.version)}",
+        f"connector_type: {spec.connector_type.value}",
+        f"engine: {spec.engine.value}",
+        f"item_selector: {json.dumps(spec.item_selector)}",
+        f"tier: {int(spec.tier)}",
+    ]
+    if spec.embedded_state is not None:
+        es = spec.embedded_state
+        lines.append("embedded_state:")
+        lines.append(f"  kind: {es.kind.value}")
+        if es.script_id is not None:
+            lines.append(f"  script_id: {json.dumps(es.script_id)}")
+        if es.window_var is not None:
+            lines.append(f"  window_var: {json.dumps(es.window_var)}")
+        if es.schema_types:
+            lines.append("  schema_types:")
+            for st in es.schema_types:
+                lines.append(f"    - {json.dumps(st)}")
+
+    lines.extend(
+        [
+            "pagination:",
+            f"  mode: {spec.pagination.mode.value}",
+            f"  max_pages: {spec.pagination.max_pages}",
+        ]
+    )
+    if spec.pagination.param_name is not None:
+        lines.append(f"  param_name: {json.dumps(spec.pagination.param_name)}")
+    if spec.pagination.next_selector is not None:
+        lines.append(f"  next_selector: {json.dumps(spec.pagination.next_selector)}")
+
+    if spec.detail_page is not None:
+        dp = spec.detail_page
+        lines.extend(
+            [
+                "detail_page:",
+                f"  link_selector: {json.dumps(dp.link_selector)}",
+                f"  max_detail_pages: {dp.max_detail_pages}",
+                f"  same_origin_only: {'true' if dp.same_origin_only else 'false'}",
+                f"  skip_known_urls: {'true' if dp.skip_known_urls else 'false'}",
+            ]
+        )
+        if dp.url_pattern is not None:
+            lines.append(f"  url_pattern: {json.dumps(dp.url_pattern)}")
+
+    if spec.sitemap is not None:
+        sm = spec.sitemap
+        lines.extend(
+            [
+                "sitemap:",
+                f"  max_urls: {sm.max_urls}",
+                f"  max_index_depth: {sm.max_index_depth}",
+                f"  max_child_sitemaps: {sm.max_child_sitemaps}",
+                f"  same_origin_only: {'true' if sm.same_origin_only else 'false'}",
+                f"  skip_known_urls: {'true' if sm.skip_known_urls else 'false'}",
+                f"  use_lastmod_checkpoint: {'true' if sm.use_lastmod_checkpoint else 'false'}",
+            ]
+        )
+        if sm.sitemap_url is not None:
+            lines.append(f"  sitemap_url: {json.dumps(sm.sitemap_url)}")
+        if sm.url_pattern is not None:
+            lines.append(f"  url_pattern: {json.dumps(sm.url_pattern)}")
+
+    if spec.load_more is not None:
+        lm = spec.load_more
+        lines.extend(
+            [
+                "load_more:",
+                f"  mode: {lm.mode}",
+                f"  max_steps: {lm.max_steps}",
+                f"  wait_ms: {lm.wait_ms}",
+            ]
+        )
+        if lm.button_selector is not None:
+            lines.append(f"  button_selector: {json.dumps(lm.button_selector)}")
+
+    _serialize_field_map(lines, "fields", spec.fields)
+    _serialize_field_map(lines, "extra_fields", spec.extra_fields)
+    return "\n".join(lines) + "\n"
+
+
+def _anchor_url_prefixes(anchor_urls: Sequence[str]) -> set[tuple[str, str]]:
+    prefixes: set[tuple[str, str]] = set()
+    for url in anchor_urls:
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            continue
+        host = (parsed.hostname or "").lower()
+        segs = [s for s in parsed.path.split("/") if s]
+        if host and len(segs) >= 2:
+            prefixes.add((host, f"/{segs[0]}/"))
+        elif host and segs:
+            prefixes.add((host, "/"))
+    return prefixes
+
+
+def _normalized_tokens(text: str) -> set[str]:
+    return {tok for tok in re.findall(r"[a-z0-9]{3,}", text.lower())}
+
+
+def _anchor_title_overlap(values: Sequence[str], anchor_titles: Sequence[str]) -> float:
+    if not values or not anchor_titles:
+        return 0.0
+    anchor_norm = [_collapse_ws(t).lower() for t in anchor_titles if t.strip()]
+    anchor_token_sets = [_normalized_tokens(t) for t in anchor_norm]
+    hits = 0
+    for val in values:
+        v_norm = _collapse_ws(val).lower()
+        if not v_norm:
+            continue
+        if v_norm in anchor_norm:
+            hits += 1
+            continue
+        v_tokens = _normalized_tokens(v_norm)
+        if not v_tokens:
+            continue
+        if any(
+            a_toks and (len(v_tokens & a_toks) / max(len(v_tokens), len(a_toks))) >= 0.5
+            for a_toks in anchor_token_sets
+        ):
+            hits += 1
+    return hits / len(values)
+
+
+def _anchor_url_overlap(
+    urls: Sequence[str],
+    anchor_urls: Sequence[str],
+    anchor_prefixes: set[tuple[str, str]],
+) -> float:
+    if not urls or not anchor_urls:
+        return 0.0
+    exact_set = {strip_fragment(u) for u in anchor_urls if u}
+    hits = 0
+    for url in urls:
+        clean = strip_fragment(url)
+        if clean in exact_set:
+            hits += 1
+            continue
+        try:
+            parsed = urlsplit(clean)
+        except ValueError:
+            continue
+        host = (parsed.hostname or "").lower()
+        segs = [s for s in parsed.path.split("/") if s]
+        prefix = f"/{segs[0]}/" if len(segs) >= 2 else "/"
+        if (host, prefix) in anchor_prefixes:
+            hits += 1
+    return hits / len(urls)
+
+
+def _synthesize_json_api(
+    *,
+    batch: QuarantinedBatch,
+    source: SourceConfig,
+    current_spec: SelectorConfig,
+    doc_url: str,
+    anchor_titles: Sequence[str],
+    anchor_urls: Sequence[str],
+) -> list[StructuralCandidate]:
+    if not batch.raw_payload:
+        return []
+    try:
+        payload: Any = json.loads(batch.raw_payload)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(payload, (dict, list)):
+        return []
+
+    arrays = _find_object_arrays(payload)
+    if not arrays:
+        return []
+
+    anchor_prefixes = _anchor_url_prefixes(anchor_urls)
+
+    def _rank_key(pair: tuple[str, tuple[dict[str, Any], ...]]) -> tuple[float, str]:
+        item_sel, items = pair
+        base_score = _score_candidate_array(
+            response_url=doc_url,
+            page_url=doc_url,
+            items=items,
+        )
+        # Boost arrays whose string values overlap prior healthy anchor titles/URLs
+        sample_strs: list[str] = []
+        sample_urls: list[str] = []
+        for item in items[:15]:
+            for v in item.values():
+                if isinstance(v, str) and v.strip():
+                    if v.strip().startswith(("http://", "https://", "/")):
+                        sample_urls.append(urljoin(doc_url, v.strip()))
+                    else:
+                        sample_strs.append(v.strip())
+        boost = 25.0 * _anchor_title_overlap(sample_strs, anchor_titles)
+        boost += 20.0 * _anchor_url_overlap(sample_urls, anchor_urls, anchor_prefixes)
+        return (-(base_score + boost), item_sel)
+
+    ranked = sorted(arrays, key=_rank_key)
+    schema = resolve_extraction_schema(source)
+    bumped = _bump_version(current_spec.version)
+    out: list[StructuralCandidate] = []
+
+    for item_selector, dict_items in ranked[:_MAX_CANDIDATES_PER_STRATEGY]:
+        synthetic_resp = CapturedJsonResponse(
+            url=doc_url,
+            status_code=200,
+            content_type=batch.content_type or "application/json",
+            body="{}",
+        )
+        xhr_cand = XhrCandidate(
+            url=doc_url,
+            item_selector=item_selector,
+            items=dict_items,
+            score=0.0,
+            source_response=synthetic_resp,
+        )
+        drafted, _, _ = draft_json_api_selector(xhr_cand, source_url=doc_url)
+        extra_fields = dict(drafted.extra_fields)
+
+        # Ensure any schema-required or previously tracked extra_fields are mapped if present
+        key_map: dict[str, str] = {}
+        for item in dict_items[:20]:
+            for orig_k in item:
+                if isinstance(orig_k, str) and _SAFE_JSON_KEY_RE.match(orig_k):
+                    snake = _to_snake_name(orig_k)
+                    if snake and snake not in key_map:
+                        key_map[snake] = orig_k
+
+        wanted_extras = {
+            *(f.name for f in schema.fields if resolve_core_field(f.name) is None),
+            *current_spec.extra_fields.keys(),
+        }
+        for extra_name in sorted(wanted_extras):
+            if extra_name in extra_fields:
+                continue
+            mapped_key = key_map.get(extra_name)
+            if mapped_key is not None:
+                extra_fields[extra_name] = FieldSelector(expr=(f"json:$.{mapped_key}",))
+
+        spec = SelectorConfig(
+            version=bumped,
+            connector_type=current_spec.connector_type,
+            tier=current_spec.tier,
+            engine=current_spec.engine,
+            item_selector=drafted.item_selector,
+            fields=dict(drafted.fields),
+            extra_fields=extra_fields,
+            pagination=current_spec.pagination,
+        )
+        out.append(
+            StructuralCandidate(
+                spec_yaml=serialize_json_api_selector_yaml(spec),
+                strategy="json_api_rediscovery",
+                notes=(f"inferred item_selector={spec.item_selector}",),
+            )
+        )
+    return out
+
+
+def _synthesize_embedded_state(
+    *,
+    batch: QuarantinedBatch,
+    source: SourceConfig,
+    current_spec: SelectorConfig,
+    doc_url: str,
+) -> list[StructuralCandidate]:
+    if not batch.raw_payload:
+        return []
+    found = discover_embedded_state_candidate(
+        batch.raw_payload,
+        source_id=source.source_id,
+        base_url=doc_url,
+        preset=source.preset,
+        fields=source.fields,
+    )
+    if found is None:
+        return []
+    discovered_spec, _, kind_label = found
+    try:
+        spec = SelectorConfig.model_validate(
+            {
+                **discovered_spec.model_dump(mode="python"),
+                "version": _bump_version(current_spec.version),
+                "tier": current_spec.tier,
+                "pagination": current_spec.pagination,
+                "detail_page": current_spec.detail_page,
+                "sitemap": current_spec.sitemap,
+                "load_more": current_spec.load_more,
+            }
+        )
+    except Exception:
+        return []
+    return [
+        StructuralCandidate(
+            spec_yaml=serialize_selector_yaml(spec),
+            strategy=f"embedded_state:{kind_label}",
+            notes=(f"promoted to Tier 0 embedded_state ({kind_label})",),
+        )
+    ]
+
+
+def _is_in_chrome(node: Selector) -> bool:
+    el = node.root
+    depth = 0
+    while el is not None and depth < 64:
+        depth += 1
+        tag = str(getattr(el, "tag", "")).lower()
+        attrib = getattr(el, "attrib", {})
+        role = str(attrib.get("role") or "").strip().lower()
+        if tag in _CHROME_TAGS or role in _CHROME_ROLES:
+            return True
+        getparent = getattr(el, "getparent", None)
+        el = getparent() if callable(getparent) else None
+    return False
+
+
+def _derive_link_selectors_for_anchor(link: Selector) -> list[str]:
+    selectors: list[str] = []
+    a_classes = _clean_semantic_classes(link.attrib.get("class"))
+    best_a_cls = _preferred_class(a_classes)
+    if best_a_cls is not None:
+        selectors.append(f"css:a.{best_a_cls}::attr(href)")
+
+    el = link.root
+    getparent = getattr(el, "getparent", None)
+    parent = getparent() if callable(getparent) else None
+    ancestors: list[tuple[str, tuple[str, ...]]] = []
+    depth = 0
+    while parent is not None and depth < 4:
+        depth += 1
+        tag = str(getattr(parent, "tag", "")).lower()
+        if tag in {"html", "body", ""}:
+            break
+        attrib = getattr(parent, "attrib", {})
+        classes = _clean_semantic_classes(str(attrib.get("class") or ""))
+        ancestors.append((tag, classes))
+        nxt = getattr(parent, "getparent", None)
+        parent = nxt() if callable(nxt) else None
+
+    for idx, (tag, classes) in enumerate(ancestors):
+        cls = _preferred_class(classes)
+        if cls is not None:
+            if best_a_cls is not None:
+                selectors.append(f"css:{tag}.{cls} a.{best_a_cls}::attr(href)")
+            if idx == 1 and ancestors[0][0] in _HEADING_TAGS:
+                selectors.append(f"css:{tag}.{cls} {ancestors[0][0]} a::attr(href)")
+            selectors.append(f"css:{tag}.{cls} a::attr(href)")
+        elif tag in {"article", "li", "tr", "h1", "h2", "h3", "h4"}:
+            if best_a_cls is not None:
+                selectors.append(f"css:{tag} a.{best_a_cls}::attr(href)")
+            else:
+                selectors.append(f"css:{tag} a::attr(href)")
+    return selectors
+
+
+def _synthesize_detail_link_repair(
+    *,
+    batch: QuarantinedBatch,
+    current_spec: SelectorConfig,
+    doc_url: str,
+    anchor_urls: Sequence[str],
+) -> list[StructuralCandidate]:
+    if current_spec.detail_page is None or not batch.raw_payload:
+        return []
+    doc = RawDocument(
+        url=doc_url,
+        status_code=200,
+        content_type=batch.content_type or "text/html",
+        body=batch.raw_payload,
+        fetched_at=batch.created_at,
+        crawl_stage="listing_no_links",
+        rendered_by_browser=batch.rendered_by_browser,
+    )
+    heuristic_urls = find_candidate_detail_urls(doc, max_candidates=25)
+    if not heuristic_urls:
+        return []
+    target_set = set(heuristic_urls)
+
+    try:
+        root = Selector(text=batch.raw_payload)
+    except Exception:
+        return []
+
+    selector_hits: dict[str, int] = defaultdict(int)
+    for link in root.css("a[href]")[:1_500]:
+        if _is_in_chrome(link):
+            continue
+        href = (link.attrib.get("href") or "").strip()
+        if not href:
+            continue
+        resolved = strip_fragment(urljoin(doc_url, href))
+        if resolved not in target_set:
+            continue
+        for cand_sel in dict.fromkeys(_derive_link_selectors_for_anchor(link)):
+            if assess_selector_hygiene(cand_sel, role="detail_link").is_fragile:
+                continue
+            selector_hits[cand_sel] += 1
+
+    if not selector_hits:
+        return []
+
+    anchor_prefixes = _anchor_url_prefixes(anchor_urls)
+    bumped = _bump_version(current_spec.version)
+    scored: list[tuple[float, str, SelectorConfig, int]] = []
+
+    for cand_sel in sorted(selector_hits, key=lambda s: (-selector_hits[s], len(s))):
+        cand_dp = current_spec.detail_page.model_copy(update={"link_selector": cand_sel})
+        cand_spec = current_spec.model_copy(
+            update={"version": bumped, "detail_page": cand_dp}
+        )
+        extracted = extract_detail_urls(doc, cand_spec)
+        if not extracted:
+            continue
+        extracted_set = set(extracted)
+        overlap = len(extracted_set & target_set)
+        if overlap == 0:
+            continue
+        recall = overlap / len(target_set)
+        precision = overlap / len(extracted_set)
+        anchor_bonus = 0.25 * _anchor_url_overlap(extracted, anchor_urls, anchor_prefixes)
+        simplicity = max(0.0, 0.1 - len(cand_sel) * 0.001)
+        score = recall * 2.0 + precision * 2.5 + anchor_bonus + simplicity
+        scored.append((score, cand_sel, cand_spec, len(extracted)))
+
+    scored.sort(key=lambda row: (-row[0], len(row[1]), row[1]))
+    return [
+        StructuralCandidate(
+            spec_yaml=serialize_selector_yaml(spec),
+            strategy="detail_link_repair",
+            notes=(f"repaired detail_page.link_selector={sel} ({count} URLs)",),
+        )
+        for _, sel, spec, count in scored[:_MAX_CANDIDATES_PER_STRATEGY]
+    ]
+
+
+def _relative_css_for_element(
+    node: Selector,
+    item_root: Any,
+    *,
+    role: str = "field",
+) -> str | None:
+    el = node.root
+    tag = str(getattr(el, "tag", "")).lower()
+    if not tag or not _SAFE_CSS_IDENT_RE.fullmatch(tag):
+        return None
+    classes = _clean_semantic_classes(node.attrib.get("class"))
+    best_cls = _preferred_class(classes)
+    if best_cls is not None:
+        cand = f"css:{tag}.{best_cls}"
+        if not assess_selector_hygiene(cand, role="field").is_fragile:
+            return f"{tag}.{best_cls}"
+
+    # Check immediate parent heading or clean classed parent inside item_root
+    getparent = getattr(el, "getparent", None)
+    parent = getparent() if callable(getparent) else None
+    if parent is not None and parent is not item_root:
+        p_tag = str(getattr(parent, "tag", "")).lower()
+        p_attrib = getattr(parent, "attrib", {})
+        p_cls = _preferred_class(_clean_semantic_classes(str(p_attrib.get("class") or "")))
+        if p_cls is not None and _SAFE_CSS_IDENT_RE.fullmatch(p_tag):
+            return f"{p_tag}.{p_cls} {tag}"
+        if p_tag in _HEADING_TAGS:
+            return f"{p_tag} {tag}"
+
+    _ = role
+    return tag
+
+
+def _node_direct_text(node: Selector) -> str:
+    return _collapse_ws(" ".join(node.xpath(".//text()").getall()))
+
+
+def _is_valid_field_selector(expr: str) -> bool:
+    return not assess_selector_hygiene(expr, role="field").is_fragile
+
+
+def _pick_best_link_selector(
+    sample_nodes: Sequence[Selector],
+    *,
+    doc_url: str,
+    anchor_urls: Sequence[str],
+    anchor_prefixes: set[tuple[str, str]],
+) -> tuple[str | None, str | None]:
+    """Return (link_css, title_attr_or_text_expr) for the primary content link inside items."""
+    candidates: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    for item in sample_nodes:
+        seen_in_item: set[str] = set()
+        for link in item.css("a[href]"):
+            href = (link.attrib.get("href") or "").strip()
+            if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                continue
+            rel_css = _relative_css_for_element(link, item.root)
+            if rel_css is None or rel_css in seen_in_item:
+                continue
+            seen_in_item.add(rel_css)
+            resolved = urljoin(doc_url, href)
+            try:
+                validate_http_url(resolved)
+            except ValueError:
+                continue
+            text = _node_direct_text(link)
+            title_attr = _collapse_ws(link.attrib.get("title") or "")
+            candidates[rel_css].append((resolved, text, title_attr))
+
+    if not candidates:
+        return None, None
+
+    best_css: str | None = None
+    best_score = -1.0
+    best_title_expr: str | None = None
+    sample_len = len(sample_nodes)
+
+    for rel_css, rows in candidates.items():
+        href_expr = f"css:{rel_css}::attr(href)"
+        if not _is_valid_field_selector(href_expr):
+            continue
+        coverage = len(rows) / sample_len
+        urls = [r[0] for r in rows]
+        unique_ratio = len(set(urls)) / max(1, len(urls))
+        avg_text = sum(len(r[1]) for r in rows) / len(rows)
+        has_heading = any(rel_css.startswith(f"{h} ") for h in _HEADING_TAGS)
+        anchor_boost = _anchor_url_overlap(urls, anchor_urls, anchor_prefixes)
+
+        score = (
+            coverage * 3.0
+            + unique_ratio * 2.0
+            + (1.2 if has_heading else 0.0)
+            + min(avg_text, 60.0) * 0.02
+            + anchor_boost * 3.0
+        )
+        if score > best_score:
+            best_score = score
+            best_css = rel_css
+            # Prefer ::attr(title) if majority carry a longer descriptive title attribute
+            title_attr_hits = sum(1 for _, txt, tattr in rows if len(tattr) > len(txt))
+            if title_attr_hits * 2 >= len(rows):
+                best_title_expr = f"css:{rel_css}::attr(title)"
+            else:
+                best_title_expr = f"css:{rel_css}::text"
+
+    return best_css, best_title_expr
+
+
+def _collect_text_candidates(
+    sample_nodes: Sequence[Selector],
+) -> dict[str, list[tuple[str, str]]]:
+    """Map relative CSS selector -> list of (extracted_text, attr_hint_blob) across sample."""
+    by_sel: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for item in sample_nodes:
+        seen_in_item: set[str] = set()
+        for el in item.css("h1, h2, h3, h4, p, span, div, time, dd, td, a, strong, em, small"):
+            text = _node_direct_text(el)
+            if not text or len(text) > 2000:
+                continue
+            # Avoid wrapper divs that aggregate all child texts when a leaf child exists
+            tag = str(getattr(el.root, "tag", "")).lower()
+            if tag == "div" and el.css("p, h1, h2, h3, h4, span, a"):
+                continue
+            rel_css = _relative_css_for_element(el, item.root)
+            if rel_css is None or rel_css in seen_in_item:
+                continue
+            expr = f"css:{rel_css}::text"
+            if not _is_valid_field_selector(expr):
+                continue
+            seen_in_item.add(rel_css)
+            hint_blob = " ".join(
+                str(el.attrib.get(k) or "")
+                for k in ("class", "id", "itemprop", "data-testid", "rel", "aria-label")
+            ).lower()
+            by_sel[rel_css].append((text, hint_blob))
+    return by_sel
+
+
+def _hint_score(rel_css: str, hint_blobs: Sequence[str], hints: Sequence[str]) -> float:
+    combined = f"{rel_css.lower()} {' '.join(hint_blobs[:3])}"
+    return 1.5 if any(h in combined for h in hints) else 0.0
+
+
+def _pick_title_selector(
+    text_cands: Mapping[str, list[tuple[str, str]]],
+    *,
+    link_title_expr: str | None,
+    sample_len: int,
+    anchor_titles: Sequence[str],
+) -> FieldSelector | None:
+    best_expr: str | None = None
+    best_score = -1.0
+
+    for rel_css, rows in text_cands.items():
+        cov = len(rows) / sample_len
+        if cov < 0.5:
+            continue
+        texts = [r[0] for r in rows]
+        if all(_CURRENCY_RE.search(t) and len(t) < 20 for t in texts):
+            continue
+        avg_len = sum(len(t) for t in texts) / len(texts)
+        if avg_len < 3 or avg_len > 220:
+            continue
+        is_heading = rel_css.split(".", 1)[0].split(" ", 1)[0] in _HEADING_TAGS
+        h_bonus = 2.0 if is_heading else 0.0
+        cls_bonus = _hint_score(rel_css, [r[1] for r in rows], _FIELD_CLASS_HINTS["title"])
+        anchor_bonus = 5.0 * _anchor_title_overlap(texts, anchor_titles)
+        score = cov * 2.5 + h_bonus + cls_bonus + anchor_bonus
+        if score > best_score:
+            best_score = score
+            best_expr = f"css:{rel_css}::text"
+
+    exprs: list[str] = []
+    if link_title_expr is not None and "::attr(title)" in link_title_expr:
+        exprs.append(link_title_expr)
+    if best_expr is not None and best_expr not in exprs:
+        exprs.append(best_expr)
+    if link_title_expr is not None and link_title_expr not in exprs:
+        exprs.append(link_title_expr)
+    if not exprs:
+        return None
+    return FieldSelector(expr=tuple(exprs[:2]), transform="strip")
+
+
+def _pick_body_selector(
+    text_cands: Mapping[str, list[tuple[str, str]]],
+    *,
+    used_css: set[str],
+    sample_len: int,
+) -> FieldSelector | None:
+    best_css: str | None = None
+    best_score = -1.0
+    for rel_css, rows in text_cands.items():
+        if rel_css in used_css:
+            continue
+        cov = len(rows) / sample_len
+        if cov < 0.5:
+            continue
+        texts = [r[0] for r in rows]
+        if all(_CURRENCY_RE.search(t) and len(t) < 20 for t in texts):
+            continue
+        if all(parse_datetime_utc(t) is not None and len(t) < 35 for t in texts):
+            continue
+        avg_len = sum(len(t) for t in texts) / len(texts)
+        if avg_len < 8:
+            continue
+        cls_bonus = _hint_score(rel_css, [r[1] for r in rows], _FIELD_CLASS_HINTS["body"])
+        tag_bonus = 1.0 if rel_css == "p" or rel_css.startswith("p.") else 0.0
+        score = cov * 2.0 + cls_bonus + tag_bonus + min(avg_len, 240.0) * 0.015
+        if score > best_score:
+            best_score = score
+            best_css = rel_css
+    if best_css is None:
+        return None
+    return FieldSelector(expr=(f"css:{best_css}::text",), transform="strip")
+
+
+def _pick_date_selector(
+    sample_nodes: Sequence[Selector],
+    text_cands: Mapping[str, list[tuple[str, str]]],
+    *,
+    sample_len: int,
+) -> FieldSelector | None:
+    dt_hits = sum(
+        1
+        for item in sample_nodes
+        if any(
+            parse_datetime_utc(val) is not None
+            for val in item.css("time::attr(datetime)").getall()
+        )
+    )
+    if dt_hits * 2 >= sample_len:
+        return FieldSelector(
+            expr=("css:time::attr(datetime)", "css:time::text"),
+            transform="parse_iso_or_fuzzy_utc",
+        )
+
+    best_css: str | None = None
+    best_score = -1.0
+    for rel_css, rows in text_cands.items():
+        texts = [r[0] for r in rows]
+        valid = sum(1 for t in texts if len(t) <= 64 and parse_datetime_utc(t) is not None)
+        if valid == 0 or valid / sample_len < 0.5:
+            continue
+        cls_bonus = _hint_score(rel_css, [r[1] for r in rows], _FIELD_CLASS_HINTS["published_at"])
+        score = (valid / sample_len) * 3.0 + cls_bonus
+        if score > best_score:
+            best_score = score
+            best_css = rel_css
+    if best_css is None:
+        return None
+    return FieldSelector(expr=(f"css:{best_css}::text",), transform="parse_iso_or_fuzzy_utc")
+
+
+def _pick_price_selector(
+    text_cands: Mapping[str, list[tuple[str, str]]],
+    *,
+    sample_len: int,
+) -> FieldSelector | None:
+    best_css: str | None = None
+    best_score = -1.0
+    for rel_css, rows in text_cands.items():
+        texts = [r[0] for r in rows]
+        valid = sum(
+            1
+            for t in texts
+            if len(t) <= 40
+            and coerce_extracted_field(t, ExtractionFieldType.PRICE) is not None
+        )
+        if valid == 0 or valid / sample_len < 0.5:
+            continue
+        currency_hits = sum(1 for t in texts if _CURRENCY_RE.search(t) is not None)
+        cls_bonus = _hint_score(rel_css, [r[1] for r in rows], _FIELD_CLASS_HINTS["price"])
+        if currency_hits == 0 and cls_bonus == 0.0:
+            continue
+        score = (valid / sample_len) * 3.0 + (currency_hits / len(texts)) * 2.5 + cls_bonus
+        if score > best_score:
+            best_score = score
+            best_css = rel_css
+    if best_css is None:
+        return None
+    return FieldSelector(expr=(f"css:{best_css}::text",), transform="strip")
+
+
+def _pick_hinted_extra_selector(
+    field_name: str,
+    field_type: ExtractionFieldType,
+    sample_nodes: Sequence[Selector],
+    text_cands: Mapping[str, list[tuple[str, str]]],
+    *,
+    used_css: set[str],
+    sample_len: int,
+) -> FieldSelector | None:
+    if field_type == ExtractionFieldType.PRICE or field_name == "price":
+        return _pick_price_selector(text_cands, sample_len=sample_len)
+
+    if field_name in {"image_url", "image", "thumbnail"}:
+        img_hits = sum(1 for item in sample_nodes if item.css("img::attr(src)").get())
+        if img_hits * 2 >= sample_len:
+            return FieldSelector(
+                expr=("css:img::attr(src)",), transform="resolve_relative_url"
+            )
+        return None
+
+    hints = _FIELD_CLASS_HINTS.get(field_name, (field_name.replace("_", "-"), field_name))
+    best_css: str | None = None
+    best_score = -1.0
+    for rel_css, rows in text_cands.items():
+        if rel_css in used_css:
+            continue
+        cls_bonus = _hint_score(rel_css, [r[1] for r in rows], hints)
+        if cls_bonus <= 0.0:
+            continue
+        texts = [r[0] for r in rows]
+        if field_type == ExtractionFieldType.NUMBER:
+            valid = sum(
+                1
+                for t in texts
+                if coerce_extracted_field(t, ExtractionFieldType.NUMBER) is not None
+            )
+            cov = valid / sample_len
+        elif field_type == ExtractionFieldType.DATE:
+            valid = sum(1 for t in texts if parse_datetime_utc(t) is not None)
+            cov = valid / sample_len
+        else:
+            cov = len(rows) / sample_len
+        if cov < 0.5:
+            continue
+        score = cov * 2.5 + cls_bonus
+        if score > best_score:
+            best_score = score
+            best_css = rel_css
+    if best_css is None:
+        return None
+    return FieldSelector(expr=(f"css:{best_css}::text",), transform="strip")
+
+
+def _pick_external_id_selector(
+    sample_nodes: Sequence[Selector],
+    *,
+    link_css: str | None,
+) -> FieldSelector | None:
+    sample_len = len(sample_nodes)
+    for attr_name in _ID_ATTR_CANDIDATES:
+        vals = [
+            (item.attrib.get(attr_name) or "").strip()
+            for item in sample_nodes
+            if (item.attrib.get(attr_name) or "").strip()
+        ]
+        if len(vals) == sample_len and len(set(vals)) >= max(1, sample_len // 2):
+            return FieldSelector(expr=(f"xpath:@{attr_name}",), required=True)
+    if link_css is not None:
+        return FieldSelector(expr=(f"css:{link_css}::attr(href)",), required=True)
+    return None
+
+
+def _discover_repeating_groups(
+    root: Selector,
+    *,
+    allow_single: bool,
+) -> list[tuple[str, list[Selector], str]]:
+    """Find non-fragile semantic repeating sibling container groups in HTML."""
+    groups_by_selector: dict[str, tuple[list[Selector], str]] = {}
+    walked = 0
+
+    body_nodes = root.css("body")
+    start_el = body_nodes[0].root if body_nodes else root.root
+    stack: list[Any] = [start_el]
+
+    while stack and walked < _MAX_DOM_NODES_WALKED:
+        parent = stack.pop()
+        walked += 1
+        p_tag = str(getattr(parent, "tag", "")).lower()
+        p_attrib = getattr(parent, "attrib", {})
+        p_role = str(p_attrib.get("role") or "").strip().lower()
+        if p_tag in _CHROME_TAGS or p_role in _CHROME_ROLES:
+            continue
+
+        buckets: dict[tuple[str, tuple[str, ...]], list[Any]] = defaultdict(list)
+        for child in parent:
+            c_tag = str(getattr(child, "tag", "")).lower()
+            if not c_tag or c_tag in _CHROME_TAGS:
+                continue
+            stack.append(child)
+            if c_tag not in _CONTAINER_TAGS:
+                continue
+            c_attrib = getattr(child, "attrib", {})
+            c_role = str(c_attrib.get("role") or "").strip().lower()
+            if c_role in _CHROME_ROLES:
+                continue
+            classes = _clean_semantic_classes(str(c_attrib.get("class") or ""))
+            buckets[(c_tag, classes)].append(child)
+
+        p_cls = _preferred_class(_clean_semantic_classes(str(p_attrib.get("class") or "")))
+        for (c_tag, classes), children in buckets.items():
+            if len(children) < 2:
+                continue
+            cand_selectors: list[str] = []
+            best_cls = _preferred_class(classes)
+            if best_cls is not None:
+                cand_selectors.append(f"css:{c_tag}.{best_cls}")
+            elif p_cls is not None and _SAFE_CSS_IDENT_RE.fullmatch(p_tag):
+                cand_selectors.append(f"css:{p_tag}.{p_cls} > {c_tag}")
+            elif c_tag in {"article", "tr"}:
+                cand_selectors.append(f"css:{c_tag}")
+
+            for item_sel in cand_selectors:
+                if item_sel in groups_by_selector:
+                    continue
+                if assess_selector_hygiene(item_sel, role="item").is_fragile:
+                    continue
+                try:
+                    matched = list(root.css(item_sel[4:]))
+                except Exception:
+                    continue
+                if 2 <= len(matched) <= 300:
+                    groups_by_selector[item_sel] = (matched, c_tag)
+
+    if allow_single and not groups_by_selector:
+        for sel in ("css:main", "css:article"):
+            matched = list(root.css(sel[4:]))
+            if matched:
+                groups_by_selector[sel] = (matched[:1], sel[4:])
+
+    return [(sel, nodes, tag) for sel, (nodes, tag) in groups_by_selector.items()]
+
+
+def _build_dom_candidate(
+    *,
+    item_selector: str,
+    item_tag: str,
+    nodes: Sequence[Selector],
+    source: SourceConfig,
+    schema: ExtractionSchema,
+    current_spec: SelectorConfig,
+    doc_url: str,
+    anchor_titles: Sequence[str],
+    anchor_urls: Sequence[str],
+    anchor_prefixes: set[tuple[str, str]],
+) -> tuple[float, SelectorConfig] | None:
+    sample_nodes = nodes[:15]
+    sample_len = len(sample_nodes)
+    if sample_len == 0:
+        return None
+
+    link_css, link_title_expr = _pick_best_link_selector(
+        sample_nodes,
+        doc_url=doc_url,
+        anchor_urls=anchor_urls,
+        anchor_prefixes=anchor_prefixes,
+    )
+    text_cands = _collect_text_candidates(sample_nodes)
+    fields: dict[str, FieldSelector] = {}
+    extra_fields: dict[str, FieldSelector] = {}
+    used_css: set[str] = set()
+
+    if link_css is not None:
+        fields["canonical_url"] = FieldSelector(
+            expr=(f"css:{link_css}::attr(href)",),
+            transform="resolve_relative_url",
+            required=True,
+        )
+
+    title_sel = _pick_title_selector(
+        text_cands,
+        link_title_expr=link_title_expr,
+        sample_len=sample_len,
+        anchor_titles=anchor_titles,
+    )
+    if title_sel is not None:
+        fields["title"] = title_sel
+        first_title_css = title_sel.expr[0].removeprefix("css:").split("::", 1)[0]
+        used_css.add(first_title_css)
+
+    schema_by_name: dict[str, ExtractionFieldSpec] = {f.name: f for f in schema.fields}
+    needs_ext_id = (
+        source.preset == ExtractionPreset.MENTION or "external_id" in current_spec.fields
+    )
+    if needs_ext_id:
+        ext_sel = _pick_external_id_selector(sample_nodes, link_css=link_css)
+        if ext_sel is not None:
+            fields["external_id"] = ext_sel
+
+    date_sel = _pick_date_selector(sample_nodes, text_cands, sample_len=sample_len)
+    if date_sel is not None:
+        fields["published_at"] = date_sel
+        date_css = date_sel.expr[0].removeprefix("css:").split("::", 1)[0]
+        used_css.add(date_css)
+
+    body_sel = _pick_body_selector(text_cands, used_css=used_css, sample_len=sample_len)
+    if body_sel is not None:
+        fields["body"] = body_sel
+        used_css.add(body_sel.expr[0].removeprefix("css:").split("::", 1)[0])
+    elif (
+        source.preset == ExtractionPreset.MENTION or "body" in current_spec.fields
+    ) and title_sel is not None:
+        fields["body"] = title_sel
+
+    if "author_handle" in current_spec.fields or "author" in schema_by_name:
+        auth_sel = _pick_hinted_extra_selector(
+            "author_handle",
+            ExtractionFieldType.STRING,
+            sample_nodes,
+            text_cands,
+            used_css=used_css,
+            sample_len=sample_len,
+        )
+        if auth_sel is not None:
+            fields["author_handle"] = auth_sel
+            used_css.add(auth_sel.expr[0].removeprefix("css:").split("::", 1)[0])
+
+    # Extract preset and custom extra_fields
+    extra_targets: list[tuple[str, ExtractionFieldType]] = []
+    seen_extras: set[str] = set()
+    for spec in schema.fields:
+        if resolve_core_field(spec.name) is None and spec.name not in seen_extras:
+            extra_targets.append((spec.name, spec.field_type))
+            seen_extras.add(spec.name)
+    for existing_extra in current_spec.extra_fields:
+        if resolve_core_field(existing_extra) is None and existing_extra not in seen_extras:
+            extra_targets.append((existing_extra, ExtractionFieldType.STRING))
+            seen_extras.add(existing_extra)
+
+    for extra_name, extra_type in extra_targets:
+        sel = _pick_hinted_extra_selector(
+            extra_name,
+            extra_type,
+            sample_nodes,
+            text_cands,
+            used_css=used_css,
+            sample_len=sample_len,
+        )
+        if sel is not None:
+            extra_fields[extra_name] = sel
+            used_css.add(sel.expr[0].removeprefix("css:").split("::", 1)[0])
+
+    if not fields and not extra_fields:
+        return None
+
+    # Score container candidate by schema coverage, anchor overlap, and semantic cleanliness
+    score = min(len(nodes), 50) * 0.5
+    if item_tag in {"article", "li", "tr"}:
+        score += 8.0
+    if "." in item_selector:
+        score += 4.0
+
+    for fspec in schema.fields:
+        core_name = resolve_core_field(fspec.name)
+        covered = (core_name in fields) if core_name is not None else (fspec.name in extra_fields)
+        if fspec.required:
+            score += 30.0 if covered else -40.0
+        elif covered:
+            score += 6.0
+
+    # Anchor title & URL overlap boosts
+    extracted_titles: list[str] = []
+    if "title" in fields:
+        t_expr = fields["title"].expr[0]
+        if t_expr.startswith("css:"):
+            for item in sample_nodes:
+                val = item.css(t_expr[4:]).get()
+                if val and val.strip():
+                    extracted_titles.append(_collapse_ws(val))
+    extracted_urls: list[str] = []
+    if "canonical_url" in fields:
+        u_expr = fields["canonical_url"].expr[0]
+        if u_expr.startswith("css:"):
+            for item in sample_nodes:
+                href = item.css(u_expr[4:]).get()
+                if href and href.strip():
+                    extracted_urls.append(urljoin(doc_url, href.strip()))
+
+    score += 40.0 * _anchor_title_overlap(extracted_titles, anchor_titles)
+    score += 30.0 * _anchor_url_overlap(extracted_urls, anchor_urls, anchor_prefixes)
+
+    candidate_spec = SelectorConfig(
+        version=_bump_version(current_spec.version),
+        connector_type=current_spec.connector_type,
+        tier=current_spec.tier,
+        engine=current_spec.engine,
+        item_selector=item_selector,
+        fields=fields,
+        extra_fields=extra_fields,
+        pagination=current_spec.pagination,
+        detail_page=current_spec.detail_page,
+        sitemap=current_spec.sitemap,
+        load_more=current_spec.load_more,
+    )
+    return score, candidate_spec
+
+
+def _synthesize_dom_repeating(
+    *,
+    batch: QuarantinedBatch,
+    source: SourceConfig,
+    current_spec: SelectorConfig,
+    doc_url: str,
+    anchor_titles: Sequence[str],
+    anchor_urls: Sequence[str],
+) -> list[StructuralCandidate]:
+    if not batch.raw_payload:
+        return []
+    try:
+        root = Selector(text=batch.raw_payload)
+    except Exception:
+        return []
+
+    allow_single = batch.crawl_stage == "detail" or current_spec.detail_page is not None
+    groups = _discover_repeating_groups(root, allow_single=allow_single)
+    if not groups:
+        return []
+
+    schema = resolve_extraction_schema(source)
+    anchor_prefixes = _anchor_url_prefixes(anchor_urls)
+    scored: list[tuple[float, str, SelectorConfig]] = []
+
+    for item_selector, nodes, item_tag in groups:
+        built = _build_dom_candidate(
+            item_selector=item_selector,
+            item_tag=item_tag,
+            nodes=nodes,
+            source=source,
+            schema=schema,
+            current_spec=current_spec,
+            doc_url=doc_url,
+            anchor_titles=anchor_titles,
+            anchor_urls=anchor_urls,
+            anchor_prefixes=anchor_prefixes,
+        )
+        if built is not None:
+            score, cand_spec = built
+            scored.append((score, item_selector, cand_spec))
+
+    scored.sort(key=lambda row: (-row[0], row[1]))
+    return [
+        StructuralCandidate(
+            spec_yaml=serialize_selector_yaml(spec),
+            strategy="dom_repeating_container",
+            notes=(f"synthesized item_selector={item_sel} (score={score:.1f})",),
+        )
+        for score, item_sel, spec in scored[:_MAX_CANDIDATES_PER_STRATEGY]
+    ]
+
+
+class DeterministicStructuralSynthesizer:
+    """Tier 1 ($0) deterministic structural selector synthesizer (zero LLM, zero YAML lib)."""
+
+    def synthesize(
+        self,
+        *,
+        batch: QuarantinedBatch,
+        source: SourceConfig,
+        current_spec: SelectorConfig,
+        anchor_titles: Sequence[str] = (),
+        anchor_urls: Sequence[str] = (),
+    ) -> tuple[StructuralCandidate, ...]:
+        """Synthesize ranked candidate selectors in highest-resilience order."""
+        if batch.raw_payload is None or not batch.raw_payload.strip():
+            return ()
+        raw_url = batch.source_url or source.base_url
+        try:
+            doc_url = validate_http_url(raw_url)
+        except ValueError:
+            return ()
+
+        candidates: list[StructuralCandidate] = []
+
+        if source.connector_type == ConnectorType.JSON_API:
+            candidates.extend(
+                _synthesize_json_api(
+                    batch=batch,
+                    source=source,
+                    current_spec=current_spec,
+                    doc_url=doc_url,
+                    anchor_titles=anchor_titles,
+                    anchor_urls=anchor_urls,
+                )
+            )
+        elif source.connector_type == ConnectorType.STATIC_HTML:
+            is_listing_stage = batch.crawl_stage in {"listing", "listing_no_links"}
+            if is_listing_stage and current_spec.detail_page is not None:
+                candidates.extend(
+                    _synthesize_detail_link_repair(
+                        batch=batch,
+                        current_spec=current_spec,
+                        doc_url=doc_url,
+                        anchor_urls=anchor_urls,
+                    )
+                )
+            else:
+                candidates.extend(
+                    _synthesize_embedded_state(
+                        batch=batch,
+                        source=source,
+                        current_spec=current_spec,
+                        doc_url=doc_url,
+                    )
+                )
+                candidates.extend(
+                    _synthesize_dom_repeating(
+                        batch=batch,
+                        source=source,
+                        current_spec=current_spec,
+                        doc_url=doc_url,
+                        anchor_titles=anchor_titles,
+                        anchor_urls=anchor_urls,
+                    )
+                )
+
+        # Deduplicate identical YAML candidates while preserving ranked order
+        deduped: list[StructuralCandidate] = []
+        seen_yaml: set[str] = set()
+        for cand in candidates:
+            if cand.spec_yaml not in seen_yaml:
+                seen_yaml.add(cand.spec_yaml)
+                deduped.append(cand)
+        return tuple(deduped)
