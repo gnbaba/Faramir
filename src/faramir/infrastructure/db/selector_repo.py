@@ -10,6 +10,13 @@ from faramir.infrastructure.db.pool import ConnectionPoolLike
 logger = logging.getLogger(__name__)
 
 _GIT_OVERRIDABLE_ORIGINS = frozenset({SelectorOrigin.GIT_SEED, SelectorOrigin.HUMAN})
+_PROTECTED_SELF_HEAL_ORIGINS = frozenset(
+    {
+        SelectorOrigin.SELF_HEAL_MEMORY,
+        SelectorOrigin.SELF_HEAL_STRUCTURAL,
+        SelectorOrigin.SELF_HEAL_LLM,
+    }
+)
 
 _SELECT_COLS = (
     "source_id, connector_type, version, tier, spec_yaml, spec_hash, "
@@ -215,7 +222,10 @@ class PostgresSelectorRepository:
             should_activate = (
                 force_activate
                 or active is None
-                or active.created_by in _GIT_OVERRIDABLE_ORIGINS
+                or (
+                    active.created_by not in _PROTECTED_SELF_HEAL_ORIGINS
+                    and active.created_by in _GIT_OVERRIDABLE_ORIGINS
+                )
             )
             if existing is not None:
                 return _seed_existing(cur, existing, active, should_activate)

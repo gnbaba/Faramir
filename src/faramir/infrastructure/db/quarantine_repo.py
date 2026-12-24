@@ -13,12 +13,13 @@ from faramir.infrastructure.db.sanitize import strip_nul_json, strip_nul_require
 _SELECT_COLS = (
     "batch_id, run_id, source_id, selector_version, status, item_count, "
     "violations, sample_mentions, source_url, content_type, raw_payload, "
-    "raw_payload_truncated, dom_snippet, created_at, resolved_at"
+    "raw_payload_truncated, dom_snippet, created_at, resolved_at, "
+    "crawl_stage, rendered_by_browser"
 )
 
 _INSERT_QUARANTINE_SQL = f"""
 INSERT INTO quarantined_batches ({_SELECT_COLS})
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
 
 _LIST_BY_STATUS_ALL_SQL = (
@@ -51,6 +52,8 @@ def _row_to_batch(row: tuple[Any, ...]) -> QuarantinedBatch:
         dom_snippet=str(row[12]) if row[12] is not None else None,
         created_at=row[13],
         resolved_at=row[14],
+        crawl_stage=str(row[15]) if len(row) > 15 and row[15] is not None else "single",
+        rendered_by_browser=bool(row[16]) if len(row) > 16 else False,
     )
 
 
@@ -78,6 +81,8 @@ class PostgresQuarantineRepository:
             strip_nul_str(batch.dom_snippet),
             batch.created_at,
             batch.resolved_at,
+            strip_nul_required(batch.crawl_stage),
+            batch.rendered_by_browser,
         )
         with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             cur.execute(_INSERT_QUARANTINE_SQL, params)

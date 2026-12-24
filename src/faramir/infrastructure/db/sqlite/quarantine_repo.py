@@ -19,12 +19,13 @@ from faramir.infrastructure.db.sqlite.database import (
 _SELECT_COLS = (
     "batch_id, run_id, source_id, selector_version, status, item_count, "
     "violations, sample_mentions, source_url, content_type, raw_payload, "
-    "raw_payload_truncated, dom_snippet, created_at, resolved_at"
+    "raw_payload_truncated, dom_snippet, created_at, resolved_at, "
+    "crawl_stage, rendered_by_browser"
 )
 
 _INSERT_QUARANTINE_SQL = f"""
 INSERT INTO quarantined_batches ({_SELECT_COLS})
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _LIST_BY_STATUS_ALL_SQL = (
@@ -57,6 +58,8 @@ def _row_to_batch(row: tuple[Any, ...]) -> QuarantinedBatch:
         dom_snippet=str(row[12]) if row[12] is not None else None,
         created_at=parse_utc(str(row[13])),
         resolved_at=parse_utc_opt(str(row[14]) if row[14] is not None else None),
+        crawl_stage=str(row[15]) if len(row) > 15 and row[15] is not None else "single",
+        rendered_by_browser=bool(row[16]) if len(row) > 16 else False,
     )
 
 
@@ -84,6 +87,8 @@ class SqliteQuarantineRepository:
             strip_nul_str(batch.dom_snippet),
             format_utc(batch.created_at),
             format_utc_opt(batch.resolved_at),
+            strip_nul_required(batch.crawl_stage),
+            1 if batch.rendered_by_browser else 0,
         )
         with self._db.transaction() as conn, conn.cursor() as cur:
             cur.execute(_INSERT_QUARANTINE_SQL, params)
