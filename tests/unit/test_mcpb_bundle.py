@@ -129,6 +129,7 @@ def test_build_and_validate_mcpb_bundle_end_to_end(tmp_path: Path) -> None:
             "src/faramir/migrations/sqlite/001_initial_schema.sql",
             "src/faramir/migrations/sqlite/002_extraction_schemas.sql",
             "src/faramir/migrations/sqlite/003_change_events.sql",
+            "src/faramir/migrations/sqlite/004_healing_structural_and_quarantine_context.sql",
         ):
             assert migration in names
 
