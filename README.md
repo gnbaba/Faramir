@@ -155,18 +155,65 @@ Faramir enforces strict Clean / Layered Architecture (domain, ports, pipeline, c
 
 ## MCP Integration (AI Assistants)
 
-Connect Claude Desktop, Cursor, or OpenCode to your local Faramir database over stdio:
+Connect Claude Desktop, Cursor, VS Code, or Claude Code to your local Faramir workspace over stdio. Core `faramir-cli` already includes `openpyxl` for Excel exports, and the `faramir-cli[mcp]` extra adds the stdio MCP server.
+
+### Claude Desktop (1-Click `.mcpb`)
+
+1. Download `faramir-mcp-0.4.0.mcpb` from the latest [GitHub Release](https://github.com/gnbaba/Faramir/releases).
+2. Double-click `faramir-mcp-0.4.0.mcpb` to install it in Claude Desktop (requires `uv` on your `PATH`).
+3. Configure the extension settings during installation:
+   - **Workspace Directory**: folder where Faramir stores `config.yaml`, `faramir.db`, `selectors/`, and `exports/` (defaults to `~/.faramir`).
+   - **Enable Guarded Write Tools**: enabled by default so Claude can propose and save sources, run scrapes, and export datasets with approval prompts. Turn this off for strict read-only mode.
+
+### Cursor / VS Code / Claude Code (CLI / `uvx`)
+
+Default read-only mode (exposes 5 read-only query and health tools):
 
 ```json
 {
   "mcpServers": {
     "faramir": {
-      "command": "faramir",
-      "args": ["mcp", "--config", "/path/to/config.yaml"]
+      "command": "uvx",
+      "args": ["--from", "faramir-cli[mcp]", "faramir", "mcp"]
     }
   }
 }
 ```
+
+Guarded write mode (auto-initializes `~/.faramir` on first start and enables the 4 guarded write tools):
+
+```json
+{
+  "mcpServers": {
+    "faramir": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "faramir-cli[mcp]",
+        "faramir",
+        "mcp",
+        "--allow-writes",
+        "--auto-init"
+      ]
+    }
+  }
+}
+```
+
+If you already installed Faramir locally, print a ready-to-paste client config snippet pointing directly at your local binary and workspace:
+
+```bash
+faramir mcp --print-config --allow-writes
+```
+
+### Guarded Write Security Model
+
+- **Read-only by default**: only 5 read-only tools (`search_mentions`, `get_mention`, `get_source_health`, `list_quarantined_batches`, `list_changes`) are registered unless `--allow-writes` or the `.mcpb` toggle is enabled.
+- **Two-phase source creation**: adding a source requires `propose_source` followed by `save_source` with a single-use, expiring SHA-256 proposal token so the client can review preview rows before anything is written.
+- **SSRF default-deny**: loopback and private network targets are blocked by default across discovery and scraping.
+- **Jailed exports**: `compile_export` writes exclusively inside the workspace `exports/` directory and rejects path traversal.
+- **Narrow tool surface**: zero delete, shell execution, or `.env` editing tools are exposed over MCP.
+- **Zero browser or LLM spend in `.mcpb`**: the bundle excludes Playwright and never invokes an LLM during normal discovery, scraping, or export runs.
 
 ---
 
