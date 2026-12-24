@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import math
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -22,11 +23,19 @@ from faramir.connectors.json_api.xhr_discovery import (
 from faramir.connectors.registry import ConnectorRegistry
 from faramir.connectors.static_html.detail_crawler import strip_fragment
 from faramir.connectors.static_html.detail_link_heuristics import find_candidate_detail_urls
-from faramir.connectors.static_html.embedded_state import discover_embedded_state_with_schema
+from faramir.connectors.static_html.embedded_state import (
+    discover_embedded_state_with_schema,
+    serialize_embedded_state_selector_yaml,
+)
 from faramir.connectors.static_html.parser import extract_detail_urls
 from faramir.connectors.static_html.schema_detector import detect_page_presets
+from faramir.connectors.structural_healer import (
+    serialize_selector_yaml,
+    synthesize_detail_link_selectors,
+    synthesize_repeating_dom_candidates,
+)
 from faramir.domain.contracts import MAX_DOM_SNIPPET_BYTES, DataContract, VolumeBaseline
-from faramir.domain.enums import ConnectorType
+from faramir.domain.enums import ConnectorTier, ConnectorType, ParserEngine
 from faramir.domain.exceptions import (
     BrowserUnavailableError,
     FetchError,
@@ -36,6 +45,7 @@ from faramir.domain.exceptions import (
     NeedsPaidApiError,
     PolicyBlockedError,
 )
+from faramir.domain.field_coercion import coerce_extracted_field, parse_datetime_utc
 from faramir.domain.html_cleaner import detect_js_rendered_shell, extract_llm_dom_snippet
 from faramir.domain.interstitial import classify_interstitial, format_interstitial_violation
 from faramir.domain.memory import format_playbook_for_llm, normalize_domain_key
@@ -48,6 +58,7 @@ from faramir.domain.models import (
 )
 from faramir.domain.schemas import (
     ExtractionFieldSpec,
+    ExtractionFieldType,
     ExtractionPreset,
     ExtractionSchema,
     PresetSuggestion,
@@ -55,7 +66,7 @@ from faramir.domain.schemas import (
     resolve_extraction_schema,
 )
 from faramir.domain.selector_hygiene import assess_selector_hygiene
-from faramir.domain.selectors import DetailPageSpec, SelectorConfig
+from faramir.domain.selectors import DetailPageSpec, FieldSelector, SelectorConfig
 from faramir.ports.fetching import Fetcher, RobotsPolicy
 from faramir.ports.memory import SiteMemoryStore
 from faramir.ports.quality import ContractValidator
@@ -90,6 +101,301 @@ _MISSING_CUSTOM_URL_NOTE = (
     "Warning: custom preset has no 'url' or 'canonical_url' field; "
     "scraped items without a URL will be dropped during normalization."
 )
+_SAFE_CSS_CLASS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_DETAIL_CHROME_TAGS = frozenset({"nav", "header", "footer", "aside", "form", "script", "style"})
+_DETAIL_STRUCTURED_SIGNAL_SELECTORS: tuple[str, ...] = (
+    'meta[property="og:title"]::attr(content)',
+    'meta[property="og:description"]::attr(content)',
+    'meta[name="description"]::attr(content)',
+    'meta[property="article:published_time"]::attr(content)',
+    'meta[property="product:price:amount"]::attr(content)',
+    'meta[property="og:price:amount"]::attr(content)',
+    '[itemprop="price"]::attr(content)',
+    '[itemprop="price"]::text',
+    '[itemprop="name"]::text',
+    "time[datetime]::attr(datetime)",
+)
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _first_css_text(root: Selector, css_query: str) -> str | None:
+    try:
+        values = root.css(css_query).getall()
+    except Exception:
+        return None
+    for val in values:
+        cleaned = " ".join(str(val).split()).strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _matching_detail_exprs(
+    root: Selector,
+    candidates: Sequence[str],
+    *,
+    predicate: Callable[[str], bool] | None = None,
+    limit: int = 2,
+) -> tuple[str, ...]:
+    matched: list[str] = []
+    for expr in candidates:
+        if not expr.startswith("css:"):
+            continue
+        if assess_selector_hygiene(expr, role="field").is_fragile:
+            continue
+        val = _first_css_text(root, expr[4:])
+        if val is None:
+            continue
+        if predicate is not None and not predicate(val):
+            continue
+        matched.append(expr)
+        if len(matched) >= limit:
+            break
+    return tuple(matched)
+
+
+def _node_in_detail_chrome(node: Selector) -> bool:
+    el = node.root
+    depth = 0
+    while el is not None and depth < 64:
+        depth += 1
+        tag = str(getattr(el, "tag", "")).lower()
+        if tag in _DETAIL_CHROME_TAGS:
+            return True
+        getparent = getattr(el, "getparent", None)
+        el = getparent() if callable(getparent) else None
+    return False
+
+
+def _pick_detail_price_class_expr(root: Selector) -> str | None:
+    """Find a clean non-fragile price-class selector yielding a numeric price on a detail page."""
+    for el in root.css('[class*="price"]')[:80]:
+        if _node_in_detail_chrome(el):
+            continue
+        raw_text = " ".join(el.xpath("./text()").getall()).strip()
+        if not raw_text:
+            raw_text = " ".join(el.xpath(".//text()").getall()).strip()
+        if not raw_text or len(raw_text) > 40:
+            continue
+        if coerce_extracted_field(raw_text, ExtractionFieldType.PRICE) is None:
+            continue
+        tag = str(getattr(el.root, "tag", "")).lower()
+        classes = [
+            tok
+            for tok in (el.attrib.get("class") or "").split()
+            if _SAFE_CSS_CLASS_RE.fullmatch(tok) and "price" in tok.lower()
+        ]
+        for cls in classes:
+            cand = (
+                f"css:{tag}.{cls}::text"
+                if tag and _SAFE_CSS_CLASS_RE.fullmatch(tag)
+                else f"css:.{cls}::text"
+            )
+            if assess_selector_hygiene(cand, role="field").is_fragile:
+                continue
+            extracted = _first_css_text(root, cand[4:])
+            if (
+                extracted is not None
+                and coerce_extracted_field(extracted, ExtractionFieldType.PRICE) is not None
+            ):
+                return cand
+    fallback = 'css:[class*="price"]::text'
+    val = _first_css_text(root, fallback[4:])
+    if val is not None and coerce_extracted_field(val, ExtractionFieldType.PRICE) is not None:
+        return fallback
+    return None
+
+
+def _synthesize_detail_metadata_spec(
+    *,
+    sample_detail_doc: RawDocument,
+    link_selector: str,
+    source_id: str,
+    preset: ExtractionPreset,
+    fields: tuple[ExtractionFieldSpec, ...],
+) -> tuple[SelectorConfig, str] | None:
+    """Build a $0 deterministic detail-page SelectorConfig from structured metadata & DOM."""
+    if not sample_detail_doc.body.strip():
+        return None
+    try:
+        root = Selector(text=sample_detail_doc.body)
+    except Exception:
+        return None
+
+    has_structured_signal = any(
+        _first_css_text(root, css_q) is not None
+        for css_q in _DETAIL_STRUCTURED_SIGNAL_SELECTORS
+    )
+    if not has_structured_signal:
+        return None
+
+    field_map: dict[str, FieldSelector] = {}
+    extra_map: dict[str, FieldSelector] = {}
+
+    title_exprs = _matching_detail_exprs(
+        root,
+        (
+            'css:meta[property="og:title"]::attr(content)',
+            "css:h1::text",
+            'css:[itemprop="name"]::text',
+        ),
+    )
+    if title_exprs:
+        field_map["title"] = FieldSelector(expr=title_exprs, transform="strip")
+
+    body_exprs = _matching_detail_exprs(
+        root,
+        (
+            'css:meta[property="og:description"]::attr(content)',
+            'css:meta[name="description"]::attr(content)',
+            "css:main p::text",
+        ),
+    )
+    if body_exprs:
+        field_map["body"] = FieldSelector(expr=body_exprs, transform="strip")
+    elif title_exprs and preset == ExtractionPreset.MENTION:
+        field_map["body"] = FieldSelector(expr=title_exprs, transform="strip")
+
+    date_exprs = _matching_detail_exprs(
+        root,
+        (
+            'css:meta[property="article:published_time"]::attr(content)',
+            "css:time[datetime]::attr(datetime)",
+        ),
+        predicate=lambda val: parse_datetime_utc(val) is not None,
+    )
+    if date_exprs:
+        field_map["published_at"] = FieldSelector(
+            expr=date_exprs, transform="parse_iso_or_fuzzy_utc"
+        )
+
+    author_exprs = _matching_detail_exprs(
+        root,
+        ('css:meta[name="author"]::attr(content)',),
+        limit=1,
+    )
+    if author_exprs:
+        field_map["author_handle"] = FieldSelector(expr=author_exprs, transform="strip")
+
+    if preset == ExtractionPreset.MENTION:
+        id_exprs = _matching_detail_exprs(
+            root,
+            (
+                'css:link[rel="canonical"]::attr(href)',
+                'css:meta[property="og:url"]::attr(content)',
+            ),
+            limit=1,
+        )
+        if id_exprs:
+            field_map["external_id"] = FieldSelector(expr=id_exprs, transform="strip")
+
+    source_cfg = SourceConfig(
+        source_id=source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=sample_detail_doc.url,
+        preset=preset,
+        fields=fields,
+    )
+    schema = resolve_extraction_schema(source_cfg)
+    schema_extra_names = {
+        f.name for f in schema.fields if resolve_core_field(f.name) is None
+    }
+
+    if preset == ExtractionPreset.PRODUCT or "price" in schema_extra_names:
+        price_exprs = _matching_detail_exprs(
+            root,
+            (
+                'css:meta[property="product:price:amount"]::attr(content)',
+                'css:meta[property="og:price:amount"]::attr(content)',
+                'css:[itemprop="price"]::attr(content)',
+                'css:[itemprop="price"]::text',
+            ),
+            predicate=lambda val: (
+                coerce_extracted_field(val, ExtractionFieldType.PRICE) is not None
+            ),
+            limit=2,
+        )
+        if not price_exprs:
+            cls_price = _pick_detail_price_class_expr(root)
+            if cls_price is not None:
+                price_exprs = (cls_price,)
+        if price_exprs:
+            extra_map["price"] = FieldSelector(expr=price_exprs, transform="strip")
+
+        currency_exprs = _matching_detail_exprs(
+            root,
+            (
+                'css:meta[property="product:price:currency"]::attr(content)',
+                'css:meta[property="og:price:currency"]::attr(content)',
+                'css:[itemprop="priceCurrency"]::attr(content)',
+            ),
+            limit=1,
+        )
+        if currency_exprs:
+            extra_map["currency"] = FieldSelector(expr=currency_exprs, transform="strip")
+
+        img_exprs = _matching_detail_exprs(
+            root,
+            ('css:meta[property="og:image"]::attr(content)',),
+            limit=1,
+        )
+        if img_exprs:
+            extra_map["image_url"] = FieldSelector(
+                expr=img_exprs, transform="resolve_relative_url"
+            )
+
+    if preset == ExtractionPreset.JOB or "company" in schema_extra_names:
+        company_exprs = _matching_detail_exprs(
+            root,
+            (
+                'css:[itemprop="hiringOrganization"] [itemprop="name"]::text',
+                'css:meta[property="og:site_name"]::attr(content)',
+            ),
+            limit=1,
+        )
+        if company_exprs:
+            extra_map["company"] = FieldSelector(expr=company_exprs, transform="strip")
+
+    if preset == ExtractionPreset.JOB or "location" in schema_extra_names:
+        loc_exprs = _matching_detail_exprs(
+            root,
+            ('css:[itemprop="jobLocation"]::text',),
+            limit=1,
+        )
+        if loc_exprs:
+            extra_map["location"] = FieldSelector(expr=loc_exprs, transform="strip")
+
+    if preset == ExtractionPreset.ARTICLE and body_exprs:
+        extra_map["summary"] = FieldSelector(expr=body_exprs, transform="strip")
+
+    if not field_map:
+        return None
+
+    spec = SelectorConfig(
+        version="1.0.0",
+        connector_type=ConnectorType.STATIC_HTML,
+        tier=ConnectorTier.STATIC_HTML,
+        engine=ParserEngine.PARSEL_HTML,
+        item_selector="css:html",
+        fields=field_map,
+        extra_fields=extra_map,
+        detail_page=DetailPageSpec(
+            link_selector=link_selector,
+            max_detail_pages=20,
+            same_origin_only=True,
+            skip_known_urls=True,
+        ),
+    )
+    if score_selector_config_hygiene(spec)[0] > 0.0:
+        return None
+    return spec, serialize_selector_yaml(spec)
 
 
 def score_selector_config_hygiene(spec: SelectorConfig) -> tuple[float, tuple[str, ...]]:
@@ -1171,6 +1477,17 @@ class SourceDiscoveryService:
                 if emb_count >= 1 and emb_preview.contract_passed:
                     return emb_preview
 
+            dom_preview = self._try_deterministic_repeating_dom(
+                doc=doc,
+                default_spec=default_spec,
+                source_id=source_id,
+                keywords=keywords,
+                preset=preset,
+                fields=fields,
+            )
+            if dom_preview is not None:
+                return dom_preview
+
         if doc.rendered_by_browser:
             self._record_js_fact(doc.url, last_status=None)
         elif is_js_shell:
@@ -1209,6 +1526,19 @@ class SourceDiscoveryService:
                 preset=preset,
                 fields=fields,
             )
+
+        if crawl_details and sample_detail_doc is not None:
+            zero_cost_detail = self._try_deterministic_detail_discovery(
+                listing_doc=doc,
+                sample_detail_doc=sample_detail_doc,
+                source_id=source_id,
+                keywords=keywords,
+                js_shell_notes=js_shell_notes,
+                preset=preset,
+                fields=fields,
+            )
+            if zero_cost_detail is not None:
+                return zero_cost_detail
 
         if self._selector_drafter is not None:
             preview_source = SourceConfig(
@@ -1333,6 +1663,242 @@ class SourceDiscoveryService:
             preset=preset,
             fields=fields,
         )
+
+    def _pick_detail_link_selector(
+        self,
+        listing_doc: RawDocument,
+        sample_detail_doc: RawDocument,
+    ) -> tuple[str, tuple[str, ...]] | None:
+        ranked = synthesize_detail_link_selectors(listing_doc, max_candidates=5)
+        if not ranked:
+            return None
+        sample_clean = strip_fragment(sample_detail_doc.url)
+        for cand_sel, urls in ranked:
+            if assess_selector_hygiene(cand_sel, role="detail_link").is_fragile:
+                continue
+            if sample_clean in urls:
+                return cand_sel, urls
+        for cand_sel, urls in ranked:
+            if not assess_selector_hygiene(cand_sel, role="detail_link").is_fragile and urls:
+                return cand_sel, urls
+        return None
+
+    def _try_deterministic_detail_discovery(
+        self,
+        *,
+        listing_doc: RawDocument,
+        sample_detail_doc: RawDocument,
+        source_id: str,
+        keywords: tuple[str, ...],
+        js_shell_notes: tuple[str, ...],
+        preset: ExtractionPreset,
+        fields: tuple[ExtractionFieldSpec, ...],
+    ) -> DiscoveryPreview | None:
+        link_match = self._pick_detail_link_selector(listing_doc, sample_detail_doc)
+        if link_match is None:
+            return None
+        link_selector, _ = link_match
+        detail_spec_cfg = DetailPageSpec(
+            link_selector=link_selector,
+            max_detail_pages=20,
+            same_origin_only=True,
+            skip_known_urls=True,
+        )
+        detail_target = sample_detail_doc.model_copy(update={"crawl_stage": "detail"})
+
+        # 1. Tier 0 embedded state on sampled detail page ($0, CSS-drift immune)
+        embedded_match = discover_embedded_state_with_schema(
+            sample_detail_doc.body,
+            source_id=source_id,
+            base_url=sample_detail_doc.url,
+            preset=preset,
+            fields=fields,
+        )
+        if embedded_match is not None:
+            emb_spec, _, emb_kind, emb_preset, emb_fields = embedded_match
+            combined_spec = emb_spec.model_copy(update={"detail_page": detail_spec_cfg})
+            extracted_urls = extract_detail_urls(listing_doc, combined_spec)
+            if (
+                extracted_urls
+                and not assess_selector_hygiene(
+                    detail_spec_cfg.link_selector, role="detail_link"
+                ).is_fragile
+            ):
+                combined_yaml = serialize_embedded_state_selector_yaml(combined_spec)
+                preview, parsed_count = self._evaluate(
+                    connector_type=ConnectorType.STATIC_HTML,
+                    source_id=source_id,
+                    base_url=listing_doc.url,
+                    keywords=keywords,
+                    target_doc=detail_target,
+                    selector_override=combined_spec,
+                    custom_selector_yaml=combined_yaml,
+                    notes=(
+                        *js_shell_notes,
+                        f"2-level detail crawl: listing links + Tier 0 embedded {emb_kind} "
+                        "on detail pages ($0 LLM)",
+                    ),
+                    preset=emb_preset,
+                    fields=emb_fields,
+                )
+                if parsed_count >= 1 and preview.contract_passed:
+                    return preview
+
+        # 2. Deterministic detail-page structured metadata/DOM extraction ($0)
+        synthesized = _synthesize_detail_metadata_spec(
+            sample_detail_doc=sample_detail_doc,
+            link_selector=link_selector,
+            source_id=source_id,
+            preset=preset,
+            fields=fields,
+        )
+        if synthesized is not None:
+            meta_spec, meta_yaml = synthesized
+            extracted_urls = extract_detail_urls(listing_doc, meta_spec)
+            if extracted_urls:
+                preview, parsed_count = self._evaluate(
+                    connector_type=ConnectorType.STATIC_HTML,
+                    source_id=source_id,
+                    base_url=listing_doc.url,
+                    keywords=keywords,
+                    target_doc=detail_target,
+                    selector_override=meta_spec,
+                    custom_selector_yaml=meta_yaml,
+                    notes=(
+                        *js_shell_notes,
+                        "2-level detail crawl: listing links + deterministic detail "
+                        "metadata extraction ($0 LLM)",
+                    ),
+                    preset=preset,
+                    fields=fields,
+                )
+                product_ok = preset != ExtractionPreset.PRODUCT or (
+                    bool(preview.sample_mentions)
+                    and _is_finite_number(preview.sample_mentions[0].extra_fields.get("price"))
+                )
+                if parsed_count >= 1 and preview.contract_passed and product_ok:
+                    return preview
+
+        return None
+
+    def _try_deterministic_repeating_dom(
+        self,
+        *,
+        doc: RawDocument,
+        default_spec: SelectorConfig,
+        source_id: str,
+        keywords: tuple[str, ...],
+        preset: ExtractionPreset,
+        fields: tuple[ExtractionFieldSpec, ...],
+    ) -> DiscoveryPreview | None:
+        if not doc.body.strip():
+            return None
+        source_cfg = SourceConfig(
+            source_id=source_id,
+            connector_type=ConnectorType.STATIC_HTML,
+            base_url=doc.url,
+            keywords=keywords,
+            preset=preset,
+            fields=fields,
+        )
+        candidates = synthesize_repeating_dom_candidates(
+            doc.body,
+            source=source_cfg,
+            base_spec=default_spec,
+            doc_url=doc.url,
+            allow_single=False,
+            max_candidates=3,
+            bump_version=False,
+        )
+        if not candidates:
+            return None
+
+        parser = self._registry.create(ConnectorType.STATIC_HTML, self._fetcher).parser
+        min_items = 3 if (preset == ExtractionPreset.MENTION and not fields) else 2
+        doc_clean = strip_fragment(doc.url)
+
+        for _, _, cand_spec in candidates:
+            if score_selector_config_hygiene(cand_spec)[0] > 0.0:
+                continue
+            parsed = tuple(parser.parse(doc, source_cfg, cand_spec))
+            if len(parsed) < min_items:
+                continue
+
+            titles = [
+                m.title.strip()
+                for m in parsed
+                if isinstance(m.title, str) and len(m.title.strip()) >= 2
+            ]
+            if len(titles) < min_items or len(set(titles)) < 2:
+                continue
+
+            valid_urls = [
+                strip_fragment(m.canonical_url)
+                for m in parsed
+                if isinstance(m.canonical_url, str)
+                and m.canonical_url.startswith(("http://", "https://"))
+                and strip_fragment(m.canonical_url) != doc_clean
+            ]
+            if len(valid_urls) < min_items or len(set(valid_urls)) < 2:
+                continue
+
+            if preset == ExtractionPreset.PRODUCT:
+                priced = sum(
+                    1 for m in parsed if _is_finite_number(m.extra_fields.get("price"))
+                )
+                if priced * 2 < len(parsed):
+                    continue
+            elif preset == ExtractionPreset.JOB:
+                job_signals = 0
+                for m in parsed:
+                    comp = m.extra_fields.get("company")
+                    loc = m.extra_fields.get("location")
+                    if (isinstance(comp, str) and comp.strip()) or (
+                        isinstance(loc, str) and loc.strip()
+                    ):
+                        job_signals += 1
+                if job_signals * 2 < len(parsed):
+                    continue
+
+            cand_yaml = serialize_selector_yaml(cand_spec)
+            note = ("Extracted deterministically from repeating HTML structure ($0 LLM)",)
+            preview, count = self._evaluate(
+                connector_type=ConnectorType.STATIC_HTML,
+                source_id=source_id,
+                base_url=doc.url,
+                keywords=keywords,
+                target_doc=doc,
+                selector_override=cand_spec,
+                custom_selector_yaml=cand_yaml,
+                notes=note,
+                preset=preset,
+                fields=fields,
+            )
+            if count >= min_items and preview.contract_passed:
+                return preview
+
+            # Default unscoped MENTION pages without timestamps (e.g. GitHub Trending)
+            if (
+                preset == ExtractionPreset.MENTION
+                and not fields
+                and not any(m.published_at is not None for m in parsed)
+            ):
+                article_preview, article_count = self._evaluate(
+                    connector_type=ConnectorType.STATIC_HTML,
+                    source_id=source_id,
+                    base_url=doc.url,
+                    keywords=keywords,
+                    target_doc=doc,
+                    selector_override=cand_spec,
+                    custom_selector_yaml=cand_yaml,
+                    notes=note,
+                    preset=ExtractionPreset.ARTICLE,
+                    fields=(),
+                )
+                if article_count >= min_items and article_preview.contract_passed:
+                    return article_preview
+
+        return None
 
     def _load_playbook_text(self, url: str) -> str | None:
         if self._memory_store is None:
