@@ -50,6 +50,7 @@ class SelectorOrigin(StrEnum):
     GIT_SEED = "git_seed"
     HUMAN = "human"
     SELF_HEAL_MEMORY = "self_heal_memory"
+    SELF_HEAL_STRUCTURAL = "self_heal_structural"
     SELF_HEAL_LLM = "self_heal_llm"
 
 

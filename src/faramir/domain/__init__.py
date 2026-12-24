@@ -68,6 +68,8 @@ from faramir.domain.healing import (
     FailureReport,
     QuarantinedBatch,
     RepairProposal,
+    SourceVerificationContext,
+    StructuralCandidate,
     truncate_utf8,
 )
 from faramir.domain.llm_catalog import (
@@ -223,7 +225,9 @@ __all__ = [
     "SitemapSpec",
     "SourceCheckpoint",
     "SourceConfig",
+    "SourceVerificationContext",
     "StrategyLesson",
+    "StructuralCandidate",
     "VolumeBaseline",
     "VolumeRule",
     "build_versioned_id",

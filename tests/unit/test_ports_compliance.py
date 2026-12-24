@@ -237,6 +237,19 @@ class FakeSelectorRepairer:
         return None
 
 
+class FakeStructuralSelectorSynthesizer:
+    def synthesize(
+        self,
+        *,
+        batch: d.QuarantinedBatch,
+        source: d.SourceConfig,
+        current_spec: d.SelectorConfig,
+        anchor_titles: Sequence[str] = (),
+        anchor_urls: Sequence[str] = (),
+    ) -> tuple[d.StructuralCandidate, ...]:
+        return ()
+
+
 class FakeSiteMemoryStore:
     def load(self, domain: str) -> d.SitePlaybook | None:
         return None
@@ -282,7 +295,8 @@ def _assert_typed_fakes(
     mr: p.MentionRepository, rr: p.RunRepository, cr: p.CheckpointRepository,
     sr: p.SelectorRepository, qr: p.QuarantineRepository, cer: p.ChangeEventRepository,
     cv: p.ContractValidator,
-    al: p.AlertSink, rep: p.SelectorRepairer, mem: p.SiteMemoryStore,
+    al: p.AlertSink, rep: p.SelectorRepairer, syn: p.StructuralSelectorSynthesizer,
+    mem: p.SiteMemoryStore,
 ) -> tuple[tuple[type[object], object], ...]:
     return (
         (p.RobotsPolicy, r), (p.RateLimiter, rl), (p.HttpCache, hc), (p.Fetcher, f),
@@ -292,10 +306,11 @@ def _assert_typed_fakes(
         (p.CheckpointRepository, cr), (p.SelectorRepository, sr),
         (p.QuarantineRepository, qr), (p.ChangeEventRepository, cer),
         (p.ContractValidator, cv),
-        (p.AlertSink, al), (p.SelectorRepairer, rep), (p.SiteMemoryStore, mem),
+        (p.AlertSink, al), (p.SelectorRepairer, rep),
+        (p.StructuralSelectorSynthesizer, syn), (p.SiteMemoryStore, mem),
     )
 
-def test_all_21_protocols_are_synchronous_and_runtime_checkable() -> None:
+def test_all_22_protocols_are_synchronous_and_runtime_checkable() -> None:
     pairs = _assert_typed_fakes(
         FakeRobotsPolicy(), FakeRateLimiter(), FakeHttpCache(), FakeFetcher(),
         FakeBrowserRenderer(), FakeParser(),
@@ -303,9 +318,10 @@ def test_all_21_protocols_are_synchronous_and_runtime_checkable() -> None:
         FakeMentionRepository(), FakeRunRepository(), FakeCheckpointRepository(),
         FakeSelectorRepository(), FakeQuarantineRepository(), FakeChangeEventRepository(),
         FakeContractValidator(),
-        FakeAlertSink(), FakeSelectorRepairer(), FakeSiteMemoryStore(),
+        FakeAlertSink(), FakeSelectorRepairer(), FakeStructuralSelectorSynthesizer(),
+        FakeSiteMemoryStore(),
     )
-    assert len(pairs) == 21
+    assert len(pairs) == 22
     for protocol_cls, fake_instance in pairs:
         assert isinstance(fake_instance, protocol_cls)
         for name, member in inspect.getmembers(protocol_cls):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
@@ -8,6 +9,7 @@ from faramir.domain.contracts import (
     MAX_DOM_SNIPPET_BYTES,
     MAX_RAW_PAYLOAD_BYTES,
     ContractViolation,
+    VolumeBaseline,
 )
 from faramir.domain.enums import LlmErrorCategory, QuarantineStatus, SelectorOrigin
 from faramir.domain.models import SlugStr, UtcDatetime
@@ -45,6 +47,8 @@ class QuarantinedBatch(BaseModel):
     raw_payload: str | None = None
     raw_payload_truncated: bool = False
     dom_snippet: str | None = None
+    crawl_stage: str = "single"
+    rendered_by_browser: bool = False
     created_at: UtcDatetime
     resolved_at: UtcDatetime | None = None
 
@@ -102,3 +106,23 @@ class LlmProbeResult(BaseModel):
     model_found: bool | None = None
     status_code: int | None = None
     category: LlmErrorCategory | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StructuralCandidate:
+    """Deterministic ($0) candidate selector synthesized from a quarantined payload."""
+
+    spec_yaml: str
+    strategy: str
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SourceVerificationContext:
+    """Source-scoped verification inputs replacing mismatched connector fixtures."""
+
+    volume_baseline: VolumeBaseline
+    anchor_urls: tuple[str, ...] = ()
+    anchor_titles: tuple[str, ...] = ()
+    anchor_numeric_fields: tuple[str, ...] = ()
+    allow_activation_without_connector_fixtures: bool = False
