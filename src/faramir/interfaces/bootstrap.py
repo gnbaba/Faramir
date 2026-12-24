@@ -1089,7 +1089,14 @@ def build_source_config_from_preview(
         False if preview.connector_type == ConnectorType.JSON_API else allow_browser_fallback
     )
     use_inferred = (
-        preview.connector_type == ConnectorType.JSON_API
+        (
+            preview.connector_type == ConnectorType.JSON_API
+            or (
+                preview.connector_type == ConnectorType.STATIC_HTML
+                and preview.custom_selector_config is not None
+                and preview.custom_selector_config.embedded_state is not None
+            )
+        )
         and preset == ExtractionPreset.MENTION
         and not fields
     )

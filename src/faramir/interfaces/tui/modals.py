@@ -592,24 +592,20 @@ class AddSourceModal(ModalScreen[bool]):
                 if preview.connector_type == ConnectorType.JSON_API
                 else allow_browser_fallback
             )
-            effective_preset = (
-                preview.preset
-                if (
+            use_inferred = (
+                (
                     preview.connector_type == ConnectorType.JSON_API
-                    and preset == ExtractionPreset.MENTION
-                    and not fields
+                    or (
+                        preview.connector_type == ConnectorType.STATIC_HTML
+                        and preview.custom_selector_config is not None
+                        and preview.custom_selector_config.embedded_state is not None
+                    )
                 )
-                else preset
+                and preset == ExtractionPreset.MENTION
+                and not fields
             )
-            effective_fields = (
-                preview.fields
-                if (
-                    preview.connector_type == ConnectorType.JSON_API
-                    and preset == ExtractionPreset.MENTION
-                    and not fields
-                )
-                else fields
-            )
+            effective_preset = preview.preset if use_inferred else preset
+            effective_fields = preview.fields if use_inferred else fields
             source = SourceConfig(
                 source_id=preview.source_id,
                 connector_type=preview.connector_type,

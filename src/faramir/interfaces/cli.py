@@ -713,24 +713,20 @@ def add(
         effective_allow_browser = (
             False if preview.connector_type == ConnectorType.JSON_API else allow_browser
         )
-        effective_preset = (
-            preview.preset
-            if (
+        use_inferred = (
+            (
                 preview.connector_type == ConnectorType.JSON_API
-                and parsed_preset == ExtractionPreset.MENTION
-                and not parsed_fields
+                or (
+                    preview.connector_type == ConnectorType.STATIC_HTML
+                    and preview.custom_selector_config is not None
+                    and preview.custom_selector_config.embedded_state is not None
+                )
             )
-            else parsed_preset
+            and parsed_preset == ExtractionPreset.MENTION
+            and not parsed_fields
         )
-        effective_fields = (
-            preview.fields
-            if (
-                preview.connector_type == ConnectorType.JSON_API
-                and parsed_preset == ExtractionPreset.MENTION
-                and not parsed_fields
-            )
-            else parsed_fields
-        )
+        effective_preset = preview.preset if use_inferred else parsed_preset
+        effective_fields = preview.fields if use_inferred else parsed_fields
         new_source = SourceConfig(
             source_id=preview.source_id,
             connector_type=preview.connector_type,
