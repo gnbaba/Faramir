@@ -754,6 +754,7 @@ def test_rolling_backfill_with_populated_http_cache_uses_no_cache_on_listing() -
         DomainRateLimiter(default_interval_seconds=0.0),
         http_cache=cache,
         clock=lambda: NOW,
+        url_validator=lambda url: url,
     )
     spec = _detail_spec(pagination_mode=PaginationMode.NONE, max_detail_pages=2)
     mention_repo = _MemoryMentionRepo()
@@ -856,6 +857,7 @@ def test_mixed_policy_blocked_detail_partial_skips_and_all_blocked_fails_closed(
         ProtegoRobotsPolicy(client),
         DomainRateLimiter(default_interval_seconds=0.0),
         clock=lambda: NOW,
+        url_validator=lambda url: url,
     )
     spec = _detail_spec(pagination_mode=PaginationMode.NONE)
 

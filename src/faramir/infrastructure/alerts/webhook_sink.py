@@ -8,7 +8,9 @@ from typing import Literal
 import httpx
 
 from faramir.domain import AlertSeverity, HealthAlert, validate_http_url
+from faramir.infrastructure.http.ssrf import validate_public_http_url
 
+_LOGGER = logging.getLogger(__name__)
 _DISCORD_MAX_CONTENT = 2000
 
 _SEVERITY_LOG_LEVEL: dict[AlertSeverity, int] = {
@@ -76,16 +78,43 @@ class WebhookAlertSink:
         *,
         client: httpx.Client,
         payload_format: Literal["generic", "slack", "discord"] = "generic",
+        url_validator: Callable[[str], str] | None = None,
     ) -> None:
         self._webhook_url = validate_http_url(webhook_url)
         formatter = _PAYLOAD_FORMATTERS.get(payload_format)
         if formatter is None:
             raise ValueError(f"Unsupported payload_format: {payload_format!r}")
+        self._url_validator: Callable[[str], str] = (
+            url_validator if url_validator is not None else validate_public_http_url
+        )
+        self._url_validator(self._webhook_url)
         self._client = client
         self._formatter = formatter
 
     def send(self, alert: HealthAlert) -> None:
         """POST formatted HealthAlert payload synchronously and raise on HTTP error."""
+        self._url_validator(self._webhook_url)
+        if self._client.is_closed:
+            _LOGGER.debug(
+                "Skipping webhook alert for source=%s: HTTP client is closed",
+                alert.source_id,
+            )
+            return
         payload = self._formatter(alert)
-        resp = self._client.post(self._webhook_url, json=payload)
+        try:
+            resp = self._client.post(
+                self._webhook_url,
+                json=payload,
+                follow_redirects=False,
+            )
+        except (RuntimeError, httpx.TransportError) as exc:
+            if self._client.is_closed or (
+                isinstance(exc, RuntimeError) and "closed" in str(exc).lower()
+            ):
+                _LOGGER.debug(
+                    "Aborted webhook alert for source=%s: HTTP client closed mid-flight",
+                    alert.source_id,
+                )
+                return
+            raise
         resp.raise_for_status()

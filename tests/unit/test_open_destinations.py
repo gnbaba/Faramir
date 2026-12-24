@@ -496,6 +496,15 @@ def test_bootstrap_wires_alert_sinks_and_warns_gracefully_without_apprise(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))
+        ],
+    )
     base_src = (
         SourceConfig(
             source_id="shop-a",

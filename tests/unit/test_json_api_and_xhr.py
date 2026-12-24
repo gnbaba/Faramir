@@ -1008,6 +1008,15 @@ def test_build_discovery_service_cookie_isolation_proof(
         kwargs["transport"] = transport
         return real_client(*args, **kwargs)
 
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))
+        ],
+    )
     monkeypatch.setattr(httpx, "Client", _patched_client)
 
     with build_discovery_service(

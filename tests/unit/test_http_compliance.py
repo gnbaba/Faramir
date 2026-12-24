@@ -56,6 +56,10 @@ def _fixed_dt() -> datetime:
     return datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 
 
+def _allow_url(url: str) -> str:
+    return url
+
+
 def _make_client(handler: Callable[[httpx.Request], httpx.Response]) -> httpx.Client:
     return httpx.Client(transport=httpx.MockTransport(handler))
 
@@ -207,7 +211,7 @@ def test_rate_limiter_spacing_override_and_domain_isolation() -> None:
 def test_fetcher_invalid_url_raises_non_retryable() -> None:
     client = _make_client(lambda req: httpx.Response(200))
     fetcher = CompliantHttpFetcher(
-        client, ProtegoRobotsPolicy(client), _RecordingRateLimiter()
+        client, ProtegoRobotsPolicy(client), _RecordingRateLimiter(), url_validator=_allow_url
     )
 
     with pytest.raises(FetchError) as exc_info:
@@ -230,7 +234,7 @@ def test_fetcher_uses_caller_ua_and_blocks_disallowed_without_target_hit() -> No
 
     client = _make_client(handler)
     fetcher = CompliantHttpFetcher(
-        client, ProtegoRobotsPolicy(client), _RecordingRateLimiter()
+        client, ProtegoRobotsPolicy(client), _RecordingRateLimiter(), url_validator=_allow_url
     )
 
     with pytest.raises(PolicyBlockedError):
@@ -275,6 +279,7 @@ def test_fetcher_conditional_headers_cache_put_and_304() -> None:
         _RecordingRateLimiter(),
         http_cache=cache,
         clock=_fixed_dt,
+        url_validator=_allow_url,
     )
 
     first = fetcher.fetch("https://example.com/feed")
@@ -305,7 +310,11 @@ def test_fetcher_non_retryable_status_codes_zero_retries() -> None:
 
     client = _make_client(handler)
     fetcher = CompliantHttpFetcher(
-        client, ProtegoRobotsPolicy(client), _RecordingRateLimiter(), max_retries=3
+        client,
+        ProtegoRobotsPolicy(client),
+        _RecordingRateLimiter(),
+        max_retries=3,
+        url_validator=_allow_url,
     )
 
     with pytest.raises(NeedsPaidApiError):
@@ -349,6 +358,7 @@ def test_fetcher_retries_429_503_and_connect_error_then_raises() -> None:
         max_backoff_seconds=10.0,
         sleep=sleeps.append,
         jitter_fn=lambda _a, _b: 0.5,
+        url_validator=_allow_url,
     )
 
     attempt_responses.extend(
@@ -395,6 +405,7 @@ def test_fetcher_aborts_oversized_content_length_and_stream() -> None:
         ProtegoRobotsPolicy(cl_client),
         _RecordingRateLimiter(),
         max_response_bytes=50,
+        url_validator=_allow_url,
     )
     with pytest.raises(FetchError) as exc_cl:
         cl_fetcher.fetch("https://example.com/big-cl")
@@ -416,6 +427,7 @@ def test_fetcher_aborts_oversized_content_length_and_stream() -> None:
         ProtegoRobotsPolicy(stream_client),
         _RecordingRateLimiter(),
         max_response_bytes=50,
+        url_validator=_allow_url,
     )
     with pytest.raises(FetchError) as exc_stream:
         stream_fetcher.fetch("https://example.com/big-stream")
@@ -432,7 +444,11 @@ def test_fetcher_non_ascii_content_length_falls_through_to_stream_cap() -> None:
 
     client = _make_client(handler)
     fetcher = CompliantHttpFetcher(
-        client, ProtegoRobotsPolicy(client), _RecordingRateLimiter(), max_response_bytes=50
+        client,
+        ProtegoRobotsPolicy(client),
+        _RecordingRateLimiter(),
+        max_response_bytes=50,
+        url_validator=_allow_url,
     )
     assert fetcher.fetch("https://example.com/small").body == "ok"
     with pytest.raises(FetchError) as exc_big:
@@ -502,6 +518,7 @@ def test_fetcher_redirect_checks_robots_and_strips_sensitive_headers() -> None:
         _RecordingRateLimiter(),
         http_cache=cache,
         clock=_fixed_dt,
+        url_validator=_allow_url,
     )
 
     doc = fetcher.fetch(
@@ -546,6 +563,7 @@ def test_fetcher_redirect_checks_robots_and_strips_sensitive_headers() -> None:
         blocked_client,
         ProtegoRobotsPolicy(blocked_client),
         _RecordingRateLimiter(),
+        url_validator=_allow_url,
     )
     with pytest.raises(PolicyBlockedError):
         blocked_fetcher.fetch("https://a.example/start")
@@ -564,6 +582,7 @@ def test_fetcher_rejects_redirect_loops_and_missing_location() -> None:
         ProtegoRobotsPolicy(loop_client),
         _RecordingRateLimiter(),
         max_redirects=2,
+        url_validator=_allow_url,
     )
     with pytest.raises(FetchError) as exc_loop:
         loop_fetcher.fetch("https://example.com/loop")
@@ -579,6 +598,7 @@ def test_fetcher_rejects_redirect_loops_and_missing_location() -> None:
         missing_client,
         ProtegoRobotsPolicy(missing_client),
         _RecordingRateLimiter(),
+        url_validator=_allow_url,
     )
     with pytest.raises(FetchError) as exc_missing:
         missing_fetcher.fetch("https://example.com/noloc")
@@ -634,6 +654,7 @@ def test_fetcher_cache_control_no_cache_bypasses_conditional_headers_across_redi
         _RecordingRateLimiter(),
         http_cache=cache,
         clock=_fixed_dt,
+        url_validator=_allow_url,
     )
 
     # Normal call attaches conditional headers from HttpCache on both hops
@@ -676,6 +697,7 @@ def test_fetcher_cancel_during_transport_error_aborts_with_zero_retries_and_zero
         max_retries=3,
         sleep=sleeps.append,
         cancel_token=token,
+        url_validator=_allow_url,
     )
 
     with pytest.raises(JobCancelledError):
@@ -707,6 +729,7 @@ def test_fetcher_closed_client_runtime_error_maps_to_cancelled_while_real_bugs_p
         max_retries=3,
         sleep=sleeps.append,
         cancel_token=token,
+        url_validator=_allow_url,
     )
 
     # Pre-warm robots cache before cancelling
@@ -738,6 +761,7 @@ def test_fetcher_closed_client_runtime_error_maps_to_cancelled_while_real_bugs_p
         max_retries=3,
         sleep=sleeps.append,
         cancel_token=token2,
+        url_validator=_allow_url,
     )
     with pytest.raises(JobCancelledError):
         fetcher2.fetch("https://example.com/mid")
@@ -758,6 +782,7 @@ def test_fetcher_closed_client_runtime_error_maps_to_cancelled_while_real_bugs_p
         _RecordingRateLimiter(),
         max_retries=3,
         cancel_token=CancellationToken(),
+        url_validator=_allow_url,
     )
     with pytest.raises(RuntimeError, match="unexpected transport bug"):
         fetcher3.fetch("https://example.com/bug")

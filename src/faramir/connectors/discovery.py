@@ -320,7 +320,7 @@ def _resolve_static_html_presets(
     return (), None
 
 
-def _discover_alternate_feed_urls(doc: RawDocument) -> tuple[str, ...]:
+def _extract_raw_alternate_feed_urls(doc: RawDocument) -> tuple[str, ...]:
     if not doc.body.strip() or "\x00" in doc.body:
         return ()
     try:
@@ -328,10 +328,6 @@ def _discover_alternate_feed_urls(doc: RawDocument) -> tuple[str, ...]:
     except Exception:
         return ()
 
-    try:
-        doc_origin = _normalized_origin(doc.url)
-    except ValueError:
-        return ()
     discovered: list[str] = []
     seen: set[str] = set()
     for link in root.css('link[rel~="alternate"]'):
@@ -344,6 +340,22 @@ def _discover_alternate_feed_urls(doc: RawDocument) -> tuple[str, ...]:
         try:
             resolved = urljoin(doc.url, href)
             _validate_discovery_url(resolved)
+        except ValueError:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            discovered.append(resolved)
+    return tuple(discovered)
+
+
+def _discover_alternate_feed_urls(doc: RawDocument) -> tuple[str, ...]:
+    try:
+        doc_origin = _normalized_origin(doc.url)
+    except ValueError:
+        return ()
+    discovered: list[str] = []
+    for resolved in _extract_raw_alternate_feed_urls(doc):
+        try:
             resolved_origin = _normalized_origin(resolved)
         except ValueError:
             continue
@@ -351,9 +363,7 @@ def _discover_alternate_feed_urls(doc: RawDocument) -> tuple[str, ...]:
             continue
         if not _is_section_compatible_feed(doc.url, resolved):
             continue
-        if resolved not in seen:
-            seen.add(resolved)
-            discovered.append(resolved)
+        discovered.append(resolved)
     return tuple(discovered)
 
 
@@ -451,6 +461,8 @@ class SourceDiscoveryService:
         crawl_details: bool = False,
     ) -> DiscoveryPreview:
         _validate_discovery_url(url)
+        if self._url_validator is not None:
+            self._url_validator(url)
         resolved_id = source_id or slugify_source_id(url, existing_source_ids)
         cleaned_keywords = tuple(kw.strip() for kw in keywords if kw.strip())
         cleaned_fields = tuple(fields)
@@ -533,8 +545,9 @@ class SourceDiscoveryService:
                 return direct_json_preview
 
         # 4. HTML <link rel="alternate"> RSS/Atom Feed Discovery
+        alt_notes: tuple[str, ...] = ()
         if not crawl_details:
-            alt_preview = self._probe_alternate_feeds(
+            alt_preview, alt_notes = self._probe_alternate_feeds(
                 doc=doc,
                 source_id=resolved_id,
                 keywords=cleaned_keywords,
@@ -555,7 +568,11 @@ class SourceDiscoveryService:
                 fields=cleaned_fields,
             )
             if promoted_preview is not None:
-                return promoted_preview
+                return (
+                    replace(promoted_preview, notes=(*alt_notes, *promoted_preview.notes))
+                    if alt_notes
+                    else promoted_preview
+                )
 
         # 5. Tier 2 static_html fallback (default selectors -> optional LLM drafter -> manual)
         fallback_preview = self._fallback_static_html(
@@ -567,8 +584,9 @@ class SourceDiscoveryService:
             allow_browser_fallback=allow_browser_fallback,
             crawl_details=crawl_details,
         )
-        if xhr_notes:
-            return replace(fallback_preview, notes=(*fallback_preview.notes, *xhr_notes))
+        extra_notes = (*alt_notes, *xhr_notes)
+        if extra_notes:
+            return replace(fallback_preview, notes=(*fallback_preview.notes, *extra_notes))
         return fallback_preview
 
     def _evaluate(
@@ -638,6 +656,11 @@ class SourceDiscoveryService:
         if doc.url.split("?", 1)[0].rstrip("/") == posts_url:
             probe_doc: RawDocument | None = doc
         else:
+            if self._url_validator is not None:
+                try:
+                    self._url_validator(posts_url)
+                except (PolicyBlockedError, FetchError, ValueError):
+                    return None
             try:
                 probe_doc = self._fetcher.fetch(posts_url, headers={"Accept": "application/json"})
             except (PolicyBlockedError, NeedsPaidApiError, FetchError):
@@ -845,8 +868,31 @@ class SourceDiscoveryService:
         keywords: tuple[str, ...],
         preset: ExtractionPreset = ExtractionPreset.MENTION,
         fields: tuple[ExtractionFieldSpec, ...] = (),
-    ) -> DiscoveryPreview | None:
-        for feed_url in _discover_alternate_feed_urls(doc):
+    ) -> tuple[DiscoveryPreview | None, tuple[str, ...]]:
+        notes: list[str] = []
+        try:
+            doc_origin = _normalized_origin(doc.url)
+        except ValueError:
+            return None, ()
+
+        for feed_url in _extract_raw_alternate_feed_urls(doc):
+            if self._url_validator is not None:
+                try:
+                    self._url_validator(feed_url)
+                except (PolicyBlockedError, FetchError, ValueError):
+                    notes.append(
+                        f"Skipped alternate feed blocked by URL policy: "
+                        f"{sanitize_url_for_note(feed_url)}"
+                    )
+                    continue
+            try:
+                resolved_origin = _normalized_origin(feed_url)
+            except ValueError:
+                continue
+            if resolved_origin != doc_origin:
+                continue
+            if not _is_section_compatible_feed(doc.url, feed_url):
+                continue
             try:
                 feed_doc = self._fetcher.fetch(feed_url)
             except (PolicyBlockedError, NeedsPaidApiError, FetchError):
@@ -859,15 +905,27 @@ class SourceDiscoveryService:
                 base_url=feed_url,
                 keywords=keywords,
                 target_doc=feed_doc,
-                notes=(f"Discovered RSS/Atom feed link: {feed_url}",),
+                notes=(*notes, f"Discovered RSS/Atom feed link: {feed_url}"),
                 preset=preset,
                 fields=fields,
             )
-            return preview
-        return None
+            return preview, ()
+        return None, tuple(notes)
 
-    def _sample_detail_document(self, listing_doc: RawDocument) -> RawDocument | None:
+    def _sample_detail_document(
+        self, listing_doc: RawDocument
+    ) -> tuple[RawDocument | None, tuple[str, ...]]:
+        notes: list[str] = []
         for candidate_url in find_candidate_detail_urls(listing_doc, max_candidates=2):
+            if self._url_validator is not None:
+                try:
+                    self._url_validator(candidate_url)
+                except (PolicyBlockedError, FetchError, ValueError):
+                    notes.append(
+                        f"Skipped detail sample URL blocked by URL policy: "
+                        f"{sanitize_url_for_note(candidate_url)}"
+                    )
+                    continue
             try:
                 detail_doc = self._fetcher.fetch(candidate_url)
             except JobCancelledError:
@@ -875,8 +933,8 @@ class SourceDiscoveryService:
             except (PolicyBlockedError, NeedsPaidApiError, FetchError, BrowserUnavailableError):
                 continue
             if not detail_doc.not_modified and detail_doc.body.strip():
-                return detail_doc
-        return None
+                return detail_doc, tuple(notes)
+        return None, tuple(notes)
 
     def _evaluate_detail_draft(
         self,
@@ -935,6 +993,28 @@ class SourceDiscoveryService:
             eval_detail_doc = sample_detail_doc
         else:
             target_url = extracted_urls[0]
+            if self._url_validator is not None:
+                try:
+                    self._url_validator(target_url)
+                except (PolicyBlockedError, FetchError, ValueError):
+                    return DiscoveryPreview(
+                        source_id=source_id,
+                        connector_type=ConnectorType.STATIC_HTML,
+                        base_url=listing_doc.url,
+                        sample_mentions=(),
+                        contract_passed=False,
+                        contract_violations=(),
+                        custom_selector_yaml=None,
+                        custom_selector_config=None,
+                        needs_manual_selectors=True,
+                        notes=(
+                            *js_shell_notes,
+                            f"Skipped drafted detail page blocked by URL policy: "
+                            f"{sanitize_url_for_note(target_url)}",
+                        ),
+                        preset=preset,
+                        fields=fields,
+                    )
             try:
                 eval_detail_doc = self._fetcher.fetch(target_url)
             except JobCancelledError:
@@ -996,8 +1076,9 @@ class SourceDiscoveryService:
         listing_structured = detect_page_presets(doc.body, include_opengraph=False)
         is_js_shell = detect_js_rendered_shell(doc.body)
         sample_detail_doc: RawDocument | None = None
+        detail_policy_notes: tuple[str, ...] = ()
         if not is_js_shell and (crawl_details or not listing_structured):
-            sample_detail_doc = self._sample_detail_document(doc)
+            sample_detail_doc, detail_policy_notes = self._sample_detail_document(doc)
 
         suggested_presets, detail_hint_note = _resolve_static_html_presets(
             doc.body,
@@ -1030,9 +1111,9 @@ class SourceDiscoveryService:
             else ()
         )
         notes = (
-            (*post_render_notes, *preview.notes, detail_hint_note)
+            (*post_render_notes, *detail_policy_notes, *preview.notes, detail_hint_note)
             if detail_hint_note is not None
-            else (*post_render_notes, *preview.notes)
+            else (*post_render_notes, *detail_policy_notes, *preview.notes)
         )
         return replace(preview, suggested_presets=suggested_presets, notes=notes)
 

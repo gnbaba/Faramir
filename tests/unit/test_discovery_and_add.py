@@ -996,6 +996,15 @@ def test_append_source_with_sqlite_default_placeholder_and_zero_docker_cli_round
         kwargs.setdefault("transport", mock_transport)
         return real_httpx_client(*args, **kwargs)
 
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))
+        ],
+    )
     monkeypatch.setattr(httpx, "Client", _patched_client)
     run_res = _RUNNER.invoke(
         cli_mod.app,

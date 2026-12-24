@@ -16,6 +16,7 @@ import httpx
 from faramir import domain as d
 from faramir.domain.cancellation import CancellationToken
 from faramir.domain.exceptions import JobCancelledError
+from faramir.infrastructure.http.ssrf import validate_public_http_url
 from faramir.ports import HttpCache, RateLimiter, RobotsPolicy
 
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
@@ -144,6 +145,7 @@ class CompliantHttpFetcher:
         jitter_fn: Callable[[float, float], float] | None = None,
         clock: Callable[[], datetime] | None = None,
         cancel_token: CancellationToken | None = None,
+        url_validator: Callable[[str], str] | None = None,
     ) -> None:
         self._client, self._robots, self._rate_limiter = client, robots, rate_limiter
         self._http_cache, self._user_agent = http_cache, user_agent
@@ -154,6 +156,39 @@ class CompliantHttpFetcher:
         self._jitter_fn = jitter_fn or random.uniform
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
         self._cancel_token = cancel_token
+        self._url_validator: Callable[[str], str] = (
+            url_validator if url_validator is not None else validate_public_http_url
+        )
+
+    def _validate_target_url(self, url: str) -> str:
+        _validate_url(url)
+        try:
+            validated = self._url_validator(url)
+        except d.PolicyBlockedError as exc:
+            if "FARAMIR_ALLOW_PRIVATE_HOSTS" in exc.reason:
+                raise
+            raise d.PolicyBlockedError(
+                exc.url,
+                f"{exc.reason} (set FARAMIR_ALLOW_PRIVATE_HOSTS=1 for local dev)",
+                status_code=exc.status_code,
+            ) from exc
+        except ValueError as exc:
+            raise d.PolicyBlockedError(
+                url,
+                f"{exc} (set FARAMIR_ALLOW_PRIVATE_HOSTS=1 for local dev)",
+            ) from exc
+        return validated if isinstance(validated, str) and validated else url
+
+    def _robots_url_for(self, url: str) -> str:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        host_part = f"[{host}]" if ":" in host else host
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise d.PolicyBlockedError(url, f"Invalid URL port: {exc}") from exc
+        authority = f"{host_part}:{port}" if port is not None else host_part
+        return f"{parsed.scheme.lower()}://{authority}/robots.txt"
 
     def _is_cancelled(self) -> bool:
         return (
@@ -185,7 +220,7 @@ class CompliantHttpFetcher:
 
     def fetch(self, url: str, *, headers: Mapping[str, str] | None = None) -> d.RawDocument:
         """Fetch url synchronously with compliance checks, redirects, caching, and retries."""
-        _validate_url(url)
+        self._validate_target_url(url)
         base_headers = httpx.Headers(headers or {})
         if "user-agent" not in base_headers:
             base_headers["User-Agent"] = self._user_agent
@@ -202,6 +237,7 @@ class CompliantHttpFetcher:
 
     def _enforce_compliance(self, url: str, effective_ua: str) -> None:
         self._check_cancelled()
+        self._validate_target_url(self._robots_url_for(url))
         allowed = self._robots.is_allowed(url, effective_ua)
         self._check_cancelled()
         if not allowed:
@@ -242,7 +278,7 @@ class CompliantHttpFetcher:
                 status_code=redirect.status_code,
             )
         next_url = urljoin(current_url, redirect.location)
-        _validate_url(next_url)
+        self._validate_target_url(next_url)
         return next_url
 
     def _request_with_retries(self, url: str, headers: httpx.Headers) -> d.RawDocument | _Redirect:

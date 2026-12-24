@@ -1347,6 +1347,7 @@ def test_build_discovery_service_guarded_drafter_detail_doc_and_boundaries(
         assert container.llm_client is not None
         container.llm_client._transport = httpx.MockTransport(_valid_handler)
         monkeypatch.setattr(container.service, "_fetcher", _MapFetcher())
+        monkeypatch.setattr(container.service, "_url_validator", lambda url: url)
         preview = container.service.discover(
             listing_url,
             preset=ExtractionPreset.PRODUCT,
@@ -1384,6 +1385,7 @@ def test_build_discovery_service_guarded_drafter_detail_doc_and_boundaries(
             assert container.llm_client is not None
             container.llm_client._transport = httpx.MockTransport(_tampered_handler)
             monkeypatch.setattr(container.service, "_fetcher", _MapFetcher())
+            monkeypatch.setattr(container.service, "_url_validator", lambda url: url)
             rejected_preview = container.service.discover(
                 listing_url,
                 preset=ExtractionPreset.PRODUCT,
@@ -1483,6 +1485,8 @@ def test_cross_cwd_global_workspace_relative_selector_path_replay_and_memory(
                 else httpx.Response(200, text=html_body, headers={"content-type": "text/html"})
             )
         )
+        if hasattr(container.fetcher, "_url_validator"):
+            monkeypatch.setattr(container.fetcher, "_url_validator", lambda url: url)
         return container
 
     monkeypatch.setattr(cli_mod, "build_container", _mock_http_build_container)

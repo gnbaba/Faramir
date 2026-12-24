@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from faramir.domain import AlertSeverity, HealthAlert
 from faramir.infrastructure.alerts.webhook_sink import _format_alert_text
+from faramir.infrastructure.http.ssrf import validate_apprise_url
 from faramir.ports.quality import AlertSink
 
 _LOGGER = logging.getLogger(__name__)
@@ -62,7 +63,13 @@ class CompositeAlertSink:
 class AppriseAlertSink:
     """Lazy-imported synchronous AlertSink dispatching via optional Apprise URLs."""
 
-    def __init__(self, urls: Sequence[str], *, timeout_seconds: float = 10.0) -> None:
+    def __init__(
+        self,
+        urls: Sequence[str],
+        *,
+        timeout_seconds: float = 10.0,
+        url_validator: Callable[[str], str] | None = None,
+    ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
         cleaned: list[str] = []
@@ -70,12 +77,14 @@ class AppriseAlertSink:
             trimmed = raw.strip()
             if not trimmed:
                 raise ValueError("Apprise alert URLs must not contain blank entries")
+            validate_apprise_url(trimmed, url_validator=url_validator)
             cleaned.append(trimmed)
         if not cleaned:
             raise ValueError("AppriseAlertSink requires at least one non-empty URL")
         self._urls: tuple[str, ...] = tuple(cleaned)
         self._schemes: tuple[str, ...] = tuple(_extract_scheme(url) for url in cleaned)
         self._timeout_seconds = timeout_seconds
+        self._url_validator = url_validator
 
     def __repr__(self) -> str:
         return (
@@ -93,6 +102,8 @@ class AppriseAlertSink:
 
     def send(self, alert: HealthAlert) -> None:
         """Dispatch alert to all configured Apprise targets without exposing raw URLs."""
+        for url in self._urls:
+            validate_apprise_url(url, url_validator=self._url_validator)
         apprise = self._import_apprise()
         apobj = apprise.Apprise()
         added = 0

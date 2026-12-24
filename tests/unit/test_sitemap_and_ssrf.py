@@ -244,6 +244,7 @@ def test_httpx_fetcher_decompresses_xml_gz_caps_bombs_and_wraps_corrupt_gzip() -
             ProtegoRobotsPolicy(client),
             DomainRateLimiter(default_interval_seconds=0.0),
             max_response_bytes=512,
+            url_validator=lambda url: url,
         )
         doc = fetcher.fetch("https://example.com/sitemap.xml.gz")
         assert "<urlset" in doc.body

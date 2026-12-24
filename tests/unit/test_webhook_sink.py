@@ -16,6 +16,10 @@ from faramir.ports import AlertSink
 _DEFAULT_RUN_ID = UUID("11111111-2222-3333-4444-555555555555")
 
 
+def _allow_url(url: str) -> str:
+    return url
+
+
 def _make_alert(
     *,
     severity: AlertSeverity = AlertSeverity.WARNING,
@@ -36,7 +40,9 @@ def _make_alert(
 def test_alert_sinks_implement_alert_sink_protocol() -> None:
     client = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200)))
     logging_sink = LoggingAlertSink()
-    webhook_sink = WebhookAlertSink("https://hooks.example.com/alert", client=client)
+    webhook_sink = WebhookAlertSink(
+        "https://hooks.example.com/alert", client=client, url_validator=_allow_url
+    )
 
     assert isinstance(logging_sink, AlertSink)
     assert isinstance(webhook_sink, AlertSink)
@@ -118,7 +124,9 @@ def test_webhook_alert_sink_generic_payload() -> None:
         return httpx.Response(204)
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    sink = WebhookAlertSink("https://hooks.example.com/generic", client=client)
+    sink = WebhookAlertSink(
+        "https://hooks.example.com/generic", client=client, url_validator=_allow_url
+    )
     alert = _make_alert(severity=AlertSeverity.CRITICAL)
 
     sink.send(alert)
@@ -142,6 +150,7 @@ def test_webhook_alert_sink_slack_payload() -> None:
         "https://hooks.example.com/slack",
         client=client,
         payload_format="slack",
+        url_validator=_allow_url,
     )
     alert = _make_alert(severity=AlertSeverity.CRITICAL)
 
@@ -171,6 +180,7 @@ def test_webhook_alert_sink_discord_payload_caps_at_2000_chars() -> None:
         "https://hooks.example.com/discord",
         client=client,
         payload_format="discord",
+        url_validator=_allow_url,
     )
     long_message = "x" * 3000
     alert = _make_alert(severity=AlertSeverity.WARNING, message=long_message)
@@ -192,7 +202,9 @@ def test_webhook_alert_sink_raises_on_http_error(status_code: int) -> None:
     client = httpx.Client(
         transport=httpx.MockTransport(lambda req: httpx.Response(status_code, text="err"))
     )
-    sink = WebhookAlertSink("https://hooks.example.com/fail", client=client)
+    sink = WebhookAlertSink(
+        "https://hooks.example.com/fail", client=client, url_validator=_allow_url
+    )
 
     with pytest.raises(httpx.HTTPStatusError):
         sink.send(_make_alert())
