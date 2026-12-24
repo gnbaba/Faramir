@@ -63,6 +63,9 @@ tui = []
 browser = [
     "playwright>=1.49,<2.0",
 ]
+stealth = [
+    "curl-cffi>=0.15.0",
+]
 alerts = [
     "apprise>=1.9,<2.0",
 ]
@@ -73,6 +76,7 @@ dev = [
     "mypy>=1.11",
     "types-PyYAML>=6.0",
     "mcp>=2.0,<3.0",
+    "curl-cffi>=0.15.0",
 ]
 
 [project.scripts]
@@ -115,5 +119,7 @@ module = [
     "openpyxl.*",
     "apprise",
     "apprise.*",
+    "curl_cffi",
+    "curl_cffi.*",
 ]
 ignore_missing_imports = true

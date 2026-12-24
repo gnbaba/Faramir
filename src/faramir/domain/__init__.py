@@ -44,6 +44,7 @@ from faramir.domain.enums import (
     ConnectorTier,
     ConnectorType,
     ExpectedFieldType,
+    HttpProfile,
     PaginationMode,
     ParserEngine,
     QuarantineStatus,
@@ -115,8 +116,11 @@ from faramir.domain.models import (
     SourceConfig,
     ensure_utc,
     from_pg_bigint,
+    redact_proxy_url,
     to_pg_bigint,
     validate_http_url,
+    validate_proxy_url,
+    validate_storage_state_path,
 )
 from faramir.domain.schemas import (
     CORE_FIELD_ALIASES,
@@ -196,6 +200,7 @@ __all__ = [
     "GoldenFixtureSuite",
     "HealthAlert",
     "HttpCacheEntry",
+    "HttpProfile",
     "LLM_PROVIDER_PRESETS",
     "LlmProviderPreset",
     "LoadMoreSpec",
@@ -260,6 +265,7 @@ __all__ = [
     "parse_datetime_utc",
     "rank_llm_models",
     "record_strategy_drift",
+    "redact_proxy_url",
     "resolve_compile_columns",
     "resolve_core_field",
     "resolve_extraction_schema",
@@ -273,5 +279,7 @@ __all__ = [
     "validate_output_filename",
     "validate_prefixed_selector",
     "validate_preset_slug",
+    "validate_proxy_url",
     "validate_recipe_slug",
+    "validate_storage_state_path",
 ]

@@ -4,13 +4,13 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue
 
 from faramir.domain.cancellation import CancellationToken
-from faramir.domain.enums import AutoHealMode, ConnectorType, RunStatus
+from faramir.domain.enums import AutoHealMode, ConnectorType, HttpProfile, RunStatus
 from faramir.domain.schemas import ExtractionFieldSpec, ExtractionPreset
 
 _U64_MAX = (1 << 64) - 1
@@ -50,8 +50,61 @@ def from_pg_bigint(i64: int) -> int:
     return i64 + _U64_MOD if i64 < 0 else i64
 
 
+_ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+
+
+def validate_proxy_url(value: str | None) -> str | None:
+    """Validate an optional HTTP/HTTPS/SOCKS5 proxy URL with a non-empty host."""
+    if value is None:
+        return None
+    if not value or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("Proxy URL must not be empty or contain whitespace/control characters")
+    parsed = urlsplit(value)
+    if parsed.scheme.lower() not in _ALLOWED_PROXY_SCHEMES or not parsed.hostname:
+        raise ValueError(
+            "Proxy URL must use http://, https://, socks5://, or socks5h:// with a non-empty host"
+        )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Proxy URL has an invalid port: {exc}") from exc
+    return value
+
+
+def validate_storage_state_path(value: str | None) -> str | None:
+    """Validate an optional Playwright storage-state JSON file path."""
+    if value is None:
+        return None
+    if not value.strip():
+        raise ValueError("storage_state_path must not be empty")
+    if "\x00" in value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("storage_state_path must not contain null bytes or control characters")
+    return value
+
+
+def redact_proxy_url(proxy_url: str | None) -> str | None:
+    """Strip embedded proxy credentials (username:password@ -> ***@) for safe logging."""
+    if proxy_url is None:
+        return None
+    parsed = urlsplit(proxy_url)
+    if parsed.username is None and parsed.password is None:
+        return proxy_url
+    host = parsed.hostname or ""
+    host_part = f"[{host}]" if ":" in host else host
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    port_part = f":{port}" if port is not None else ""
+    return urlunsplit(
+        (parsed.scheme, f"***@{host_part}{port_part}", parsed.path, parsed.query, parsed.fragment)
+    )
+
+
 UtcDatetime = Annotated[datetime, AfterValidator(ensure_utc)]
 HttpUrlStr = Annotated[str, AfterValidator(validate_http_url)]
+ProxyUrlStr = Annotated[str | None, AfterValidator(validate_proxy_url)]
+StorageStatePathStr = Annotated[str | None, AfterValidator(validate_storage_state_path)]
 SlugStr = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")]
 ContentHashStr = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{64}$")]
 SimHashInt = Annotated[int, Field(ge=0, le=_U64_MAX)]
@@ -70,6 +123,9 @@ class SourceConfig(BaseModel):
     preset: ExtractionPreset = ExtractionPreset.MENTION
     fields: tuple[ExtractionFieldSpec, ...] = ()
     allow_browser_fallback: bool = False
+    http_profile: HttpProfile = HttpProfile.POLITE
+    proxy_url: ProxyUrlStr = None
+    storage_state_path: StorageStatePathStr = None
     detect_removals: bool = False
     removal_miss_threshold: int = Field(default=2, ge=1, le=20)
     change_ignore_fields: tuple[str, ...] = ()

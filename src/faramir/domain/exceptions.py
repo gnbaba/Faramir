@@ -12,10 +12,18 @@ class FaramirError(Exception):
 class PolicyBlockedError(FaramirError):
     """Raised when robots.txt or site policy prohibits scraping a URL."""
 
-    def __init__(self, url: str, reason: str, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        url: str,
+        reason: str,
+        status_code: int | None = None,
+        *,
+        block_reason: str | None = None,
+    ) -> None:
         self.url = url
         self.reason = reason
         self.status_code = status_code
+        self.block_reason = block_reason
         super().__init__(f"Policy blocked for {url}: {reason}")
 
 
@@ -39,11 +47,13 @@ class FetchError(FaramirError):
         *,
         status_code: int | None = None,
         retryable: bool = False,
+        block_reason: str | None = None,
     ) -> None:
         self.url = url
         self.reason = reason
         self.status_code = status_code
         self.retryable = retryable
+        self.block_reason = block_reason
         super().__init__(f"Fetch failed for {url}: {reason}")
 
 

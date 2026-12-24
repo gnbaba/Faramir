@@ -60,6 +60,11 @@ class AutoHealMode(StrEnum):
     FULL = "full"
 
 
+class HttpProfile(StrEnum):
+    POLITE = "polite"
+    BROWSER = "browser"
+
+
 class AlertSeverity(StrEnum):
     INFO = "info"
     WARNING = "warning"
