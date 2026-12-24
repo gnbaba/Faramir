@@ -22,6 +22,7 @@ from faramir.connectors.json_api.xhr_discovery import (
 from faramir.connectors.registry import ConnectorRegistry
 from faramir.connectors.static_html.detail_crawler import strip_fragment
 from faramir.connectors.static_html.detail_link_heuristics import find_candidate_detail_urls
+from faramir.connectors.static_html.embedded_state import discover_embedded_state_with_schema
 from faramir.connectors.static_html.parser import extract_detail_urls
 from faramir.connectors.static_html.schema_detector import detect_page_presets
 from faramir.domain.contracts import MAX_DOM_SNIPPET_BYTES, DataContract, VolumeBaseline
@@ -36,6 +37,7 @@ from faramir.domain.exceptions import (
     PolicyBlockedError,
 )
 from faramir.domain.html_cleaner import detect_js_rendered_shell, extract_llm_dom_snippet
+from faramir.domain.interstitial import classify_interstitial, format_interstitial_violation
 from faramir.domain.memory import format_playbook_for_llm, normalize_domain_key
 from faramir.domain.models import (
     CapturedJsonResponse,
@@ -52,6 +54,7 @@ from faramir.domain.schemas import (
     resolve_core_field,
     resolve_extraction_schema,
 )
+from faramir.domain.selector_hygiene import assess_selector_hygiene
 from faramir.domain.selectors import DetailPageSpec, SelectorConfig
 from faramir.ports.fetching import Fetcher, RobotsPolicy
 from faramir.ports.memory import SiteMemoryStore
@@ -79,14 +82,6 @@ _MAX_PREVIEW_ITEMS = 3
 _MAX_SLUG_LEN = 64
 _LISTING_DOM_SNIPPET_BYTES = 6_144
 _DETAIL_DOM_SNIPPET_BYTES = 10_240
-_GENERIC_DETAIL_LINK_SELECTORS = frozenset(
-    {
-        "css:a::attr(href)",
-        "css:a",
-        "xpath://a/@href",
-        "xpath://a",
-    }
-)
 _GENERIC_DETAIL_LINK_NOTE = (
     "Drafted detail_page.link_selector remained a generic anchor selector; "
     "customize or re-probe to target listing item links."
@@ -95,6 +90,50 @@ _MISSING_CUSTOM_URL_NOTE = (
     "Warning: custom preset has no 'url' or 'canonical_url' field; "
     "scraped items without a URL will be dropped during normalization."
 )
+
+
+def score_selector_config_hygiene(spec: SelectorConfig) -> tuple[float, tuple[str, ...]]:
+    """Compute aggregate fragility penalty and deduplicated reasons for a SelectorConfig."""
+    penalty = 0.0
+    reasons: list[str] = []
+
+    item_res = assess_selector_hygiene(spec.item_selector, role="item")
+    penalty += item_res.penalty
+    reasons.extend(item_res.reasons)
+
+    if spec.detail_page is not None:
+        detail_res = assess_selector_hygiene(spec.detail_page.link_selector, role="detail_link")
+        penalty += detail_res.penalty
+        reasons.extend(detail_res.reasons)
+
+    if spec.pagination.next_selector is not None:
+        page_res = assess_selector_hygiene(spec.pagination.next_selector, role="pagination")
+        penalty += page_res.penalty
+        reasons.extend(page_res.reasons)
+
+    for mapping in (spec.fields, spec.extra_fields):
+        for field_sel in mapping.values():
+            best_expr_penalty: float | None = None
+            best_expr_reasons: tuple[str, ...] = ()
+            for expr in field_sel.expr:
+                expr_res = assess_selector_hygiene(expr, role="field")
+                if best_expr_penalty is None or expr_res.penalty < best_expr_penalty:
+                    best_expr_penalty = expr_res.penalty
+                    best_expr_reasons = expr_res.reasons
+            if best_expr_penalty:
+                penalty += best_expr_penalty
+                reasons.extend(best_expr_reasons)
+
+    return round(penalty, 4), tuple(dict.fromkeys(reasons))
+
+
+def rank_selector_candidates(
+    candidates: Sequence[tuple[SelectorConfig, str]],
+) -> tuple[tuple[SelectorConfig, str], ...]:
+    """Order candidate selector drafts so cleaner, less fragile selectors rank first."""
+    indexed = list(enumerate(candidates))
+    indexed.sort(key=lambda pair: (score_selector_config_hygiene(pair[1][0])[0], pair[0]))
+    return tuple(candidate for _, candidate in indexed)
 
 
 def _with_custom_url_warning(preview: DiscoveryPreview) -> DiscoveryPreview:
@@ -417,6 +456,29 @@ class SourceDiscoveryService:
         cleaned_fields = tuple(fields)
 
         doc = self._fetcher.fetch(url)
+
+        # 0. Pre-discovery interstitial / soft-block check (HTTP 200 HTML block pages)
+        interstitial = classify_interstitial(
+            doc.body, content_type=doc.content_type, url=doc.url
+        )
+        if interstitial is not None:
+            return DiscoveryPreview(
+                source_id=resolved_id,
+                connector_type=ConnectorType.STATIC_HTML,
+                base_url=doc.url,
+                sample_mentions=(),
+                contract_passed=False,
+                contract_violations=(format_interstitial_violation(interstitial),),
+                custom_selector_yaml=None,
+                custom_selector_config=None,
+                needs_manual_selectors=True,
+                notes=(
+                    f"Blocked by {interstitial.kind.value}: {interstitial.summary} "
+                    "(not a selector failure)",
+                ),
+                preset=preset,
+                fields=cleaned_fields,
+            )
 
         # 1. Hacker News Algolia API
         doc_split = urlsplit(doc.url)
@@ -830,10 +892,10 @@ class SourceDiscoveryService:
         fields: tuple[ExtractionFieldSpec, ...],
     ) -> DiscoveryPreview:
         if candidate_spec.detail_page is not None:
-            raw_link_selector = candidate_spec.detail_page.link_selector.strip().lower()
-            prefix, sep, body = raw_link_selector.partition(":")
-            normalized_link_selector = f"{prefix}:{body.strip()}" if sep else raw_link_selector
-            if normalized_link_selector in _GENERIC_DETAIL_LINK_SELECTORS:
+            link_hygiene = assess_selector_hygiene(
+                candidate_spec.detail_page.link_selector, role="detail_link"
+            )
+            if "generic_detail_link_selector" in link_hygiene.reasons:
                 return DiscoveryPreview(
                     source_id=source_id,
                     connector_type=ConnectorType.STATIC_HTML,
@@ -987,6 +1049,47 @@ class SourceDiscoveryService:
         sample_detail_doc: RawDocument | None = None,
         is_js_shell: bool = False,
     ) -> DiscoveryPreview:
+        default_spec, _ = self._default_spec_loader(ConnectorType.STATIC_HTML, source_id)
+        if not crawl_details:
+            default_preview, default_count = self._evaluate(
+                connector_type=ConnectorType.STATIC_HTML,
+                source_id=source_id,
+                base_url=doc.url,
+                keywords=keywords,
+                target_doc=doc,
+                preset=preset,
+                fields=fields,
+            )
+            if default_count >= 1 and default_preview.contract_passed:
+                return default_preview
+
+            embedded_match = discover_embedded_state_with_schema(
+                doc.body,
+                source_id=source_id,
+                base_url=doc.url,
+                preset=preset,
+                fields=fields,
+            )
+            if embedded_match is not None:
+                emb_spec, emb_yaml, emb_kind, emb_preset, emb_fields = embedded_match
+                emb_preview, emb_count = self._evaluate(
+                    connector_type=ConnectorType.STATIC_HTML,
+                    source_id=source_id,
+                    base_url=doc.url,
+                    keywords=keywords,
+                    target_doc=doc,
+                    selector_override=emb_spec,
+                    custom_selector_yaml=emb_yaml,
+                    notes=(
+                        f"Extracted deterministically from embedded {emb_kind} state "
+                        "($0 LLM, CSS-drift immune)",
+                    ),
+                    preset=emb_preset,
+                    fields=emb_fields,
+                )
+                if emb_count >= 1 and emb_preview.contract_passed:
+                    return emb_preview
+
         if doc.rendered_by_browser:
             self._record_js_fact(doc.url, last_status=None)
         elif is_js_shell:
@@ -1005,19 +1108,6 @@ class SourceDiscoveryService:
             )
         else:
             js_shell_notes = ()
-        default_spec, _ = self._default_spec_loader(ConnectorType.STATIC_HTML, source_id)
-        if not crawl_details:
-            default_preview, default_count = self._evaluate(
-                connector_type=ConnectorType.STATIC_HTML,
-                source_id=source_id,
-                base_url=doc.url,
-                keywords=keywords,
-                target_doc=doc,
-                preset=preset,
-                fields=fields,
-            )
-            if default_count >= 1 and default_preview.contract_passed:
-                return default_preview
 
         if crawl_details and sample_detail_doc is None:
             return DiscoveryPreview(

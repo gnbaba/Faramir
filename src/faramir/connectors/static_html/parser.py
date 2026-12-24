@@ -1,18 +1,23 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from parsel import Selector
 
+from faramir.connectors.static_html.embedded_state import extract_embedded_state_payload
 from faramir.connectors.transforms import (
     apply_transform,
     as_optional_str,
     coerce_float,
+    extract_field_from_mapping,
+    extract_json_path,
     parse_datetime_utc,
     strip_html,
 )
@@ -334,6 +339,185 @@ def _extract_field(
     return extract_field_from_node(node, field_selector, base_url=base_url)
 
 
+def _extract_embedded_core_field(
+    item: Mapping[str, Any],
+    selector_config: SelectorConfig,
+    field_name: str,
+    *,
+    base_url: str,
+    aliases: tuple[str, ...] = (),
+) -> Any:
+    field_selector = selector_config.fields.get(field_name)
+    if field_selector is None:
+        for alias in aliases:
+            field_selector = selector_config.fields.get(alias)
+            if field_selector is not None:
+                break
+    if field_selector is None:
+        return None
+    return extract_field_from_mapping(item, field_selector, base_url=base_url)
+
+
+def _derive_embedded_external_id(
+    item: Mapping[str, Any],
+    *,
+    canonical_url: str | None,
+    used_url_fallback: bool,
+) -> str:
+    if canonical_url and not used_url_fallback:
+        return hashlib.sha256(canonical_url.encode("utf-8")).hexdigest()[:16]
+    canonical_json = json.dumps(item, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()[:16]
+
+
+def _coerce_embedded_extra_value(
+    raw_value: Any,
+    field_type: ExtractionFieldType | None,
+    *,
+    base_url: str | None = None,
+) -> str | int | float | bool | list[str] | None:
+    if raw_value is None:
+        return None
+    if field_type is not None:
+        return coerce_extracted_field(raw_value, field_type, base_url=base_url)
+    if isinstance(raw_value, (list, tuple)):
+        coerced_list = coerce_extracted_field(raw_value, ExtractionFieldType.LIST)
+        return coerced_list if isinstance(coerced_list, list) else None
+    return _coerce_undeclared_extra_value(raw_value, base_url=base_url)
+
+
+def _parse_embedded_state(
+    doc: RawDocument,
+    source: SourceConfig,
+    selector_config: SelectorConfig,
+) -> Sequence[RawMention]:
+    embedded_cfg = selector_config.embedded_state
+    if embedded_cfg is None or not doc.body.strip():
+        return ()
+    if selector_config.item_selector.partition(":")[0] != "json":
+        return ()
+    payload = extract_embedded_state_payload(doc.body, embedded_cfg)
+    if payload is None:
+        return ()
+    raw_items = extract_json_path(payload, selector_config.item_selector)
+    if isinstance(raw_items, Mapping):
+        item_list: list[Mapping[str, Any]] = [raw_items]
+    elif isinstance(raw_items, list):
+        item_list = [entry for entry in raw_items if isinstance(entry, Mapping)]
+    else:
+        return ()
+    if not item_list:
+        return ()
+
+    schema = resolve_extraction_schema(source)
+    field_types = {spec.name: spec.field_type for spec in schema.fields}
+    is_typed_schema = schema.preset != ExtractionPreset.MENTION
+    has_url_selector = (
+        "canonical_url" in selector_config.fields or "url" in selector_config.fields
+    )
+    has_id_selector = "external_id" in selector_config.fields
+    has_body_selector = "body" in selector_config.fields
+
+    mentions: list[RawMention] = []
+    for item in item_list:
+        raw_url = _extract_embedded_core_field(
+            item, selector_config, "canonical_url", base_url=doc.url, aliases=("url",)
+        )
+        canonical_url: str | None
+        if is_typed_schema:
+            coerced_url = coerce_extracted_field(
+                raw_url, ExtractionFieldType.URL, base_url=doc.url
+            )
+            canonical_url = coerced_url if isinstance(coerced_url, str) else None
+        else:
+            canonical_url = as_optional_str(raw_url)
+        used_url_fallback = False
+        if canonical_url is None and (
+            not has_url_selector
+            or len(item_list) == 1
+            or selector_config.detail_page is not None
+            or doc.crawl_stage == "detail"
+        ):
+            canonical_url = _fallback_detail_url(doc.url)
+            used_url_fallback = True
+
+        external_id = as_optional_str(
+            _extract_embedded_core_field(item, selector_config, "external_id", base_url=doc.url)
+        )
+        if external_id is None and not has_id_selector:
+            external_id = _derive_embedded_external_id(
+                item,
+                canonical_url=canonical_url,
+                used_url_fallback=used_url_fallback,
+            )
+
+        title = as_optional_str(
+            _extract_embedded_core_field(item, selector_config, "title", base_url=doc.url)
+        )
+        body = as_optional_str(
+            _extract_embedded_core_field(item, selector_config, "body", base_url=doc.url)
+        )
+        if body is None and not has_body_selector and title is not None:
+            body = title
+
+        raw_tags = _extract_embedded_core_field(item, selector_config, "tags", base_url=doc.url)
+        coerced_tags = coerce_extracted_field(raw_tags, ExtractionFieldType.LIST)
+        tags = tuple(coerced_tags) if isinstance(coerced_tags, list) else ()
+
+        extra_fields: dict[str, Any] = {}
+        for extra_name, extra_selector in selector_config.extra_fields.items():
+            if resolve_core_field(extra_name) is not None:
+                continue
+            raw_extra = extract_field_from_mapping(item, extra_selector, base_url=doc.url)
+            extra_fields[extra_name] = _coerce_embedded_extra_value(
+                raw_extra,
+                field_types.get(extra_name),
+                base_url=doc.url,
+            )
+
+        mentions.append(
+            RawMention(
+                source_id=source.source_id,
+                selector_version=selector_config.version,
+                fetched_at=doc.fetched_at,
+                external_id=external_id,
+                canonical_url=canonical_url,
+                thread_id=as_optional_str(
+                    _extract_embedded_core_field(
+                        item, selector_config, "thread_id", base_url=doc.url
+                    )
+                ),
+                author_handle=as_optional_str(
+                    _extract_embedded_core_field(
+                        item,
+                        selector_config,
+                        "author_handle",
+                        base_url=doc.url,
+                        aliases=("author",),
+                    )
+                ),
+                published_at=parse_datetime_utc(
+                    _extract_embedded_core_field(
+                        item,
+                        selector_config,
+                        "published_at",
+                        base_url=doc.url,
+                        aliases=("posted_at",),
+                    )
+                ),
+                title=title,
+                body=body,
+                rating=coerce_float(
+                    _extract_embedded_core_field(item, selector_config, "rating", base_url=doc.url)
+                ),
+                tags=tags,
+                schema_preset=schema.preset.value,
+                extra_fields=extra_fields,
+            )
+        )
+    return tuple(mentions)
+
+
 class StaticHtmlParser:
     """Declarative Tier 2 HTML parser powered by parsel CSS and XPath selectors."""
 
@@ -346,6 +530,8 @@ class StaticHtmlParser:
         """Parse static HTML into RawMention items without raising on bad markup."""
         if doc.not_modified or doc.crawl_stage == "listing_no_links":
             return ()
+        if selector_config.embedded_state is not None:
+            return _parse_embedded_state(doc, source, selector_config)
         root = _build_selector(doc.body)
         if root is None:
             return ()
