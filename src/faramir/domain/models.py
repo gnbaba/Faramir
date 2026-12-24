@@ -10,7 +10,7 @@ from uuid import UUID
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue
 
 from faramir.domain.cancellation import CancellationToken
-from faramir.domain.enums import ConnectorType, RunStatus
+from faramir.domain.enums import AutoHealMode, ConnectorType, RunStatus
 from faramir.domain.schemas import ExtractionFieldSpec, ExtractionPreset
 
 _U64_MAX = (1 << 64) - 1
@@ -75,6 +75,7 @@ class SourceConfig(BaseModel):
     change_ignore_fields: tuple[str, ...] = ()
     change_numeric_threshold_pct: float | None = Field(default=None, ge=0.0, le=10000.0)
     alert_on_changes: bool = False
+    auto_heal: AutoHealMode = AutoHealMode.OFF
     extra_params: dict[str, JsonValue] = Field(default_factory=dict)
 
 

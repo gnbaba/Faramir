@@ -71,6 +71,9 @@ class FailureReport(BaseModel):
     content_type: str | None = None
     dom_snippet: str | None = None
     error_summary: str | None = None
+    anchor_samples: tuple[str, ...] = ()
+    extracted_preview: tuple[str, ...] = ()
+    null_rates: dict[str, float] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _validate_snippet_size(self) -> FailureReport:

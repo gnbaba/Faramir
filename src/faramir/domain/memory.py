@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -11,6 +11,17 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from faramir.domain.healing import truncate_utf8
 
 MAX_SUPERSEDED_LESSONS = 5
+MAX_AUTO_HEAL_ATTEMPTS_PER_WINDOW = 2
+AUTO_HEAL_WINDOW_HOURS = 24
+_NON_CONSUMING_AUTO_HEAL_STATUSES = frozenset(
+    {
+        "skipped_interstitial",
+        "cancelled",
+        "skipped_deadline",
+        "skipped_byok_unconfigured",
+        "skipped_cooldown",
+    }
+)
 
 _DOMAIN_KEY_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
 _REASON_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_:-]{0,47}$")
@@ -142,6 +153,25 @@ class StrategyLesson(BaseModel):
         return sanitize_reason_code(value if isinstance(value, str) else None)
 
 
+class AutoHealAttemptRecord(BaseModel):
+    """Per-source rolling auto-heal attempt budget and failed-spec cooldown tracker."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    spec_hash: str | None = None
+    attempt_timestamps: tuple[datetime, ...] = ()
+    failed_spec_hash: str | None = None
+    last_attempt_at: datetime | None = None
+    last_status: str | None = None
+
+    @field_validator("spec_hash", "failed_spec_hash", "last_status", mode="before")
+    @classmethod
+    def _validate_attempt_tokens(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        return sanitize_memory_token(value if isinstance(value, str) else None)
+
+
 class SitePlaybook(BaseModel):
     """Per-domain scraping playbook combining deterministic facts and human Markdown notes."""
 
@@ -159,6 +189,7 @@ class SitePlaybook(BaseModel):
     strategy_health: Literal["healthy", "degraded"] = "healthy"
     consecutive_failures: int = Field(default=0, ge=0)
     superseded_lessons: tuple[StrategyLesson, ...] = ()
+    auto_heal_attempts: dict[str, AutoHealAttemptRecord] = Field(default_factory=dict)
     operator_notes: str = ""
 
     @field_validator(
@@ -330,6 +361,7 @@ def supersede_and_merge_verified(
         strategy_health="healthy",
         consecutive_failures=0,
         superseded_lessons=_dedupe_and_cap_lessons(updated_lessons),
+        auto_heal_attempts=dict(existing.auto_heal_attempts) if existing is not None else {},
         operator_notes=notes,
     )
 
@@ -386,7 +418,92 @@ def record_strategy_drift(
         strategy_health="degraded",
         consecutive_failures=failures,
         superseded_lessons=_dedupe_and_cap_lessons(lessons),
+        auto_heal_attempts=dict(existing.auto_heal_attempts) if existing is not None else {},
         operator_notes=existing.operator_notes if existing is not None else "",
+    )
+
+
+def _normalize_utc(ts: datetime) -> datetime:
+    if ts.tzinfo is None or ts.utcoffset() is None:
+        return ts.replace(tzinfo=UTC)
+    return ts.astimezone(UTC)
+
+
+def _recent_attempt_timestamps(
+    timestamps: Sequence[datetime],
+    *,
+    now: datetime,
+    window_hours: int = AUTO_HEAL_WINDOW_HOURS,
+) -> tuple[datetime, ...]:
+    cutoff = _normalize_utc(now) - timedelta(hours=window_hours)
+    return tuple(
+        norm for ts in timestamps if (norm := _normalize_utc(ts)) > cutoff
+    )
+
+
+def can_attempt_auto_heal(
+    record: AutoHealAttemptRecord | None,
+    *,
+    broken_spec_hash: str,
+    now: datetime,
+    max_attempts: int = MAX_AUTO_HEAL_ATTEMPTS_PER_WINDOW,
+    window_hours: int = AUTO_HEAL_WINDOW_HOURS,
+) -> tuple[bool, str]:
+    """Return (allowed, reason) enforcing rolling 24h cap and same-spec-hash cooldown."""
+    if record is None:
+        return True, "ok"
+    if record.spec_hash is not None and record.spec_hash != broken_spec_hash:
+        return True, "ok"
+
+    recent = _recent_attempt_timestamps(
+        record.attempt_timestamps,
+        now=now,
+        window_hours=window_hours,
+    )
+    if not recent:
+        return True, "ok"
+    if record.failed_spec_hash == broken_spec_hash:
+        return False, "same_spec_hash_cooldown"
+    if len(recent) >= max_attempts:
+        return False, "window_budget_exhausted"
+    return True, "ok"
+
+
+def update_auto_heal_attempt(
+    record: AutoHealAttemptRecord | None,
+    *,
+    broken_spec_hash: str,
+    outcome_status: str,
+    activated: bool,
+    now: datetime,
+    is_transient: bool = False,
+    window_hours: int = AUTO_HEAL_WINDOW_HOURS,
+) -> AutoHealAttemptRecord | None:
+    """Update per-source auto-heal cooldown state; never consume budget on interstitial/cancel."""
+    if outcome_status in _NON_CONSUMING_AUTO_HEAL_STATUSES:
+        return record
+    if activated:
+        return None
+
+    now_utc = _normalize_utc(now)
+    if record is not None and (record.spec_hash is None or record.spec_hash == broken_spec_hash):
+        prior_recent = _recent_attempt_timestamps(
+            record.attempt_timestamps,
+            now=now_utc,
+            window_hours=window_hours,
+        )
+        prior_failed_hash = record.failed_spec_hash
+    else:
+        prior_recent = ()
+        prior_failed_hash = None
+
+    failed_hash = prior_failed_hash if is_transient else broken_spec_hash
+    return AutoHealAttemptRecord(
+        spec_hash=broken_spec_hash,
+        attempt_timestamps=(*prior_recent, now_utc),
+        failed_spec_hash=failed_hash,
+        last_attempt_at=now_utc,
+        last_status=sanitize_memory_token(outcome_status),
     )
 
 

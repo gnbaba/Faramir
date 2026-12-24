@@ -40,6 +40,7 @@ from faramir.domain.contracts import (
 )
 from faramir.domain.enums import (
     AlertSeverity,
+    AutoHealMode,
     ConnectorTier,
     ConnectorType,
     ExpectedFieldType,
@@ -84,15 +85,20 @@ from faramir.domain.llm_catalog import (
     rank_llm_models,
 )
 from faramir.domain.memory import (
+    AUTO_HEAL_WINDOW_HOURS,
+    MAX_AUTO_HEAL_ATTEMPTS_PER_WINDOW,
     MAX_SUPERSEDED_LESSONS,
+    AutoHealAttemptRecord,
     SitePlaybook,
     StrategyLesson,
+    can_attempt_auto_heal,
     format_playbook_for_llm,
     normalize_domain_key,
     record_strategy_drift,
     sanitize_memory_token,
     sanitize_reason_code,
     supersede_and_merge_verified,
+    update_auto_heal_attempt,
 )
 from faramir.domain.models import (
     CapturedJsonResponse,
@@ -149,7 +155,10 @@ __all__ = [
     "CORE_FIELD_ALIASES",
     "DEFAULT_COMPILE_CORE_COLUMNS",
     "DEFAULT_IGNORE_FIELDS",
+    "AUTO_HEAL_WINDOW_HOURS",
     "AlertSeverity",
+    "AutoHealAttemptRecord",
+    "AutoHealMode",
     "BrowserUnavailableError",
     "CapturedJsonResponse",
     "ChangeEvent",
@@ -190,6 +199,7 @@ __all__ = [
     "LLM_PROVIDER_PRESETS",
     "LlmProviderPreset",
     "LoadMoreSpec",
+    "MAX_AUTO_HEAL_ATTEMPTS_PER_WINDOW",
     "MAX_CHANGE_VALUE_CHARS",
     "MAX_DOM_SNIPPET_BYTES",
     "MAX_RAW_PAYLOAD_BYTES",
@@ -231,6 +241,7 @@ __all__ = [
     "VolumeBaseline",
     "VolumeRule",
     "build_versioned_id",
+    "can_attempt_auto_heal",
     "classify_llm_model",
     "coerce_extracted_field",
     "compute_spec_hash",
@@ -257,6 +268,7 @@ __all__ = [
     "supersede_and_merge_verified",
     "to_pg_bigint",
     "truncate_utf8",
+    "update_auto_heal_attempt",
     "validate_http_url",
     "validate_output_filename",
     "validate_prefixed_selector",

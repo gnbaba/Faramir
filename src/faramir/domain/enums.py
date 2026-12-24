@@ -54,6 +54,12 @@ class SelectorOrigin(StrEnum):
     SELF_HEAL_LLM = "self_heal_llm"
 
 
+class AutoHealMode(StrEnum):
+    OFF = "off"
+    DETERMINISTIC = "deterministic"
+    FULL = "full"
+
+
 class AlertSeverity(StrEnum):
     INFO = "info"
     WARNING = "warning"
