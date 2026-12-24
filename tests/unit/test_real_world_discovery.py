@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import UUID
 
 import pytest
@@ -1727,3 +1728,538 @@ def test_r31_site_playbook_verified_selector_seed_fast_path() -> None:
     assert preview.custom_selector_config is not None
     assert preview.custom_selector_config.item_selector == "css:section.verified-product"
     assert [m.title for m in preview.sample_mentions] == ["Verified Alpha", "Verified Beta"]
+
+
+# --- Slice R3.2: Close All 5 Remaining Round-3 Extraction Gaps (Offline, $0 LLM) ---
+
+
+def test_r32_amazon_sidebar_filter_noise_and_practical_price_null_tolerance() -> None:
+    from faramir.domain.models import RawMention
+    from faramir.domain.schemas import PRESET_SCHEMAS
+
+    amz_url = "https://www.amazon.example/s?k=mechanical+keyboard"
+    sidebar_filters = "".join(
+        f'<li class="a-spacing-micro">'
+        f'  <a class="a-link-normal s-navigation-item" href="/s?k=keyboard&rh=f_{i}">'
+        f'    <input type="checkbox" id="chk-{i}"><label for="chk-{i}">Brand {i}</label>'
+        f"  </a>"
+        f"</li>"
+        for i in range(155)
+    )
+    priced_items = (
+        ("B0R32AMZ01", "Keychron K2 Pro Wireless Keyboard", "PHP 1,926.92"),
+        ("B0R32AMZ02", "NuPhy Air75 V2 Low Profile Keyboard", "PHP 6,450.00"),
+        ("B0R32AMZ03", "Epomaker TH80 Pro Hot Swap Keyboard", "PHP 4,199.50"),
+        ("B0R32AMZ04", "Logitech MX Mechanical Wireless", "PHP 8,995.00"),
+        ("B0R32AMZ05", "Royal Kludge RK61 60% Wireless", "PHP 2,350.25"),
+        ("B0R32AMZ06", "Akko 5075B Plus Gasket Mount", "PHP 3,890.00"),
+        ("B0R32AMZ07", "Aula F75 Tri-Mode Mechanical", "PHP 2,799.00"),
+    )
+    cards = [
+        f'<div data-component-type="s-search-result" data-asin="{asin}" class="s-result-item">'
+        f'  <h2><a class="a-link-normal" href="/dp/{asin}">'
+        f'    <span class="a-text-normal">{title}</span>'
+        f"  </a></h2>"
+        f'  <span class="a-price">'
+        f'    <span class="a-offscreen">{price}</span>'
+        f'    <span aria-hidden="true">{price}</span>'
+        f"  </span>"
+        f"</div>"
+        for asin, title, price in priced_items
+    ]
+    # 8th card has "See options" and no .a-price -> 1/8 = 12.5% null (<= 25% allowed)
+    cards.append(
+        '<div data-component-type="s-search-result" data-asin="B0R32AMZ08" class="s-result-item">'
+        '  <h2><a class="a-link-normal" href="/dp/B0R32AMZ08">'
+        '    <span class="a-text-normal">Wooting 60HE Analog Keyboard</span>'
+        "  </a></h2>"
+        '  <span class="a-color-secondary">See options</span>'
+        "</div>"
+    )
+    amz_html = (
+        "<!doctype html><html><body>"
+        f'<div id="search"><div class="s-left-rail"><ul>{sidebar_filters}</ul></div>'
+        f'<div class="s-main-slot">{"".join(cards)}</div></div>'
+        "</body></html>"
+    )
+
+    service, _ = _make_zero_llm_service({amz_url: _doc(amz_url, amz_html)})
+    preview = service.discover(amz_url, preset=ExtractionPreset.PRODUCT)
+
+    assert preview.contract_passed is True
+    assert preview.needs_manual_selectors is False
+    assert preview.custom_selector_yaml is not None
+    assert preview.custom_selector_config is not None
+    assert preview.custom_selector_config.item_selector == (
+        'css:div[data-component-type="s-search-result"]'
+    )
+
+    spec = parse_selector_yaml(preview.custom_selector_yaml)
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=amz_url,
+        preset=ExtractionPreset.PRODUCT,
+    )
+    parsed = StaticHtmlParser().parse(_doc(amz_url, amz_html), source, spec)
+    assert len(parsed) == 8
+    assert parsed[0].title == "Keychron K2 Pro Wireless Keyboard"
+    assert parsed[0].canonical_url == "https://www.amazon.example/dp/B0R32AMZ01"
+    assert parsed[0].extra_fields["price"] == pytest.approx(1926.92)
+    assert parsed[7].extra_fields.get("price") is None
+
+    # 50%-null price batch (2/4 missing) MUST still fail PRODUCT contract (0.50 > 0.25)
+    validator = DataContractValidator(clock=lambda: NOW)
+    _, default_contract = _default_spec_loader(ConnectorType.STATIC_HTML, "amz-half-null")
+    half_null_batch = [
+        RawMention(
+            source_id="amz-half-null",
+            selector_version="1.0.0",
+            fetched_at=NOW,
+            title=f"Keyboard {i}",
+            canonical_url=f"https://www.amazon.example/dp/B0000{i}",
+            extra_fields={"price": 99.0 if i < 2 else None},
+        )
+        for i in range(4)
+    ]
+    report = validator.validate(
+        half_null_batch,
+        default_contract,
+        VolumeBaseline(source_id="amz-half-null", window_days=7),
+        extraction_schema=PRESET_SCHEMAS[ExtractionPreset.PRODUCT],
+    )
+    assert report.passed is False
+    assert report.null_rates["price"] == pytest.approx(0.5)
+    assert any(
+        v.field_name == "price" and v.rule_name == "max_null_rate" for v in report.violations
+    )
+
+
+def test_r32_steam_300_sidebar_filters_and_first_six_free_stride_price_sampling() -> None:
+    steam_url = "https://store.steampowered.example/search/?filter=topsellers"
+    filter_rows = "".join(
+        f'<div class="tab_filter_control_row" data-param="tags" data-value="{i}">'
+        f'  <span class="tab_filter_control_checkbox"></span>'
+        f'  <span class="tab_filter_control_label">Tag {i}</span>'
+        f"</div>"
+        for i in range(310)
+    )
+    games = (
+        ("730", "Counter-Strike 2", "Free"),
+        ("570", "Dota 2", "Free"),
+        ("1172470", "Apex Legends", "Free"),
+        ("2357570", "Overwatch 2", "Free"),
+        ("2074920", "The First Descendant", "Free"),
+        ("2767030", "Marvel Rivals", "Free"),
+        ("1091500", "Cyberpunk 2077", "₱1,399.60"),
+        ("1245620", "Elden Ring", "₱2,399.95"),
+        ("1086940", "Baldur's Gate 3", "₱2,599.00"),
+        ("413150", "Stardew Valley", "₱419.95"),
+        ("1145360", "Hades", "₱765.00"),
+        ("367520", "Hollow Knight", "₱459.95"),
+    )
+    rows = "".join(
+        f'<a class="search_result_row" data-ds-appid="{appid}" href="/app/{appid}/">'
+        f'  <div class="responsive_search_name_combined">'
+        f'    <span class="title">{name}</span>'
+        f'    <div class="discount_final_price">{price}</div>'
+        f"  </div>"
+        f"</a>"
+        for appid, name, price in games
+    )
+    steam_html = (
+        "<!doctype html><html><head><title>Steam Search</title></head><body>"
+        f'<div class="rightcol"><div id="additional_search_options">{filter_rows}</div></div>'
+        f'<div class="leftcol"><div id="search_resultsRows">{rows}</div></div>'
+        "</body></html>"
+    )
+
+    service, _ = _make_zero_llm_service({steam_url: _doc(steam_url, steam_html)})
+    preview = service.discover(steam_url, preset=ExtractionPreset.PRODUCT)
+
+    assert preview.contract_passed is True
+    assert preview.needs_manual_selectors is False
+    assert preview.custom_selector_yaml is not None
+    assert preview.custom_selector_config is not None
+    assert preview.custom_selector_config.item_selector == "css:a.search_result_row"
+
+    spec = parse_selector_yaml(preview.custom_selector_yaml)
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=steam_url,
+        preset=ExtractionPreset.PRODUCT,
+    )
+    parsed = StaticHtmlParser().parse(_doc(steam_url, steam_html), source, spec)
+    assert len(parsed) == 12
+    assert [m.extra_fields["price"] for m in parsed[:6]] == pytest.approx([0.0] * 6)
+    assert parsed[6].extra_fields["price"] == pytest.approx(1399.6)
+    assert [m.extra_fields["price"] for m in parsed[6:]] == pytest.approx(
+        [1399.6, 2399.95, 2599.0, 419.95, 765.0, 459.95]
+    )
+
+
+def test_r32_keychron_collection_product_paths_crawl_details_and_inpage_fallback() -> None:
+    from faramir.connectors.static_html.detail_link_heuristics import find_candidate_detail_urls
+
+    listing_url = "https://www.keychron.example/collections/all-keyboards"
+    slugs = (
+        "keychron-k8-he-wireless",
+        "keychron-q1-max-qmk",
+        "keychron-v1-max-wireless",
+        "keychron-q6-max-full",
+        "keychron-k2-he-special",
+        "keychron-q3-he-tkl",
+    )
+    cards = "\n".join(
+        f'<div class="grid-product">'
+        f'  <a class="grid-product__link" href="/collections/all-keyboards/products/{slug}">'
+        f'    <div class="grid-product__title">{slug.replace("-", " ").title()}</div>'
+        f'    <span class="grid-product__price">$139.00</span>'
+        f"  </a>"
+        f"</div>"
+        for slug in slugs
+    )
+    # Realistic Shopify Impulse wrapper with drawer-page-content + announcement banner
+    listing_html = (
+        '<!doctype html><html><body class="template-collection has-cart-drawer">'
+        '<div id="PageContainer" class="page-container drawer-page-content">'
+        '<div class="announcement__text">'
+        '  <a href="/collections/holiday-sale-2026">Holiday Sale 2026 - Save 20%</a>'
+        "</div>"
+        "<main>"
+        '<div class="collection-tabs">'
+        '  <a href="/collections/wireless-keyboards">Wireless</a>'
+        '  <a href="/collections/low-profile-keyboards">Low Profile</a>'
+        '  <a href="/collections/custom-keyboards">Custom</a>'
+        "</div>"
+        f'<div class="collection-grid">{cards}</div>'
+        "</main></div></body></html>"
+    )
+    listing_doc = _doc(listing_url, listing_html)
+
+    candidates = find_candidate_detail_urls(listing_doc, max_candidates=10)
+    assert len(candidates) == 6
+    assert all("/collections/all-keyboards/products/keychron-" in u for u in candidates)
+    assert all("holiday-sale-2026" not in u for u in candidates)
+
+    detail_url = f"https://www.keychron.example/collections/all-keyboards/products/{slugs[0]}"
+    detail_ld = {
+        "@context": "https://schema.org",
+        "@type": "ProductGroup",
+        "name": "Keychron K8 HE Wireless Magnetic Switch Keyboard",
+        "hasVariant": [
+            {
+                "@type": "Product",
+                "sku": "K8H-A1",
+                "offers": {
+                    "@type": "Offer",
+                    "price": "139.00",
+                    "priceCurrency": "USD",
+                    "availability": "https://schema.org/InStock",
+                },
+            }
+        ],
+    }
+    detail_html = (
+        "<!doctype html><html><head>"
+        f'<script type="application/ld+json">{json.dumps(detail_ld)}</script>'
+        "</head><body><main><h1>Keychron K8 HE</h1></main></body></html>"
+    )
+    service, _ = _make_zero_llm_service(
+        {
+            listing_url: listing_doc,
+            detail_url: _doc(detail_url, detail_html),
+        }
+    )
+    preview = service.discover(
+        listing_url,
+        preset=ExtractionPreset.PRODUCT,
+        crawl_details=True,
+    )
+    assert preview.contract_passed is True
+    assert preview.needs_manual_selectors is False
+    assert preview.custom_selector_config is not None
+    assert preview.custom_selector_config.detail_page is not None
+    assert preview.custom_selector_config.embedded_state is not None
+    assert preview.sample_mentions[0].extra_fields["price"] == pytest.approx(139.0)
+
+    # If detail pages fail to fetch (404), crawl_details=True cleanly falls back to listing cards
+    fallback_service, _ = _make_zero_llm_service({listing_url: listing_doc})
+    fallback_preview = fallback_service.discover(
+        listing_url,
+        preset=ExtractionPreset.PRODUCT,
+        crawl_details=True,
+    )
+    assert fallback_preview.contract_passed is True
+    assert any(
+        "Detail crawl unavailable; extracted directly from listing cards ($0 LLM)" in note
+        for note in fallback_preview.notes
+    )
+    assert fallback_preview.sample_mentions[0].extra_fields["price"] == pytest.approx(139.0)
+
+
+def test_r32_ridge_hybrid_ssr_csr_fallback_requires_js_persistence_and_503_guard(
+    tmp_path: Path,
+) -> None:
+    from faramir.domain.cancellation import CancellationToken
+    from faramir.domain.selectors import LoadMoreSpec
+    from faramir.infrastructure.http import FallbackBrowserFetcher
+    from faramir.infrastructure.memory_store import FileSiteMemoryStore
+    from faramir.interfaces.bootstrap import (
+        build_source_config_from_preview,
+        persist_discovery_memory,
+    )
+
+    ridge_url = "https://ridge.com/collections/wallets"
+    # Large (>100 KB) static SSR shell with filter facets and 0 product cards
+    facet_blob = "".join(
+        f'<div class="facet-group"><label for="f-{i}">Filter Option {i} {"x" * 160}</label>'
+        f'<input type="checkbox" id="f-{i}"></div>'
+        for i in range(450)
+    )
+    static_html = (
+        f"<!doctype html><html><head><title>Ridge Wallets</title></head>"
+        f'<body><main><div id="filters">{facet_blob}</div>'
+        f'<div id="product-grid-root"></div></main></body></html>'
+    )
+    assert len(static_html.encode("utf-8")) > 100_000
+
+    ridge_products = (
+        ("carbon-fiber-3k", "Carbon Fiber 3K Wallet", "$125.00"),
+        ("matte-titanium", "Matte Titanium Wallet", "$105.00"),
+        ("burnt-titanium", "Burnt Titanium Wallet", "$115.00"),
+        ("gunmetal-aluminum", "Gunmetal Aluminum Wallet", "$95.00"),
+        ("forged-ember", "Forged Ember Wallet", "$150.00"),
+        ("matte-olive", "Matte Olive Wallet", "$95.00"),
+    )
+    rendered_cards = "".join(
+        f'<div class="tvg_react_product_card_-nKmNq_card">'
+        f'  <a class="tvg_react_product_card_-nKmNq_link" href="/products/{slug}">'
+        f'    <h3 class="tvg_react_product_card_-nKmNq_title">{title}</h3>'
+        f"  </a>"
+        f'  <span class="tvg_react_product_card_-nKmNq_price">{price}</span>'
+        f"</div>"
+        for slug, title, price in ridge_products
+    )
+    rendered_html = (
+        f"<!doctype html><html><head><title>Ridge Wallets</title></head>"
+        f'<body><main><div class="product-grid">{rendered_cards}</div></main></body></html>'
+    )
+    rendered_doc = RawDocument(
+        url=ridge_url,
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        body=rendered_html,
+        fetched_at=NOW,
+        rendered_by_browser=True,
+    )
+
+    class _StubBrowserRenderer:
+        def __init__(self, result: RawDocument | Exception) -> None:
+            self._result = result
+            self.calls: list[str] = []
+
+        def render(
+            self,
+            url: str,
+            *,
+            user_agent: str,
+            headers: Mapping[str, str] | None = None,
+            cancel_token: CancellationToken | None = None,
+            is_url_allowed: Callable[[str], bool] | None = None,
+            load_more: LoadMoreSpec | None = None,
+            capture_json_responses: bool = False,
+        ) -> RawDocument:
+            self.calls.append(url)
+            if isinstance(self._result, Exception):
+                raise self._result
+            return self._result
+
+    # 1. Static SSR shell fails -> retries Playwright -> passes with non-fragile selector
+    renderer = _StubBrowserRenderer(rendered_doc)
+    service = SourceDiscoveryService(
+        fetcher=_OfflineFetcher({ridge_url: _doc(ridge_url, static_html)}),
+        registry=build_default_registry(),
+        validator=DataContractValidator(clock=lambda: NOW),
+        default_spec_loader=_default_spec_loader,
+        selector_drafter=None,
+        browser_renderer=renderer,
+    )
+    preview = service.discover(
+        ridge_url,
+        preset=ExtractionPreset.PRODUCT,
+        allow_browser_fallback=True,
+    )
+    assert renderer.calls == [ridge_url]
+    assert preview.contract_passed is True
+    assert preview.rendered_by_browser is True
+    assert preview.custom_selector_yaml is not None
+    assert preview.custom_selector_config is not None
+    assert "-nKmNq" not in preview.custom_selector_config.item_selector
+    assert "tvg_react_product_card" in preview.custom_selector_config.item_selector
+    assert score_selector_config_hygiene(preview.custom_selector_config)[0] == 0.0
+    assert preview.sample_mentions[0].title == "Carbon Fiber 3K Wallet"
+    assert preview.sample_mentions[0].extra_fields["price"] == pytest.approx(125.0)
+
+    # 2. Saving persists requires_js=True into memory/ridge.com.md preserving operator notes
+    memory_dir = tmp_path / "memory"
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    ridge_mem_file = memory_dir / "ridge.com.md"
+    ridge_mem_file.write_text(
+        "---\ndomain: ridge.com\nrequires_js: false\n---\n\nOperator note: keep intact.\n",
+        encoding="utf-8",
+    )
+    source_cfg, _ = build_source_config_from_preview(
+        preview,
+        preset=ExtractionPreset.PRODUCT,
+        allow_browser_fallback=True,
+    )
+    assert source_cfg.allow_browser_fallback is True
+    saved_pb = persist_discovery_memory(preview, memory_dir=memory_dir)
+    assert saved_pb is not None
+    assert saved_pb.requires_js is True
+    store = FileSiteMemoryStore(memory_dir)
+    reloaded = store.load("ridge.com")
+    assert reloaded is not None
+    assert reloaded.requires_js is True
+    assert "Operator note: keep intact." in reloaded.operator_notes
+
+    # 3. Runtime parity: FallbackBrowserFetcher honors requires_js=True on the first run
+    class _AllowRobots:
+        def is_allowed(self, url: str, user_agent: str) -> bool:
+            return True
+
+        def crawl_delay(self, url: str, user_agent: str) -> float | None:
+            return None
+
+        def content_signals(self, url: str) -> Mapping[str, str]:
+            return {}
+
+        def sitemaps(self, url: str) -> tuple[str, ...]:
+            return ()
+
+    class _NoopRateLimiter:
+        def acquire(self, domain: str, min_interval_seconds: float | None = None) -> None:
+            return None
+
+    run_primary = _OfflineFetcher({ridge_url: _doc(ridge_url, static_html)})
+    run_renderer = _StubBrowserRenderer(rendered_doc)
+    run_fetcher = FallbackBrowserFetcher(
+        primary=run_primary,
+        browser_renderer=run_renderer,
+        robots_policy=_AllowRobots(),
+        rate_limiter=_NoopRateLimiter(),
+        memory_store=store,
+    )
+    run_doc = run_fetcher.fetch(ridge_url)
+    assert run_doc.rendered_by_browser is True
+    assert run_primary.requested_urls == []
+    assert run_renderer.calls == [ridge_url]
+
+    # 4. 503 guard: Playwright 503 error does NOT crash discover() or set rendered_by_browser
+    err_renderer = _StubBrowserRenderer(
+        FetchError(ridge_url, "HTTP 503 Service Unavailable", status_code=503)
+    )
+    err_service = SourceDiscoveryService(
+        fetcher=_OfflineFetcher({ridge_url: _doc(ridge_url, static_html)}),
+        registry=build_default_registry(),
+        validator=DataContractValidator(clock=lambda: NOW),
+        default_spec_loader=_default_spec_loader,
+        selector_drafter=None,
+        browser_renderer=err_renderer,
+    )
+    err_preview = err_service.discover(
+        ridge_url,
+        preset=ExtractionPreset.PRODUCT,
+        allow_browser_fallback=True,
+    )
+    assert err_renderer.calls == [ridge_url]
+    assert err_preview.contract_passed is False
+    assert err_preview.rendered_by_browser is False
+    assert any("Browser fallback retry failed" in note for note in err_preview.notes)
+
+
+def test_r32_palantir_lever_bare_title_ats_company_zero_browser_calls() -> None:
+    from faramir.domain.cancellation import CancellationToken
+    from faramir.domain.selectors import LoadMoreSpec
+
+    lever_url = "https://jobs.lever.co/palantir"
+    roles = (
+        ("id-1", "Forward Deployed Software Engineer", "New York, NY"),
+        ("id-2", "Software Engineer - Infrastructure", "Washington, DC"),
+        ("id-3", "Product Designer", "London, UK"),
+        ("id-4", "Information Security Engineer", "Palo Alto, CA"),
+        ("id-5", "AI Platform Engineer", "Denver, CO"),
+        ("id-6", "Site Reliability Engineer", "Seattle, WA"),
+    )
+    postings = "".join(
+        f'<div class="posting">'
+        f'  <a class="posting-title" href="https://jobs.lever.co/palantir/{jid}">'
+        f'    <h5 data-qa="posting-name">{title}</h5>'
+        f'    <div class="posting-categories">'
+        f'      <span class="sort-by-location location">{loc}</span>'
+        f"    </div>"
+        f"  </a>"
+        f"</div>"
+        for jid, title, loc in roles
+    )
+    lever_html = (
+        "<!doctype html><html><head>"
+        "<title>Palantir Technologies</title>"
+        "</head><body><main>"
+        f'<div class="postings-group">{postings}</div>'
+        "</main></body></html>"
+    )
+
+    class _MustNotCallBrowser:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def render(
+            self,
+            url: str,
+            *,
+            user_agent: str,
+            headers: Mapping[str, str] | None = None,
+            cancel_token: CancellationToken | None = None,
+            is_url_allowed: Callable[[str], bool] | None = None,
+            load_more: LoadMoreSpec | None = None,
+            capture_json_responses: bool = False,
+        ) -> RawDocument:
+            self.calls += 1
+            raise AssertionError("Browser should not be invoked for static Lever ATS page")
+
+    browser = _MustNotCallBrowser()
+    service = SourceDiscoveryService(
+        fetcher=_OfflineFetcher({lever_url: _doc(lever_url, lever_html)}),
+        registry=build_default_registry(),
+        validator=DataContractValidator(clock=lambda: NOW),
+        default_spec_loader=_default_spec_loader,
+        selector_drafter=None,
+        browser_renderer=browser,
+    )
+    preview = service.discover(
+        lever_url,
+        preset=ExtractionPreset.JOB,
+        allow_browser_fallback=True,
+    )
+
+    assert browser.calls == 0
+    assert preview.contract_passed is True
+    assert preview.rendered_by_browser is False
+    assert preview.needs_manual_selectors is False
+    assert preview.custom_selector_yaml is not None
+
+    spec = parse_selector_yaml(preview.custom_selector_yaml)
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=lever_url,
+        preset=ExtractionPreset.JOB,
+    )
+    parsed = StaticHtmlParser().parse(_doc(lever_url, lever_html), source, spec)
+    assert len(parsed) == 6
+    assert all(m.extra_fields["company"] == "Palantir Technologies" for m in parsed)
+    assert [m.title for m in parsed] == [title for _, title, _ in roles]
+    assert [m.extra_fields["location"] for m in parsed] == [loc for _, _, loc in roles]

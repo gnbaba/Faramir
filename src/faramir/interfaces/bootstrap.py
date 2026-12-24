@@ -793,7 +793,9 @@ def append_source_to_config(
     if source.preset != ExtractionPreset.MENTION:
         source_dict["preset"] = source.preset.value
     if source.fields:
-        source_dict["fields"] = [spec.model_dump(mode="json") for spec in source.fields]
+        source_dict["fields"] = [
+            spec.model_dump(mode="json", exclude_none=True) for spec in source.fields
+        ]
     if source.allow_browser_fallback:
         source_dict["allow_browser_fallback"] = True
     if source.http_profile != HttpProfile.POLITE:
@@ -1366,7 +1368,9 @@ def build_source_config_from_preview(
         else preview.custom_selector_yaml
     )
     effective_allow_browser = (
-        False if preview.connector_type == ConnectorType.JSON_API else allow_browser_fallback
+        False
+        if preview.connector_type == ConnectorType.JSON_API
+        else (allow_browser_fallback or preview.rendered_by_browser)
     )
     use_inferred = (
         (
@@ -1399,6 +1403,33 @@ def build_source_config_from_preview(
         ),
     )
     return source, selector_yaml
+
+
+def persist_discovery_memory(
+    preview: DiscoveryPreview,
+    *,
+    memory_dir: Path | None,
+) -> SitePlaybook | None:
+    """Persist requires_js=True into site memory when a saved source required browser rendering."""
+    if (
+        memory_dir is None
+        or not preview.contract_passed
+        or not preview.rendered_by_browser
+        or preview.connector_type == ConnectorType.JSON_API
+    ):
+        return None
+    domain = normalize_domain_key(preview.base_url)
+    if domain is None:
+        return None
+    try:
+        return FileSiteMemoryStore(memory_dir).record_facts(domain, requires_js=True)
+    except Exception as exc:
+        logger.warning(
+            "Failed to persist requires_js site memory for %s: %s",
+            domain,
+            type(exc).__name__,
+        )
+        return None
 
 
 _MCP_STARTER_CONFIG_YAML = (
@@ -1636,13 +1667,18 @@ def build_discovery_service(
             url_validator=url_validator,
             proxy_url=proxy_url,
         )
+        browser_renderer: BrowserRenderer | None = (
+            PlaywrightBrowserRenderer(
+                allow_private_hosts=allow_private_hosts,
+                proxy_url=proxy_url,
+            )
+            if allow_browser_fallback
+            else None
+        )
         fetcher: Fetcher = (
             FallbackBrowserFetcher(
                 primary=primary_fetcher,
-                browser_renderer=PlaywrightBrowserRenderer(
-                    allow_private_hosts=allow_private_hosts,
-                    proxy_url=proxy_url,
-                ),
+                browser_renderer=browser_renderer,
                 robots_policy=robots,
                 rate_limiter=rate_limiter,
                 user_agent=user_agent,
@@ -1650,7 +1686,7 @@ def build_discovery_service(
                 cancel_token=cancel_token,
                 capture_json_responses=True,
             )
-            if allow_browser_fallback
+            if browser_renderer is not None
             else primary_fetcher
         )
         registry = build_default_registry()
@@ -1742,6 +1778,8 @@ def build_discovery_service(
             url_validator=url_validator,
             direct_http_fetcher=direct_http_fetcher,
             user_agent=user_agent,
+            browser_renderer=browser_renderer,
+            cancel_token=cancel_token,
         )
         return DiscoveryContainer(
             service=service,

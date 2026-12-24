@@ -38,6 +38,7 @@ from faramir.interfaces.bootstrap import (
     append_source_to_config,
     build_discovery_service,
     build_source_config_from_preview,
+    persist_discovery_memory,
 )
 from faramir.interfaces.tui.llm_modal import (
     LlmListModelsFn,
@@ -600,6 +601,10 @@ class AddSourceModal(ModalScreen[bool]):
                 config_path=self._config_path,
                 source=source,
                 custom_selector_yaml=effective_selector_yaml,
+            )
+            persist_discovery_memory(
+                preview,
+                memory_dir=self._config_path.resolve().parent / "memory",
             )
             if save_slug is not None:
                 save_preset_template(

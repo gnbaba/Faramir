@@ -99,6 +99,7 @@ from faramir.interfaces.bootstrap import (
     ensure_migrations_applied,
     format_selector_version,
     is_sqlite_url,
+    persist_discovery_memory,
     resolve_default_fixtures_dir,
     resolve_default_migrations_dir,
     resolve_source_contract,
@@ -783,6 +784,10 @@ def add(
             config_path=resolved_config,
             source=new_source,
             custom_selector_yaml=effective_selector_yaml,
+        )
+        persist_discovery_memory(
+            preview,
+            memory_dir=resolved_config.resolve().parent / "memory",
         )
         saved_preset_path: Path | None = None
         if template_to_save is not None:
