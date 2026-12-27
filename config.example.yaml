@@ -1,13 +1,19 @@
-# Faramir example configuration
+# Faramir example configuration (v0.5.0)
 # Copy to config.yaml. Defaults to local SQLite (faramir.db); set DATABASE_URL
 # to a postgresql:// DSN to run against PostgreSQL 16 in production.
 
 database_url: "${DATABASE_URL:-sqlite:///faramir.db}"
 schedule_interval_minutes: 360
 
-# Optional webhook alerting (supported formats: generic, slack, discord)
+# Optional alerting: generic/slack/discord webhook and/or Apprise targets (faramir-cli[alerts])
 # alert_webhook_url: "${ALERT_WEBHOOK_URL}"
 # alert_webhook_format: "generic"
+# alert_apprise_urls:
+#   - "${APPRISE_TELEGRAM_URL}"
+#   - "${APPRISE_DISCORD_URL}"
+
+# Emit one consolidated INFO summary alert after each scheduler cycle
+cycle_digest: false
 
 user_agent: "FaramirBot/0.1 (+https://example.org/faramir)"
 default_rate_limit_seconds: 1.0
@@ -36,7 +42,7 @@ tag_rules:
       - "switched to"
       - "migration"
 
-# Configured public ingestion sources (all 4 launch connectors)
+# Configured public ingestion sources (all 4 default launch connectors; see json_api example below)
 sources:
   - source_id: discourse-community
     connector_type: discourse
@@ -67,6 +73,35 @@ sources:
   - source_id: product-directory
     connector_type: static_html
     base_url: "https://reviews.example.com/directory"
+    preset: product
+    http_profile: browser
+    allow_browser_fallback: false
+    auto_heal: deterministic
     keywords:
       - "reliability"
     require_keyword_match: false
+    # Declarative change-alert noise filters (OR across rules, AND within a rule)
+    alert_rules:
+      - name: price-drop-10pct
+        event_types:
+          - changed
+        watch_fields:
+          - price
+        direction: decrease
+        min_delta_pct: 10.0
+    # Optional post-run automation (runs only on SUCCEEDED non-304 scrapes)
+    # post_run_recipes:
+    #   - price-drops
+    # post_run_webhooks:
+    #   - "https://hooks.example.com/faramir-delta"
+
+  # Optional Tier 1 public JSON API source (e.g., Shopify /products.json or XHR-promoted API):
+  # - source_id: catalog-json-api
+  #   connector_type: json_api
+  #   base_url: "https://shop.example.com/collections/all/products.json"
+  #   preset: product
+  #   auto_heal: deterministic
+  #   post_run_recipes:
+  #     - price-drops
+  #   post_run_webhooks:
+  #     - "https://hooks.example.com/faramir-delta"
