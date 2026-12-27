@@ -2850,3 +2850,117 @@ def test_r5_single_company_ats_company_selector_survives_title_variation() -> No
         parsed = StaticHtmlParser().parse(_doc(url, variant_html), source, spec)
         assert len(parsed) == 4
         assert all(m.extra_fields["company"] == "Acme Labs" for m in parsed)
+
+
+def test_v050_deals_page_rejects_generic_cta_link_and_extracts_real_titles_zero_llm() -> None:
+    """Deals cards with generic 'Product details' links must select real titles at $0 LLM."""
+    url = "https://deals.example.com/events/winter-sale"
+    cards = "".join(
+        '<div class="deal-card">'
+        f'  <a class="deal-cta" href="/dp/B000{i}">Product details</a>'
+        f'  <span class="deal-title">Keyboard Model {i}</span>'
+        f'  <span class="deal-price">${69 + i * 10}.99</span>'
+        "</div>"
+        for i in range(1, 7)
+    )
+    html = (
+        "<!doctype html><html><head><title>Winter Sale</title></head>"
+        f"<body><main><div class='deals-grid'>{cards}</div></main></body></html>"
+    )
+    service, _ = _make_zero_llm_service({url: _doc(url, html)})
+    preview = service.discover(url, preset=ExtractionPreset.PRODUCT)
+
+    assert preview.contract_passed is True
+    assert preview.custom_selector_yaml is not None
+    assert preview.custom_selector_config is not None
+
+    spec = parse_selector_yaml(preview.custom_selector_yaml)
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=url,
+        preset=ExtractionPreset.PRODUCT,
+    )
+    parsed = StaticHtmlParser().parse(_doc(url, html), source, spec)
+    assert len(parsed) == 6
+    assert [m.title for m in parsed] == [f"Keyboard Model {i}" for i in range(1, 7)]
+    assert all(m.title != "Product details" for m in parsed)
+    assert [m.extra_fields["price"] for m in parsed] == pytest.approx(
+        [79.99, 89.99, 99.99, 109.99, 119.99, 129.99]
+    )
+
+    # Also verify fallback to img::attr(alt) when CTA link is the only text inside each card
+    alt_url = "https://deals.example.com/events/image-deals"
+    alt_cards = "".join(
+        '<div class="deal-tile">'
+        f'  <a class="deal-btn" href="/dp/M00{i}">Shop now!</a>'
+        f'  <img src="/img/m{i}.jpg" alt="Wireless Mouse Model {i}" />'
+        f'  <span class="deal-price">${39 + i * 5}.99</span>'
+        "</div>"
+        for i in range(1, 7)
+    )
+    alt_html = (
+        "<!doctype html><html><head><title>Image Deals</title></head>"
+        f"<body><main>{alt_cards}</main></body></html>"
+    )
+    alt_service, _ = _make_zero_llm_service({alt_url: _doc(alt_url, alt_html)})
+    alt_preview = alt_service.discover(alt_url, preset=ExtractionPreset.PRODUCT)
+    assert alt_preview.contract_passed is True
+    assert alt_preview.custom_selector_yaml is not None
+    alt_spec = parse_selector_yaml(alt_preview.custom_selector_yaml)
+    alt_source = SourceConfig(
+        source_id=alt_preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=alt_url,
+        preset=ExtractionPreset.PRODUCT,
+    )
+    alt_parsed = StaticHtmlParser().parse(_doc(alt_url, alt_html), alt_source, alt_spec)
+    assert len(alt_parsed) == 6
+    assert [m.title for m in alt_parsed] == [f"Wireless Mouse Model {i}" for i in range(1, 7)]
+
+
+def test_v050_anti_title_collapse_gate_fails_closed_on_repeated_cta_titles() -> None:
+    """Payloads where >=75% of >=4 items share one identical title MUST fail discovery."""
+    # 1. Direct evaluation through discover() on a 5-item RSS payload with collapsed titles
+    rss_url = "https://deals.example.com/feed.xml"
+    rss_items = "".join(
+        "<item>"
+        f"<guid>deal-{i}</guid>"
+        "<title>Product details</title>"
+        f"<link>https://deals.example.com/dp/B00{i}</link>"
+        f"<description>Flash deal offer number {i} with steep discount.</description>"
+        "<pubDate>Thu, 24 Dec 2026 12:00:00 GMT</pubDate>"
+        "</item>"
+        for i in range(1, 6)
+    )
+    rss_body = f'<?xml version="1.0"?><rss version="2.0"><channel>{rss_items}</channel></rss>'
+    rss_doc = RawDocument(
+        url=rss_url,
+        status_code=200,
+        content_type="application/rss+xml",
+        body=rss_body,
+        fetched_at=NOW,
+    )
+    service, _ = _make_zero_llm_service({rss_url: rss_doc})
+    preview = service.discover(rss_url)
+    assert preview.contract_passed is False
+    assert any(
+        "Title collapse: 5/5 items share identical title 'Product details'" in v
+        for v in preview.contract_violations
+    )
+
+    # 2. HTML deals page containing ONLY generic CTA text (no distinct title or alt) fails closed
+    cta_only_url = "https://deals.example.com/events/cta-only"
+    cta_cards = "".join(
+        '<div class="deal-card">'
+        f'  <a href="/dp/C00{i}">Product details...</a>'
+        f'  <span class="deal-price">${49 + i * 10}.00</span>'
+        "</div>"
+        for i in range(1, 6)
+    )
+    cta_html = f"<!doctype html><html><body><main>{cta_cards}</main></body></html>"
+    cta_service, _ = _make_zero_llm_service({cta_only_url: _doc(cta_only_url, cta_html)})
+    cta_preview = cta_service.discover(cta_only_url, preset=ExtractionPreset.PRODUCT)
+    assert cta_preview.contract_passed is False
+    assert cta_preview.needs_manual_selectors is True
+

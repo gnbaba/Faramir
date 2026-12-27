@@ -1224,6 +1224,29 @@ class SourceDiscoveryService:
                 contract_passed = False
                 violations.append(collapse_msg)
                 all_notes.append(collapse_msg)
+        if len(parsed) >= 4:
+            title_counts: dict[str, int] = {}
+            title_samples: dict[str, str] = {}
+            for m in parsed:
+                if isinstance(m.title, str):
+                    cleaned_title = " ".join(m.title.split()).strip()
+                    if cleaned_title:
+                        norm_key = cleaned_title.lower()
+                        title_counts[norm_key] = title_counts.get(norm_key, 0) + 1
+                        title_samples.setdefault(norm_key, cleaned_title)
+            if title_counts:
+                top_key, top_count = max(title_counts.items(), key=lambda kv: kv[1])
+                if top_count * 4 >= len(parsed) * 3:
+                    sample_title = title_samples[top_key]
+                    if len(sample_title) > 80:
+                        sample_title = f"{sample_title[:77].rstrip()}..."
+                    title_collapse_msg = (
+                        f"Title collapse: {top_count}/{len(parsed)} items share "
+                        f"identical title '{sample_title}'"
+                    )
+                    contract_passed = False
+                    violations.append(title_collapse_msg)
+                    all_notes.append(title_collapse_msg)
         sample_mentions = (
             parsed if max_sample_items is None else parsed[: max(0, max_sample_items)]
         )

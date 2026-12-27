@@ -241,19 +241,30 @@ _GENERIC_LINK_CTA_TEXTS: frozenset[str] = frozenset(
         "apply",
         "apply now",
         "details",
+        "product detail",
+        "product details",
+        "view product",
+        "see details",
         "view details",
-        "read more",
+        "shop now",
+        "buy now",
+        "see deal",
+        "view deal",
+        "shop deal",
         "learn more",
+        "read more",
         "more",
         "see more",
-        "see details",
         "view job",
-        "view product",
-        "buy now",
-        "shop now",
+        "add to cart",
+        "quick view",
+        "quick add",
+        "select options",
+        "see options",
         "click here",
     }
 )
+_CTA_TRAILING_PUNCT_RE = re.compile(r"[\s.!?,:;>›»→…]+$")
 _SALARY_CURRENCY_ALT = "|".join(re.escape(sym) for sym in CURRENCY_SYMBOLS)
 _SALARY_ISO_ALT = "|".join(sorted(ISO_4217_CURRENCY_CODES, key=len, reverse=True))
 _SALARY_INDICATOR_RE = re.compile(
@@ -1083,7 +1094,7 @@ def _pick_best_link_selector(
     anchor_prefixes: set[tuple[str, str]],
 ) -> tuple[str | None, str | None]:
     """Return (link_css, title_attr_or_text_expr) for the primary content link inside items."""
-    candidates: dict[str, list[tuple[str, str, str, bool]]] = defaultdict(list)
+    candidates: dict[str, list[tuple[str, str, str, str, bool]]] = defaultdict(list)
     for item in sample_nodes:
         seen_in_item: set[str] = set()
         for link in item.css("a[href]"):
@@ -1102,7 +1113,8 @@ def _pick_best_link_selector(
             text = _node_direct_text(link)
             direct_only = _collapse_ws(" ".join(link.xpath("./text()").getall()))
             title_attr = _collapse_ws(link.attrib.get("title") or "")
-            candidates[rel_css].append((resolved, text, title_attr, bool(direct_only)))
+            aria_label = _collapse_ws(link.attrib.get("aria-label") or "")
+            candidates[rel_css].append((resolved, text, title_attr, aria_label, bool(direct_only)))
 
     if not candidates:
         return None, None
@@ -1118,30 +1130,61 @@ def _pick_best_link_selector(
             continue
         coverage = len(rows) / sample_len
         urls = [r[0] for r in rows]
+        texts = [r[1] for r in rows]
+        title_attrs = [r[2] for r in rows if r[2]]
+        aria_labels = [r[3] for r in rows if r[3]]
         unique_ratio = len(set(urls)) / max(1, len(urls))
-        avg_text = sum(len(r[1]) for r in rows) / len(rows)
+        has_clean_text = not _is_generic_or_collapsed_titles(texts)
+        has_clean_title_attr = (
+            len(title_attrs) * 2 >= len(rows)
+            and not _is_generic_or_collapsed_titles(title_attrs)
+        )
+        has_clean_aria_label = (
+            len(aria_labels) * 2 >= len(rows)
+            and not _is_generic_or_collapsed_titles(aria_labels)
+        )
+        avg_text = (sum(len(t) for t in texts) / len(texts)) if has_clean_text else 0.0
         has_heading = any(rel_css.startswith(f"{h} ") for h in _HEADING_TAGS)
         anchor_boost = _anchor_url_overlap(urls, anchor_urls, anchor_prefixes)
+        clean_title_bonus = (
+            0.5 if (has_clean_text or has_clean_title_attr or has_clean_aria_label) else 0.0
+        )
 
         score = (
             coverage * 3.0
             + unique_ratio * 2.0
             + (1.2 if has_heading else 0.0)
             + min(avg_text, 60.0) * 0.02
+            + clean_title_bonus
             + anchor_boost * 3.0
         )
         if score > best_score:
             best_score = score
             best_css = rel_css
-            # Prefer ::attr(title) if majority carry a longer descriptive title attribute
-            title_attr_hits = sum(1 for _, txt, tattr, _ in rows if len(tattr) > len(txt))
-            direct_hits = sum(1 for _, _, _, has_direct in rows if has_direct)
-            if title_attr_hits * 2 >= len(rows):
-                best_title_expr = f"css:{rel_css}::attr(title)"
-            elif direct_hits * 2 >= len(rows):
-                best_title_expr = f"css:{rel_css}::text"
+            # Prefer non-generic ::attr(title) / ::attr(aria-label) over generic/shorter text
+            title_attr_hits = sum(1 for _, txt, tattr, _, _ in rows if len(tattr) > len(txt))
+            direct_hits = sum(1 for _, _, _, _, has_direct in rows if has_direct)
+            title_attr_expr = f"css:{rel_css}::attr(title)"
+            aria_label_expr = f"css:{rel_css}::attr(aria-label)"
+            if (
+                has_clean_title_attr
+                and (not has_clean_text or title_attr_hits * 2 >= len(rows))
+                and _is_valid_field_selector(title_attr_expr)
+            ):
+                best_title_expr = title_attr_expr
+            elif (
+                has_clean_aria_label
+                and not has_clean_text
+                and _is_valid_field_selector(aria_label_expr)
+            ):
+                best_title_expr = aria_label_expr
+            elif has_clean_text:
+                if direct_hits * 2 >= len(rows):
+                    best_title_expr = f"css:{rel_css}::text"
+                else:
+                    best_title_expr = f"css:{rel_css} ::text"
             else:
-                best_title_expr = f"css:{rel_css} ::text"
+                best_title_expr = None
 
     return best_css, best_title_expr
 
@@ -1214,17 +1257,83 @@ def _hint_score(rel_css: str, hint_blobs: Sequence[str], hints: Sequence[str]) -
     return 1.5 if any(h in combined for h in hints) else 0.0
 
 
+def _normalize_cta_text(text: str) -> str:
+    return _CTA_TRAILING_PUNCT_RE.sub("", _collapse_ws(text).lower()).strip()
+
+
+def _is_generic_cta_text(text: str) -> bool:
+    normalized = _normalize_cta_text(text)
+    return not normalized or normalized in _GENERIC_LINK_CTA_TEXTS
+
+
+def _is_generic_or_collapsed_titles(texts: Sequence[str]) -> bool:
+    non_empty = [_collapse_ws(t) for t in texts if _collapse_ws(t)]
+    if not non_empty:
+        return True
+    generic_hits = sum(1 for t in non_empty if _is_generic_cta_text(t))
+    if generic_hits * 2 >= len(non_empty):
+        return True
+    if len(non_empty) >= 3:
+        unique_norm = {_collapse_ws(t).lower() for t in non_empty}
+        if len(unique_norm) == 1:
+            return True
+    return False
+
+
 def _is_non_trivial_link_title(texts: Sequence[str]) -> bool:
-    if not texts:
+    if not texts or _is_generic_or_collapsed_titles(texts):
         return False
     valid = sum(
         1
         for txt in texts
         if len(txt) >= 4
-        and txt.lower() not in _GENERIC_LINK_CTA_TEXTS
+        and not _is_generic_cta_text(txt)
         and not (_CURRENCY_RE.search(txt) and len(txt) < 20)
     )
     return valid * 2 >= len(texts)
+
+
+def _pick_attr_title_fallback(
+    sample_nodes: Sequence[Selector],
+    *,
+    link_css: str | None,
+    sample_len: int,
+) -> str | None:
+    """Fall back to descriptive a[title], a[aria-label], or img[alt] when text nodes are CTAs."""
+    if not sample_nodes or sample_len <= 0:
+        return None
+    candidates: list[str] = []
+    if link_css is not None:
+        candidates.append(f"css:{link_css}::attr(title)")
+        candidates.append(f"css:{link_css}::attr(aria-label)")
+    candidates.extend(
+        (
+            "css:a::attr(title)",
+            "css:a::attr(aria-label)",
+            "css:img::attr(alt)",
+        )
+    )
+    for expr in dict.fromkeys(candidates):
+        if not _is_valid_field_selector(expr):
+            continue
+        css_query = expr[4:]
+        values: list[str] = []
+        for item in sample_nodes:
+            raw_vals = item.css(css_query).getall()
+            first = next((_collapse_ws(v) for v in raw_vals if _collapse_ws(v)), None)
+            if first is not None:
+                values.append(first)
+        if len(values) / sample_len < 0.5:
+            continue
+        if all(_CURRENCY_RE.search(t) and len(t) < 20 for t in values):
+            continue
+        avg_len = sum(len(t) for t in values) / len(values)
+        if avg_len < 3 or avg_len > 220:
+            continue
+        if _is_generic_or_collapsed_titles(values):
+            continue
+        return expr
+    return None
 
 
 def _is_heading_css(rel_css: str) -> bool:
@@ -1243,6 +1352,7 @@ def _pick_title_selector(
     link_title_expr: str | None,
     sample_len: int,
     anchor_titles: Sequence[str],
+    sample_nodes: Sequence[Selector] = (),
 ) -> FieldSelector | None:
     best_expr: str | None = None
     best_score = -1.0
@@ -1258,6 +1368,8 @@ def _pick_title_selector(
             continue
         texts = [r[0] for r in rows]
         if all(_CURRENCY_RE.search(t) and len(t) < 20 for t in texts):
+            continue
+        if _is_generic_or_collapsed_titles(texts):
             continue
         avg_len = sum(len(t) for t in texts) / len(texts)
         if avg_len < 3 or avg_len > 220:
@@ -1310,6 +1422,14 @@ def _pick_title_selector(
         exprs.append(best_expr)
     if link_title_expr is not None and link_title_expr not in exprs:
         exprs.append(link_title_expr)
+    if not exprs and sample_nodes:
+        attr_fallback = _pick_attr_title_fallback(
+            sample_nodes,
+            link_css=link_css,
+            sample_len=sample_len,
+        )
+        if attr_fallback is not None:
+            exprs.append(attr_fallback)
     if not exprs:
         return None
     return FieldSelector(expr=tuple(exprs[:2]), transform="strip")
@@ -2008,8 +2128,17 @@ def _child_matches_structural_card(
     if not has_title:
         for text_node in child_sel.css("a, p, span, strong"):
             txt = _collapse_ws(" ".join(text_node.xpath("./text()").getall()))
-            if len(txt) >= 4 and txt.lower() not in _GENERIC_LINK_CTA_TEXTS:
+            if len(txt) >= 4 and not _is_generic_cta_text(txt):
                 has_title = True
+                break
+    if not has_title:
+        for attr_q in ("a::attr(title)", "a::attr(aria-label)", "img::attr(alt)"):
+            for val in child_sel.css(attr_q).getall():
+                cleaned_val = _collapse_ws(val)
+                if len(cleaned_val) >= 4 and not _is_generic_cta_text(cleaned_val):
+                    has_title = True
+                    break
+            if has_title:
                 break
     if not has_title:
         return None
@@ -2334,6 +2463,7 @@ def _build_dom_candidate(
         link_title_expr=link_title_expr,
         sample_len=sample_len,
         anchor_titles=anchor_titles,
+        sample_nodes=sample_nodes,
     )
     sample_title_texts: list[str] = []
     if title_sel is not None:
