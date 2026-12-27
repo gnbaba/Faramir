@@ -601,7 +601,7 @@ def build_initial_config_yaml(
 
 
 def write_config_safely(yaml_text: str, destination: Path, *, force: bool = False) -> Path:
-    """Validate starter YAML via a temporary directory before writing destination."""
+    """Validate starter YAML via a temporary directory before atomically writing destination."""
     if destination.exists() and not force:
         raise FileExistsError(f"Config file already exists: {destination}")
 
@@ -613,8 +613,7 @@ def write_config_safely(yaml_text: str, destination: Path, *, force: bool = Fals
             environ={"DATABASE_URL": "postgresql://faramir:faramir@localhost:5432/faramir"},
         )
 
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(yaml_text, encoding="utf-8")
+    _atomic_write_text(destination, yaml_text)
     return destination
 
 
@@ -626,13 +625,22 @@ _SOURCES_EMPTY_RE = re.compile(r"^sources:[ \t]*\[\][ \t]*(?:#.*)?$")
 
 def _atomic_write_text(target: Path, content: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.parent / f".{target.name}.tmp"
+    tmp_path: Path | None = None
     try:
-        with tmp_path.open("w", encoding="utf-8") as handle:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
             handle.write(content)
+            handle.flush()
         os.replace(tmp_path, target)
     except Exception:
-        if tmp_path.exists():
+        if tmp_path is not None and tmp_path.exists():
             with contextlib.suppress(OSError):
                 tmp_path.unlink()
         raise
@@ -753,27 +761,11 @@ def _splice_source_block(raw_text: str, dumped_block: str) -> str:
     return f"{prefix}{separator}sources:\n{indented_block}"
 
 
-def append_source_to_config(
-    *,
-    config_path: Path,
+def _source_config_to_yaml_dict(
     source: SourceConfig,
+    *,
     custom_selector_yaml: str | None = None,
-) -> Path:
-    """Append source to config_path preserving comments, validated and written atomically."""
-    raw_text = config_path.read_text(encoding="utf-8")
-    raw = yaml.safe_load(raw_text)
-    if not isinstance(raw, dict):
-        raise ValueError(f"App config YAML must be a mapping: {config_path}")
-
-    existing_sources = raw.get("sources")
-    if isinstance(existing_sources, list):
-        for entry in existing_sources:
-            if isinstance(entry, dict) and entry.get("source_id") == source.source_id:
-                raise ValueError(f"Duplicate source_id in app config: {source.source_id}")
-
-    if custom_selector_yaml is not None:
-        parse_selector_yaml(custom_selector_yaml)
-
+) -> dict[str, Any]:
     effective_selector_path = (
         source.selector_path
         if source.selector_path is not None
@@ -808,8 +800,45 @@ def append_source_to_config(
         source_dict["auto_heal"] = source.auto_heal.value
     if source.extra_params:
         source_dict["extra_params"] = dict(source.extra_params)
+    return source_dict
 
-    dumped = yaml.safe_dump([source_dict], sort_keys=False, allow_unicode=True)
+
+def append_sources_to_config(
+    config_path: Path,
+    entries: Sequence[tuple[SourceConfig, str | None, bool]],
+) -> AppConfig:
+    """Atomically append one or more sources + selector YAMLs + JS site memory in one write."""
+    raw_text = config_path.read_text(encoding="utf-8")
+    raw = yaml.safe_load(raw_text)
+    if not isinstance(raw, dict):
+        raise ValueError(f"App config YAML must be a mapping: {config_path}")
+
+    existing_ids: set[str] = set()
+    existing_sources = raw.get("sources")
+    if isinstance(existing_sources, list):
+        for entry in existing_sources:
+            if isinstance(entry, dict) and isinstance(entry.get("source_id"), str):
+                existing_ids.add(entry["source_id"])
+
+    if not entries:
+        return load_app_config(
+            config_path,
+            environ={**_dummy_env_for_yaml(raw_text), **os.environ},
+        )
+
+    seen_ids = set(existing_ids)
+    source_dicts: list[dict[str, Any]] = []
+    for source, selector_yaml, _rendered_by_browser in entries:
+        if source.source_id in seen_ids:
+            raise ValueError(f"Duplicate source_id in app config: {source.source_id}")
+        seen_ids.add(source.source_id)
+        if selector_yaml is not None:
+            parse_selector_yaml(selector_yaml)
+        source_dicts.append(
+            _source_config_to_yaml_dict(source, custom_selector_yaml=selector_yaml)
+        )
+
+    dumped = yaml.safe_dump(source_dicts, sort_keys=False, allow_unicode=True)
     candidate_text = _splice_source_block(raw_text, dumped)
 
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -828,20 +857,56 @@ def append_source_to_config(
                         encoding="utf-8",
                     )
 
-        if custom_selector_yaml is not None:
-            tmp_selectors_dir.mkdir(parents=True, exist_ok=True)
-            (tmp_selectors_dir / f"{source.source_id}.yaml").write_text(
-                custom_selector_yaml,
-                encoding="utf-8",
-            )
+        for source, selector_yaml, _rendered_by_browser in entries:
+            if selector_yaml is not None:
+                tmp_selectors_dir.mkdir(parents=True, exist_ok=True)
+                (tmp_selectors_dir / f"{source.source_id}.yaml").write_text(
+                    selector_yaml,
+                    encoding="utf-8",
+                )
 
         load_app_config(tmp_cfg, environ=_dummy_env_for_yaml(candidate_text))
 
-    if custom_selector_yaml is not None:
-        selector_dest = config_path.parent / "selectors" / f"{source.source_id}.yaml"
-        _atomic_write_text(selector_dest, custom_selector_yaml)
+    for source, selector_yaml, _rendered_by_browser in entries:
+        if selector_yaml is not None:
+            selector_dest = config_path.parent / "selectors" / f"{source.source_id}.yaml"
+            _atomic_write_text(selector_dest, selector_yaml)
 
     _atomic_write_text(config_path, candidate_text)
+
+    memory_dir = config_path.resolve().parent / "memory"
+    memory_store: FileSiteMemoryStore | None = None
+    for source, _selector_yaml, rendered_by_browser in entries:
+        if not rendered_by_browser or source.connector_type == ConnectorType.JSON_API:
+            continue
+        domain = normalize_domain_key(source.base_url)
+        if domain is None:
+            continue
+        if memory_store is None:
+            memory_store = FileSiteMemoryStore(memory_dir)
+        try:
+            memory_store.record_facts(domain, requires_js=True)
+        except Exception as exc:
+            logger.warning(
+                "Failed to persist requires_js site memory for %s: %s",
+                domain,
+                type(exc).__name__,
+            )
+
+    return load_app_config(
+        config_path,
+        environ={**_dummy_env_for_yaml(candidate_text), **os.environ},
+    )
+
+
+def append_source_to_config(
+    *,
+    config_path: Path,
+    source: SourceConfig,
+    custom_selector_yaml: str | None = None,
+) -> Path:
+    """Append source to config_path preserving comments, validated and written atomically."""
+    append_sources_to_config(config_path, ((source, custom_selector_yaml, False),))
     return config_path
 
 
@@ -1242,16 +1307,25 @@ def _format_dotenv_assignment(key: str, value: str) -> str:
 
 def _atomic_write_secret_text(target: Path, content: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.parent / f".{target.name}.tmp"
+    tmp_path: Path | None = None
     try:
-        with tmp_path.open("w", encoding="utf-8") as handle:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
             handle.write(content)
+            handle.flush()
         if os.name != "nt":
             with contextlib.suppress(OSError):
                 os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, target)
     except Exception:
-        if tmp_path.exists():
+        if tmp_path is not None and tmp_path.exists():
             with contextlib.suppress(OSError):
                 tmp_path.unlink()
         raise
@@ -1405,6 +1479,11 @@ def build_source_config_from_preview(
     return source, selector_yaml
 
 
+def is_playwright_available() -> bool:
+    """Return True when the optional playwright package is importable."""
+    return importlib.util.find_spec("playwright") is not None
+
+
 def persist_discovery_memory(
     preview: DiscoveryPreview,
     *,
@@ -1430,6 +1509,82 @@ def persist_discovery_memory(
             type(exc).__name__,
         )
         return None
+
+
+def persist_discovery_playbook(
+    preview: DiscoveryPreview,
+    *,
+    memory_dir: Path | None,
+) -> SitePlaybook | None:
+    """Persist verified discovery facts into FileSiteMemoryStore for same-domain reuse."""
+    if memory_dir is None or not preview.contract_passed:
+        return None
+    domain = normalize_domain_key(preview.base_url)
+    if domain is None:
+        return None
+
+    spec = preview.custom_selector_config
+    requires_js: bool | None = (
+        True
+        if (preview.rendered_by_browser and preview.connector_type != ConnectorType.JSON_API)
+        else None
+    )
+    verified_item_selector: str | None = None
+    verified_detail_link_selector: str | None = None
+    verified_pagination_mode: str | None = None
+    verified_extra_fields: tuple[str, ...] | None = None
+
+    if preview.connector_type == ConnectorType.STATIC_HTML and spec is not None:
+        if spec.embedded_state is None and spec.item_selector.startswith(("css:", "xpath:")):
+            verified_item_selector = spec.item_selector
+        if spec.detail_page is not None:
+            verified_detail_link_selector = spec.detail_page.link_selector
+        verified_pagination_mode = spec.pagination.mode.value
+        if spec.extra_fields:
+            verified_extra_fields = tuple(sorted(spec.extra_fields.keys()))
+
+    try:
+        return FileSiteMemoryStore(memory_dir).record_facts(
+            domain,
+            requires_js=requires_js,
+            verified_preset=preview.preset.value,
+            verified_item_selector=verified_item_selector,
+            verified_detail_link_selector=verified_detail_link_selector,
+            verified_pagination_mode=verified_pagination_mode,
+            verified_extra_fields=verified_extra_fields,
+            last_verified_at=datetime.now(UTC),
+            last_status="succeeded",
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to persist discovery playbook for %s: %s",
+            domain,
+            type(exc).__name__,
+        )
+        return None
+
+
+_MINIMAL_WORKSPACE_CONFIG_YAML = (
+    "# Faramir configuration (auto-initialized)\n"
+    "# Uses local SQLite (faramir.db) by default; set DATABASE_URL for PostgreSQL 16.\n"
+    "\n"
+    'database_url: "${DATABASE_URL:-sqlite:///faramir.db}"\n'
+    "schedule_interval_minutes: 360\n"
+    'user_agent: "FaramirBot/0.1 (+https://example.org/faramir)"\n'
+    "default_rate_limit_seconds: 1.0\n"
+    'health_host: "127.0.0.1"\n'
+    "health_port: 8080\n"
+    "tag_rules: []\n"
+    "sources: []\n"
+)
+
+
+def ensure_minimal_workspace_config(config_path: Path) -> bool:
+    """Create a minimal SQLite config.yaml atomically if absent without overwriting."""
+    if config_path.exists():
+        return False
+    write_config_safely(_MINIMAL_WORKSPACE_CONFIG_YAML, config_path, force=False)
+    return True
 
 
 _MCP_STARTER_CONFIG_YAML = (

@@ -15,6 +15,7 @@ from rich.table import Table
 
 from faramir.connectors.discovery import DiscoveryPreview
 from faramir.domain.changes import ChangeEvent, ChangeEventType
+from faramir.domain.compile import CompiledDataset
 from faramir.domain.memory import SitePlaybook
 from faramir.domain.models import Mention, ScrapeRun
 from faramir.harness.fixture_runner import FixtureCaseResult
@@ -711,3 +712,132 @@ def render_changes_table(
             _safe(_format_change_target(ev)),
         )
     _print(out, table)
+
+
+@dataclass(frozen=True)
+class BulkAddRow:
+    """Presentation model for one URL entry in `faramir add --from-file` summary."""
+
+    url: str
+    source_id: str
+    connector: str
+    items: int
+    status: str
+    notes: str
+
+
+def _format_cell_for_console(value: Any, *, max_length: int = 80) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (list, tuple)):
+        return _truncate_excerpt(", ".join(str(item) for item in value), max_length)
+    return _truncate_excerpt(str(value), max_length)
+
+
+def render_compiled_dataset_table(
+    dataset: CompiledDataset,
+    *,
+    title: str = "Grab Results",
+    rich_enabled: bool = False,
+    console: Console | None = None,
+    max_cell_length: int = 80,
+) -> None:
+    """Render an in-memory CompiledDataset as a CP1252-safe Rich table or plain lines."""
+    if not dataset.rows:
+        msg = "No items extracted."
+        if rich_enabled:
+            _print(_resolve_rich_console(console), msg)
+        else:
+            typer.echo(_sanitize_for_stream(msg, sys.stdout))
+        return
+
+    headers = [col.header for col in dataset.columns]
+    if not rich_enabled:
+        typer.echo(_sanitize_for_stream(" | ".join(headers), sys.stdout))
+        for row in dataset.rows:
+            line = " | ".join(
+                _format_cell_for_console(row.get(header), max_length=max_cell_length)
+                for header in headers
+            )
+            typer.echo(_sanitize_for_stream(line, sys.stdout))
+        return
+
+    out = _resolve_rich_console(console)
+    target_stream = getattr(out, "file", sys.stdout)
+
+    def _safe(text: str) -> str:
+        return escape(_sanitize_for_stream(text, target_stream))
+
+    table = Table(title=_safe(title), box=box.ROUNDED)
+    for header in headers:
+        table.add_column(_safe(header), overflow="fold")
+    for row in dataset.rows:
+        table.add_row(
+            *(
+                _safe(_format_cell_for_console(row.get(header), max_length=max_cell_length))
+                for header in headers
+            )
+        )
+    _print(out, table)
+
+
+_BULK_STATUS_STYLES: dict[str, str] = {
+    "added": "bold green",
+    "ready": "bold cyan",
+    "failed": "bold red",
+    "skipped": "yellow",
+}
+
+
+def render_bulk_add_summary(
+    rows: Sequence[BulkAddRow],
+    *,
+    attempted: int,
+    added: int,
+    failed: int,
+    rich_enabled: bool = False,
+    console: Console | None = None,
+) -> None:
+    """Render `faramir add --from-file` batch results as a CP1252-safe table or plain lines."""
+    summary_line = (
+        f"Bulk onboarding summary: attempted={attempted} added={added} failed={failed}"
+    )
+    if not rich_enabled:
+        typer.echo("URL | Source ID | Connector | Items | Status | Notes")
+        for row in rows:
+            line = (
+                f"{row.url} | {row.source_id} | {row.connector} | "
+                f"{row.items} | {row.status} | {_truncate_excerpt(row.notes, 100)}"
+            )
+            typer.echo(_sanitize_for_stream(line, sys.stdout))
+        typer.echo(_sanitize_for_stream(summary_line, sys.stdout))
+        return
+
+    out = _resolve_rich_console(console)
+    target_stream = getattr(out, "file", sys.stdout)
+
+    def _safe(text: str) -> str:
+        return escape(_sanitize_for_stream(text, target_stream))
+
+    table = Table(title="Bulk Source Onboarding", box=box.ROUNDED)
+    table.add_column("URL", overflow="fold")
+    table.add_column("Source ID", style="bold", overflow="fold")
+    table.add_column("Connector", overflow="fold")
+    table.add_column("Items", justify="right")
+    table.add_column("Status")
+    table.add_column("Notes", overflow="fold")
+    for row in rows:
+        style = _BULK_STATUS_STYLES.get(row.status, "white")
+        badge = f"[{style}]{_safe(row.status)}[/{style}]"
+        table.add_row(
+            _safe(row.url),
+            _safe(row.source_id),
+            _safe(row.connector),
+            str(row.items),
+            badge,
+            _safe(_truncate_excerpt(row.notes, 100)),
+        )
+    _print(out, table)
+    _print(out, _safe(summary_line))

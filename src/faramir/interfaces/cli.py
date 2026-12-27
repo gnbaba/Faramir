@@ -7,6 +7,7 @@ import re
 import sys
 import tempfile
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
@@ -17,6 +18,7 @@ import yaml
 from pydantic import ValidationError
 
 from faramir import __version__
+from faramir.connectors.discovery import slugify_source_id
 from faramir.connectors.registry import build_default_registry
 from faramir.domain.changes import ChangeEventType
 from faramir.domain.compile import (
@@ -34,13 +36,20 @@ from faramir.domain.enums import (
     RunStatus,
 )
 from faramir.domain.exceptions import (
+    BrowserUnavailableError,
+    FaramirError,
     FetchError,
     NeedsPaidApiError,
     PolicyBlockedError,
     RecipeError,
     SelectorConfigError,
 )
-from faramir.domain.models import RawDocument, SourceConfig, validate_proxy_url
+from faramir.domain.models import (
+    RawDocument,
+    SourceConfig,
+    validate_http_url,
+    validate_proxy_url,
+)
 from faramir.domain.schemas import (
     PRESET_SCHEMAS,
     CustomPresetTemplate,
@@ -70,6 +79,8 @@ from faramir.infrastructure.config import (
 from faramir.infrastructure.db import create_pool, run_migrations
 from faramir.infrastructure.db.sqlite import SqliteDatabase, run_sqlite_migrations
 from faramir.infrastructure.exports import CsvExporter, JsonlExporter, write_compiled_dataset
+from faramir.infrastructure.exports.compile_writers import render_compiled_text
+from faramir.infrastructure.http.curl_cffi_fetcher import is_curl_cffi_available
 from faramir.infrastructure.memory_store import FileSiteMemoryStore
 from faramir.infrastructure.presets import (
     load_preset_template,
@@ -86,6 +97,7 @@ from faramir.infrastructure.recipes import (
 )
 from faramir.interfaces.bootstrap import (
     append_source_to_config,
+    append_sources_to_config,
     build_container,
     build_db_container,
     build_discovery_service,
@@ -97,9 +109,12 @@ from faramir.interfaces.bootstrap import (
     discover_fixture_cases,
     ensure_mcp_workspace_initialized,
     ensure_migrations_applied,
+    ensure_minimal_workspace_config,
     format_selector_version,
+    is_playwright_available,
     is_sqlite_url,
     persist_discovery_memory,
+    persist_discovery_playbook,
     resolve_default_fixtures_dir,
     resolve_default_migrations_dir,
     resolve_source_contract,
@@ -109,9 +124,12 @@ from faramir.interfaces.bootstrap import (
     write_config_safely,
 )
 from faramir.interfaces.console import (
+    BulkAddRow,
     SourceStatusRow,
     is_rich_enabled,
+    render_bulk_add_summary,
     render_changes_table,
+    render_compiled_dataset_table,
     render_discovery_preview,
     render_doctor_report,
     render_memory_list,
@@ -124,7 +142,8 @@ from faramir.interfaces.console import (
 )
 from faramir.interfaces.doctor import run_doctor
 from faramir.interfaces.scheduler import SourceScheduler
-from faramir.pipeline.compiler import MentionCompiler
+from faramir.pipeline.compiler import MentionCompiler, compile_mentions_in_memory
+from faramir.pipeline.normalizer import MentionNormalizer
 
 app = typer.Typer(name="faramir", no_args_is_help=False)
 memory_app = typer.Typer(
@@ -554,10 +573,432 @@ def _parse_field_option(raw_field: str) -> tuple[ExtractionFieldSpec, ...]:
         raise typer.BadParameter(f"Invalid --field {raw_field!r}: {exc}") from exc
 
 
+_GRAB_SUFFIX_FORMATS: dict[str, CompileFormat] = {
+    ".csv": CompileFormat.CSV,
+    ".json": CompileFormat.JSON,
+    ".jsonl": CompileFormat.JSONL,
+    ".md": CompileFormat.MARKDOWN,
+    ".markdown": CompileFormat.MARKDOWN,
+    ".xlsx": CompileFormat.XLSX,
+    ".rss": CompileFormat.RSS,
+    ".xml": CompileFormat.RSS,
+}
+_GRAB_ALLOWED_FORMATS: frozenset[CompileFormat] = frozenset(
+    {
+        CompileFormat.CSV,
+        CompileFormat.JSON,
+        CompileFormat.JSONL,
+        CompileFormat.MARKDOWN,
+        CompileFormat.OBSIDIAN,
+        CompileFormat.XLSX,
+        CompileFormat.RSS,
+    }
+)
+
+
+def _resolve_grab_format(fmt: str | None, out: Path | None) -> CompileFormat | None:
+    if fmt is not None:
+        cleaned = fmt.strip().lower()
+        if cleaned == "table":
+            if out is not None:
+                raise typer.BadParameter("--format table cannot be combined with --out.")
+            return None
+        try:
+            parsed = CompileFormat(cleaned)
+        except ValueError as exc:
+            raise typer.BadParameter(
+                "Expected --format to be 'csv', 'json', 'jsonl', 'markdown', "
+                "'obsidian', 'xlsx', 'rss', or 'table'."
+            ) from exc
+        if parsed not in _GRAB_ALLOWED_FORMATS:
+            raise typer.BadParameter(
+                f"Format {parsed.value!r} is not supported by 'faramir grab'."
+            )
+        if out is None and parsed == CompileFormat.XLSX:
+            raise typer.BadParameter("--format xlsx requires --out <path>.xlsx.")
+        return parsed
+
+    if out is None:
+        return None
+
+    inferred = _GRAB_SUFFIX_FORMATS.get(out.suffix.lower())
+    if inferred is None:
+        raise typer.BadParameter(
+            f"Cannot infer output format from {out.name!r}; "
+            "pass --format (csv, json, jsonl, markdown, obsidian, xlsx, or rss)."
+        )
+    return inferred
+
+
+def _parse_url_batch_file(file_path: Path) -> tuple[str, ...]:
+    raw_text = file_path.read_text(encoding="utf-8-sig")
+    urls: list[str] = []
+    seen: set[str] = set()
+    for line in raw_text.splitlines():
+        stripped = line.lstrip("\ufeff").strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped not in seen:
+            seen.add(stripped)
+            urls.append(stripped)
+    return tuple(urls)
+
+
+@app.command()
+def grab(
+    ctx: typer.Context,
+    url: Annotated[str, typer.Argument(help="Public URL to extract immediately with zero setup.")],
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out",
+            "-o",
+            help="Destination output file path (omitted prints table or JSON to stdout).",
+        ),
+    ] = None,
+    fmt: Annotated[
+        str | None,
+        typer.Option(
+            "--format",
+            "-f",
+            help=(
+                "Output format: csv, json, jsonl, markdown, obsidian, xlsx, rss, or table "
+                "(auto-inferred from --out extension)."
+            ),
+        ),
+    ] = None,
+    preset: Annotated[
+        str,
+        typer.Option(
+            "--preset",
+            help=(
+                "Extraction schema preset "
+                "(mention, article, product, job, custom, or saved preset slug)."
+            ),
+        ),
+    ] = ExtractionPreset.MENTION.value,
+    field: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--field",
+            help="Repeatable custom field spec: name[:type[:required|optional]].",
+        ),
+    ] = None,
+    http_profile: Annotated[
+        str,
+        typer.Option(
+            "--http-profile",
+            help="HTTP transport profile (browser or polite).",
+        ),
+    ] = HttpProfile.BROWSER.value,
+    allow_browser: Annotated[
+        bool | None,
+        typer.Option(
+            "--allow-browser/--no-allow-browser",
+            help=(
+                "Allow Playwright JS browser fallback "
+                "(auto-enabled when Playwright is installed)."
+            ),
+        ),
+    ] = None,
+    crawl_details: Annotated[
+        bool,
+        typer.Option(
+            "--crawl-details/--no-crawl-details",
+            help="Draft 2-level listing-to-detail selectors from a sample detail page.",
+        ),
+    ] = False,
+    proxy: Annotated[
+        str | None,
+        typer.Option(
+            "--proxy",
+            help="Optional HTTP/HTTPS/SOCKS5 proxy URL.",
+        ),
+    ] = None,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", help="Maximum items included in grab output (1..10000)."),
+    ] = 200,
+    columns: Annotated[
+        str | None,
+        typer.Option("--columns", help="Comma-separated explicit column override."),
+    ] = None,
+    no_llm: Annotated[
+        bool,
+        typer.Option("--no-llm", help="Disable optional LLM selector drafting."),
+    ] = False,
+    save: Annotated[
+        bool,
+        typer.Option("--save", help="Graduate this grab into a persistent Faramir workspace."),
+    ] = False,
+    config: Annotated[
+        Path | None,
+        typer.Option(
+            "--config",
+            help="Target config.yaml path (used only when --save or saved custom presets apply).",
+        ),
+    ] = None,
+    source_id: Annotated[
+        str | None,
+        typer.Option("--source-id", help="Optional custom source_id slug when --save is passed."),
+    ] = None,
+    auto_heal: Annotated[
+        str,
+        typer.Option(
+            "--auto-heal",
+            help=(
+                "Per-source inline auto-heal mode persisted with --save "
+                "(off, deterministic, full)."
+            ),
+        ),
+    ] = AutoHealMode.OFF.value,
+) -> None:
+    """Zero-ceremony extraction: grab structured data from a public URL with no workspace files."""
+    if not (1 <= limit <= 10_000):
+        raise typer.BadParameter("Expected --limit to be between 1 and 10000.")
+
+    effective_format = _resolve_grab_format(fmt, out)
+
+    try:
+        parsed_auto_heal = AutoHealMode(auto_heal.strip().lower())
+    except ValueError as exc:
+        valid = ", ".join(m.value for m in AutoHealMode)
+        raise typer.BadParameter(
+            f"Invalid --auto-heal {auto_heal!r}. Expected one of: {valid}."
+        ) from exc
+
+    try:
+        parsed_http_profile = HttpProfile(http_profile.strip().lower())
+    except ValueError as exc:
+        valid = ", ".join(p.value for p in HttpProfile)
+        raise typer.BadParameter(
+            f"Invalid --http-profile {http_profile!r}. Expected one of: {valid}."
+        ) from exc
+
+    parsed_proxy: str | None = None
+    if proxy is not None:
+        try:
+            parsed_proxy = validate_proxy_url(proxy.strip())
+        except ValueError as exc:
+            raise typer.BadParameter(f"Invalid --proxy: {exc}") from exc
+
+    effective_http_profile = (
+        HttpProfile.POLITE
+        if (parsed_http_profile == HttpProfile.BROWSER and not is_curl_cffi_available())
+        else parsed_http_profile
+    )
+
+    if allow_browser is False:
+        effective_allow_browser = False
+    else:
+        playwright_ready = is_playwright_available()
+        effective_allow_browser = playwright_ready
+        if allow_browser is True and not playwright_ready:
+            typer.echo(
+                "Note: Playwright is not installed; continuing without browser fallback.",
+                err=True,
+            )
+
+    preset_lookup_config = resolve_config_path(config)
+    parsed_preset, base_fields = _resolve_preset_option(preset, preset_lookup_config)
+    cli_fields: tuple[ExtractionFieldSpec, ...] = ()
+    for spec in field or ():
+        cli_fields = merge_field_specs(cli_fields, _parse_field_option(spec))
+    parsed_fields = merge_field_specs(base_fields, cli_fields)
+    if parsed_fields and parsed_preset == ExtractionPreset.MENTION:
+        parsed_preset = ExtractionPreset.CUSTOM
+
+    parsed_columns = (
+        tuple(col.strip() for col in columns.split(",") if col.strip())
+        if columns is not None
+        else ()
+    )
+
+    if save and preset_lookup_config.is_file():
+        load_dotenv_if_present(preset_lookup_config)
+    elif config is not None and config.is_file():
+        load_dotenv_if_present(config)
+    elif not no_llm:
+        load_dotenv_if_present(None)
+
+    existing_ids: tuple[str, ...] = (
+        _read_existing_source_ids(preset_lookup_config)
+        if (save and preset_lookup_config.is_file())
+        else ()
+    )
+    rich_enabled = _use_rich(ctx) and (out is not None or effective_format is None)
+
+    try:
+        discovery_kwargs: dict[str, Any] = {
+            "enable_llm": not no_llm,
+            "memory_dir": None,
+            "allow_browser_fallback": effective_allow_browser,
+            "http_profile": effective_http_profile,
+        }
+        if parsed_proxy is not None:
+            discovery_kwargs["proxy_url"] = parsed_proxy
+        with (
+            status_spinner("Grabbing public signal...", enabled=rich_enabled),
+            build_discovery_service(**discovery_kwargs) as discovery,
+        ):
+            preview = discovery.service.discover(
+                url,
+                source_id=source_id,
+                existing_source_ids=existing_ids,
+                preset=parsed_preset,
+                fields=parsed_fields,
+                allow_browser_fallback=effective_allow_browser,
+                crawl_details=crawl_details,
+                max_sample_items=None,
+            )
+    except (
+        BrowserUnavailableError,
+        PolicyBlockedError,
+        NeedsPaidApiError,
+        FetchError,
+        FaramirError,
+        ValueError,
+        RuntimeError,
+    ) as exc:
+        typer.echo(f"Grab failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if not preview.contract_passed or not preview.sample_mentions:
+        typer.echo(
+            f"Grab failed: extracted {len(preview.sample_mentions)} item(s) "
+            f"(contract_passed={preview.contract_passed}).",
+            err=True,
+        )
+        for violation in preview.contract_violations:
+            typer.echo(f"  Violation: {violation}", err=True)
+        for note in preview.notes:
+            typer.echo(f"  Note: {note}", err=True)
+        raise typer.Exit(code=1)
+
+    persisted_allow_browser = bool(allow_browser) or preview.rendered_by_browser
+    try:
+        temp_source, _ = build_source_config_from_preview(
+            preview,
+            preset=parsed_preset,
+            fields=parsed_fields,
+            allow_browser_fallback=persisted_allow_browser,
+            http_profile=effective_http_profile,
+            proxy_url=parsed_proxy,
+            auto_heal=parsed_auto_heal,
+        )
+        normalized = MentionNormalizer().normalize(preview.sample_mentions, temp_source)
+        recipe_fmt = effective_format or CompileFormat.JSON
+        grab_recipe = CompileRecipe(
+            name="faramir-grab",
+            format=recipe_fmt,
+            columns=parsed_columns,
+            filters=CompileFilter(
+                deduplicate=CompileDedupeMode.CANONICAL_URL,
+                sort_order=CompileSortOrder.FETCHED_DESC,
+                limit=limit,
+            ),
+        )
+        dataset = compile_mentions_in_memory(normalized.mentions, grab_recipe)
+    except (ValueError, ValidationError) as exc:
+        typer.echo(f"Grab failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if not dataset.rows:
+        typer.echo(
+            "Grab failed: 0 normalized items remained after filtering/deduplication.",
+            err=True,
+        )
+        for note in preview.notes:
+            typer.echo(f"  Note: {note}", err=True)
+        raise typer.Exit(code=1)
+
+    summary_stream_err = out is None and effective_format is not None
+    try:
+        if out is not None:
+            result = write_compiled_dataset(dataset, grab_recipe, out)
+            footer = (
+                f"Grabbed {result.row_count} item(s) via {preview.connector_type.value} "
+                f"(preset={temp_source.preset.value}) -> {result.output_path}"
+            )
+        elif effective_format is None:
+            render_compiled_dataset_table(
+                dataset,
+                title=f"Grab: {preview.source_id} ({preview.connector_type.value})",
+                rich_enabled=rich_enabled,
+            )
+            footer = (
+                f"Grabbed {len(dataset.rows)} item(s) via {preview.connector_type.value} "
+                f"(preset={temp_source.preset.value})"
+            )
+        else:
+            rendered_text = render_compiled_text(dataset, grab_recipe)
+            typer.echo(rendered_text, nl=False)
+            footer = (
+                f"Grabbed {len(dataset.rows)} item(s) via {preview.connector_type.value} "
+                f"(preset={temp_source.preset.value}, format={effective_format.value})"
+            )
+    except Exception as exc:
+        typer.echo(f"Grab export failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(footer, err=summary_stream_err)
+    if not save:
+        typer.echo("Tip: add --save to track changes on a schedule", err=summary_stream_err)
+        return
+
+    target_config = resolve_config_path(config)
+    try:
+        if not target_config.is_file():
+            ensure_minimal_workspace_config(target_config)
+        current_existing_ids = _read_existing_source_ids(target_config)
+        final_source_id = source_id or slugify_source_id(url, existing_ids=current_existing_ids)
+        save_preview = replace(preview, source_id=final_source_id)
+        saved_source, saved_selector_yaml = build_source_config_from_preview(
+            save_preview,
+            preset=parsed_preset,
+            fields=parsed_fields,
+            allow_browser_fallback=persisted_allow_browser,
+            http_profile=effective_http_profile,
+            proxy_url=parsed_proxy,
+            auto_heal=parsed_auto_heal,
+        )
+        append_sources_to_config(
+            target_config,
+            ((saved_source, saved_selector_yaml, preview.rendered_by_browser),),
+        )
+        persist_discovery_playbook(
+            save_preview,
+            memory_dir=target_config.resolve().parent / "memory",
+        )
+    except (OSError, ValueError, ValidationError) as exc:
+        typer.echo(f"Failed to save grabbed source: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        f"Saved source '{saved_source.source_id}' ({saved_source.connector_type.value}, "
+        f"auto_heal={saved_source.auto_heal.value}) to {target_config}",
+        err=summary_stream_err,
+    )
+    typer.echo(
+        f"Next: faramir run --config {target_config} --source {saved_source.source_id}",
+        err=summary_stream_err,
+    )
+
+
 @app.command()
 def add(
     ctx: typer.Context,
-    url: Annotated[str, typer.Argument(help="Public URL to detect and add to config.yaml.")],
+    url: Annotated[
+        str | None,
+        typer.Argument(help="Public URL to detect and add to config.yaml."),
+    ] = None,
+    from_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--from-file",
+            help="Newline-delimited file of public URLs to onboard in one atomic batch.",
+        ),
+    ] = None,
     config: Annotated[
         Path | None,
         typer.Option("--config", help=_CONFIG_OPTION_HELP),
@@ -641,7 +1082,17 @@ def add(
         ),
     ] = None,
 ) -> None:
-    """Auto-detect a public source URL, preview 3 rows, and append it to config.yaml."""
+    """Auto-detect one URL or a --from-file URL batch and append verified sources atomically."""
+    if url is not None and from_file is not None:
+        typer.echo("Cannot pass both a positional URL and --from-file; choose one.", err=True)
+        raise typer.Exit(code=2)
+    if url is None and from_file is None:
+        typer.echo("Provide a public URL or --from-file <path>.", err=True)
+        raise typer.Exit(code=2)
+    if from_file is not None and source_id is not None:
+        typer.echo("--source-id cannot be combined with --from-file.", err=True)
+        raise typer.Exit(code=2)
+
     try:
         parsed_auto_heal = AutoHealMode(auto_heal.strip().lower())
     except ValueError as exc:
@@ -666,7 +1117,7 @@ def add(
             raise typer.BadParameter(f"Invalid --proxy: {exc}") from exc
 
     resolved_config = resolve_config_path(config)
-    if not resolved_config.is_file():
+    if from_file is None and not resolved_config.is_file():
         typer.echo(
             f"Config file not found: {resolved_config}. "
             "Run 'faramir init --global' or 'faramir init' to create one.",
@@ -704,23 +1155,228 @@ def add(
         except (ValueError, ValidationError) as exc:
             raise typer.BadParameter(f"Invalid --save-preset {save_preset!r}: {exc}") from exc
 
-    load_dotenv_if_present(resolved_config)
-    existing_ids = _read_existing_source_ids(resolved_config)
+    if resolved_config.is_file():
+        load_dotenv_if_present(resolved_config)
+    else:
+        load_dotenv_if_present(None)
+
     parsed_keywords = tuple(
         item.strip() for item in (keywords or "").split(",") if item.strip()
     )
     rich_enabled = _use_rich(ctx)
+    memory_dir = resolved_config.resolve().parent / "memory"
+
+    discovery_kwargs: dict[str, Any] = {
+        "enable_llm": not no_llm,
+        "memory_dir": memory_dir,
+        "allow_browser_fallback": allow_browser,
+    }
+    if parsed_http_profile != HttpProfile.POLITE:
+        discovery_kwargs["http_profile"] = parsed_http_profile
+    if parsed_proxy is not None:
+        discovery_kwargs["proxy_url"] = parsed_proxy
+
+    if from_file is not None:
+        if not from_file.is_file():
+            typer.echo(f"URL batch file not found: {from_file}", err=True)
+            raise typer.Exit(code=1)
+        try:
+            batch_urls = _parse_url_batch_file(from_file)
+        except (OSError, UnicodeDecodeError) as exc:
+            typer.echo(f"Failed to read {from_file}: {_sanitize_error(exc)}", err=True)
+            raise typer.Exit(code=1) from exc
+        if not batch_urls:
+            typer.echo(f"No URLs found in {from_file}.", err=True)
+            raise typer.Exit(code=1)
+
+        running_ids: list[str] = (
+            list(_read_existing_source_ids(resolved_config)) if resolved_config.is_file() else []
+        )
+        pending_entries: list[tuple[SourceConfig, str | None, bool]] = []
+        summary_rows: list[BulkAddRow] = []
+
+        with (
+            status_spinner(
+                f"Discovering {len(batch_urls)} source(s) from {from_file.name}...",
+                enabled=rich_enabled,
+            ),
+            build_discovery_service(**discovery_kwargs) as discovery,
+        ):
+            for candidate_url in batch_urls:
+                try:
+                    validate_http_url(candidate_url)
+                except ValueError as exc:
+                    summary_rows.append(
+                        BulkAddRow(
+                            url=candidate_url,
+                            source_id="-",
+                            connector="-",
+                            items=0,
+                            status="failed",
+                            notes=f"Invalid URL: {_sanitize_error(exc)}",
+                        )
+                    )
+                    continue
+
+                try:
+                    preview = discovery.service.discover(
+                        candidate_url,
+                        existing_source_ids=tuple(running_ids),
+                        keywords=parsed_keywords,
+                        preset=parsed_preset,
+                        fields=parsed_fields,
+                        allow_browser_fallback=allow_browser,
+                        crawl_details=crawl_details,
+                    )
+                except (
+                    FaramirError,
+                    PolicyBlockedError,
+                    NeedsPaidApiError,
+                    FetchError,
+                    ValueError,
+                    RuntimeError,
+                ) as exc:
+                    summary_rows.append(
+                        BulkAddRow(
+                            url=candidate_url,
+                            source_id="-",
+                            connector="-",
+                            items=0,
+                            status="failed",
+                            notes=_sanitize_error(exc),
+                        )
+                    )
+                    continue
+
+                if not preview.contract_passed or preview.needs_manual_selectors:
+                    reason = (
+                        "; ".join(preview.contract_violations[:2])
+                        or "; ".join(preview.notes[:2])
+                        or "contract validation failed"
+                    )
+                    summary_rows.append(
+                        BulkAddRow(
+                            url=candidate_url,
+                            source_id=preview.source_id,
+                            connector=preview.connector_type.value,
+                            items=len(preview.sample_mentions),
+                            status="failed",
+                            notes=reason,
+                        )
+                    )
+                    continue
+
+                assigned_id = (
+                    preview.source_id
+                    if preview.source_id not in running_ids
+                    else slugify_source_id(candidate_url, existing_ids=running_ids)
+                )
+                effective_preview = (
+                    replace(preview, source_id=assigned_id)
+                    if assigned_id != preview.source_id
+                    else preview
+                )
+                try:
+                    new_source, effective_selector_yaml = build_source_config_from_preview(
+                        effective_preview,
+                        keywords=parsed_keywords,
+                        preset=parsed_preset,
+                        fields=parsed_fields,
+                        allow_browser_fallback=allow_browser,
+                        http_profile=parsed_http_profile,
+                        proxy_url=parsed_proxy,
+                        auto_heal=parsed_auto_heal,
+                    )
+                except (ValueError, ValidationError) as exc:
+                    summary_rows.append(
+                        BulkAddRow(
+                            url=candidate_url,
+                            source_id=assigned_id,
+                            connector=preview.connector_type.value,
+                            items=len(preview.sample_mentions),
+                            status="failed",
+                            notes=_sanitize_error(exc),
+                        )
+                    )
+                    continue
+
+                running_ids.append(new_source.source_id)
+                pending_entries.append(
+                    (new_source, effective_selector_yaml, preview.rendered_by_browser)
+                )
+                persist_discovery_playbook(effective_preview, memory_dir=memory_dir)
+                note_text = effective_preview.notes[0] if effective_preview.notes else "ok"
+                summary_rows.append(
+                    BulkAddRow(
+                        url=candidate_url,
+                        source_id=new_source.source_id,
+                        connector=new_source.connector_type.value,
+                        items=len(preview.sample_mentions),
+                        status="ready" if not yes else "added",
+                        notes=note_text,
+                    )
+                )
+
+        if not pending_entries:
+            render_bulk_add_summary(
+                summary_rows,
+                attempted=len(batch_urls),
+                added=0,
+                failed=len(batch_urls),
+                rich_enabled=rich_enabled,
+            )
+            raise typer.Exit(code=1)
+
+        if not yes:
+            render_bulk_add_summary(
+                summary_rows,
+                attempted=len(batch_urls),
+                added=len(pending_entries),
+                failed=len(batch_urls) - len(pending_entries),
+                rich_enabled=rich_enabled,
+            )
+            should_save = typer.confirm(
+                f"Add {len(pending_entries)} discovered source(s) to {resolved_config}?",
+                default=True,
+            )
+            if not should_save:
+                typer.echo("Cancelled; config.yaml was not modified.")
+                return
+
+        try:
+            if not resolved_config.is_file():
+                ensure_minimal_workspace_config(resolved_config)
+            append_sources_to_config(resolved_config, pending_entries)
+            saved_preset_path: Path | None = None
+            if template_to_save is not None:
+                saved_preset_path = save_preset_template(
+                    presets_dir_for_config(resolved_config),
+                    template_to_save,
+                )
+        except (OSError, ValueError, ValidationError) as exc:
+            typer.echo(f"Failed to update config: {_sanitize_error(exc)}", err=True)
+            raise typer.Exit(code=1) from exc
+
+        if yes:
+            render_bulk_add_summary(
+                summary_rows,
+                attempted=len(batch_urls),
+                added=len(pending_entries),
+                failed=len(batch_urls) - len(pending_entries),
+                rich_enabled=rich_enabled,
+            )
+        typer.echo(
+            f"Saved {len(pending_entries)} source(s) atomically to {resolved_config}"
+        )
+        if saved_preset_path is not None and template_to_save is not None:
+            typer.echo(f"Saved custom preset '{template_to_save.slug}' to {saved_preset_path}")
+        typer.echo(f"Next: faramir run --config {resolved_config}")
+        return
+
+    assert url is not None
+    existing_ids = _read_existing_source_ids(resolved_config)
 
     try:
-        discovery_kwargs: dict[str, Any] = {
-            "enable_llm": not no_llm,
-            "memory_dir": resolved_config.resolve().parent / "memory",
-            "allow_browser_fallback": allow_browser,
-        }
-        if parsed_http_profile != HttpProfile.POLITE:
-            discovery_kwargs["http_profile"] = parsed_http_profile
-        if parsed_proxy is not None:
-            discovery_kwargs["proxy_url"] = parsed_proxy
         with (
             status_spinner("Discovering public source...", enabled=rich_enabled),
             build_discovery_service(**discovery_kwargs) as discovery,
@@ -787,9 +1443,9 @@ def add(
         )
         persist_discovery_memory(
             preview,
-            memory_dir=resolved_config.resolve().parent / "memory",
+            memory_dir=memory_dir,
         )
-        saved_preset_path: Path | None = None
+        saved_preset_path = None
         if template_to_save is not None:
             saved_preset_path = save_preset_template(
                 presets_dir_for_config(resolved_config),
@@ -1723,7 +2379,10 @@ def compile_mentions(
         str | None,
         typer.Option(
             "--format",
-            help="Output format: csv, jsonl, markdown, obsidian, obsidian_vault, xlsx, or rss.",
+            help=(
+                "Output format: csv, json, jsonl, markdown, obsidian, "
+                "obsidian_vault, xlsx, or rss."
+            ),
         ),
     ] = None,
     output: Annotated[
@@ -1738,7 +2397,7 @@ def compile_mentions(
         typer.Option("--save-recipe", help="Save effective settings as recipes/<slug>.yaml."),
     ] = None,
 ) -> None:
-    """Compile multi-source mentions into CSV, JSONL, Markdown, Obsidian, Excel, or RSS."""
+    """Compile multi-source mentions into CSV, JSON, JSONL, Markdown, Obsidian, Excel, or RSS."""
     resolved_config = resolve_config_path(config)
     recipes_dir = recipes_dir_for_config(resolved_config)
     if list_recipes_flag:
@@ -1775,7 +2434,7 @@ def compile_mentions(
         )
     except ValueError as exc:
         raise typer.BadParameter(
-            "Expected --format to be 'csv', 'jsonl', 'markdown', 'obsidian', "
+            "Expected --format to be 'csv', 'json', 'jsonl', 'markdown', 'obsidian', "
             "'obsidian_vault', 'xlsx', or 'rss'."
         ) from exc
 
