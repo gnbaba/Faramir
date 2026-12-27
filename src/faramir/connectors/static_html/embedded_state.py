@@ -767,6 +767,24 @@ def serialize_embedded_state_selector_yaml(spec: SelectorConfig) -> str:
         if dp.url_pattern is not None:
             lines.append(f"  url_pattern: {json.dumps(dp.url_pattern)}")
 
+    if spec.sitemap is not None:
+        sm = spec.sitemap
+        lines.extend(
+            [
+                "sitemap:",
+                f"  max_urls: {sm.max_urls}",
+                f"  max_index_depth: {sm.max_index_depth}",
+                f"  max_child_sitemaps: {sm.max_child_sitemaps}",
+                f"  same_origin_only: {'true' if sm.same_origin_only else 'false'}",
+                f"  skip_known_urls: {'true' if sm.skip_known_urls else 'false'}",
+                f"  use_lastmod_checkpoint: {'true' if sm.use_lastmod_checkpoint else 'false'}",
+            ]
+        )
+        if sm.sitemap_url is not None:
+            lines.append(f"  sitemap_url: {json.dumps(sm.sitemap_url)}")
+        if sm.url_pattern is not None:
+            lines.append(f"  url_pattern: {json.dumps(sm.url_pattern)}")
+
     def _emit_field_map(header: str, mapping: Mapping[str, FieldSelector]) -> None:
         if not mapping:
             return

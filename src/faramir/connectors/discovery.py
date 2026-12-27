@@ -7,8 +7,9 @@ import math
 import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any, Protocol, cast
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import feedparser
 from parsel import Selector
@@ -29,6 +30,7 @@ from faramir.connectors.static_html.embedded_state import (
 )
 from faramir.connectors.static_html.parser import extract_detail_urls
 from faramir.connectors.static_html.schema_detector import detect_page_presets
+from faramir.connectors.static_html.sitemap import SitemapUrlEntry, parse_sitemap_xml
 from faramir.connectors.structural_healer import (
     serialize_selector_yaml,
     synthesize_detail_link_selectors,
@@ -72,7 +74,7 @@ from faramir.domain.schemas import (
     resolve_extraction_schema,
 )
 from faramir.domain.selector_hygiene import assess_selector_hygiene
-from faramir.domain.selectors import DetailPageSpec, FieldSelector, SelectorConfig
+from faramir.domain.selectors import DetailPageSpec, FieldSelector, SelectorConfig, SitemapSpec
 from faramir.ports.browser import BrowserRenderer
 from faramir.ports.fetching import Fetcher, RobotsPolicy
 from faramir.ports.memory import SiteMemoryStore
@@ -96,6 +98,113 @@ _GENERIC_FEED_ROOT_SEGMENTS = frozenset(
     }
 )
 _FEED_FILE_EXTENSIONS = (".xml", ".rss", ".atom")
+_STRIP_SLUG_EXTENSIONS: tuple[str, ...] = (
+    ".json",
+    ".html",
+    ".htm",
+    ".xml",
+    ".rss",
+    ".atom",
+    ".php",
+    ".aspx",
+)
+_GENERIC_SLUG_PATH_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "collections",
+        "collection",
+        "categories",
+        "category",
+        "catalog",
+        "catalogue",
+        "shop",
+        "store",
+        "pages",
+        "page",
+        "en",
+        "us",
+        "en-us",
+        "en-gb",
+        "api",
+        "v1",
+        "v2",
+        "v3",
+        "index",
+        "home",
+        "www",
+    }
+)
+_SITEMAP_ACCEPT_HEADERS: dict[str, str] = {
+    "Accept": "application/xml,text/xml;q=0.9,application/gzip;q=0.8,*/*;q=0.5",
+    "Cache-Control": "no-cache",
+}
+_SITEMAP_ITEM_PREFIXES: tuple[str, ...] = (
+    "/products/",
+    "/product/",
+    "/dp/",
+    "/item/",
+    "/items/",
+    "/jobs/",
+    "/job/",
+    "/careers/",
+    "/posts/",
+    "/post/",
+    "/articles/",
+    "/article/",
+    "/blog/",
+    "/news/",
+)
+_PRESET_SITEMAP_PREFIXES: dict[ExtractionPreset, tuple[str, ...]] = {
+    ExtractionPreset.PRODUCT: ("/products/", "/product/", "/dp/", "/item/", "/items/"),
+    ExtractionPreset.JOB: ("/jobs/", "/job/", "/careers/"),
+    ExtractionPreset.ARTICLE: (
+        "/articles/",
+        "/article/",
+        "/blog/",
+        "/posts/",
+        "/post/",
+        "/news/",
+    ),
+    ExtractionPreset.MENTION: (
+        "/posts/",
+        "/post/",
+        "/articles/",
+        "/article/",
+        "/blog/",
+        "/news/",
+    ),
+    ExtractionPreset.CUSTOM: _SITEMAP_ITEM_PREFIXES,
+}
+_SITEMAP_CHILD_HINTS: dict[ExtractionPreset, frozenset[str]] = {
+    ExtractionPreset.PRODUCT: frozenset(
+        {"product", "products", "item", "items", "shop", "catalog"}
+    ),
+    ExtractionPreset.JOB: frozenset(
+        {"job", "jobs", "career", "careers", "position", "positions", "role", "roles"}
+    ),
+    ExtractionPreset.ARTICLE: frozenset(
+        {"article", "articles", "post", "posts", "blog", "news"}
+    ),
+    ExtractionPreset.MENTION: frozenset(
+        {"post", "posts", "article", "articles", "blog", "news", "product", "products", "job"}
+    ),
+    ExtractionPreset.CUSTOM: frozenset(
+        {
+            "product",
+            "products",
+            "job",
+            "jobs",
+            "post",
+            "posts",
+            "article",
+            "articles",
+            "blog",
+            "news",
+            "item",
+            "items",
+        }
+    ),
+}
+_MAX_SITEMAP_SAMPLE_ITEMS = 3
 _MAX_PREVIEW_ITEMS = 3
 _MAX_SLUG_LEN = 64
 _LISTING_DOM_SNIPPET_BYTES = 6_144
@@ -223,10 +332,11 @@ def _pick_detail_price_class_expr(root: Selector) -> str | None:
 def _synthesize_detail_metadata_spec(
     *,
     sample_detail_doc: RawDocument,
-    link_selector: str,
+    link_selector: str | None,
     source_id: str,
     preset: ExtractionPreset,
     fields: tuple[ExtractionFieldSpec, ...],
+    sitemap: SitemapSpec | None = None,
 ) -> tuple[SelectorConfig, str] | None:
     """Build a $0 deterministic detail-page SelectorConfig from structured metadata & DOM."""
     if not sample_detail_doc.body.strip():
@@ -385,6 +495,16 @@ def _synthesize_detail_metadata_spec(
     if not field_map:
         return None
 
+    detail_page_cfg = (
+        DetailPageSpec(
+            link_selector=link_selector,
+            max_detail_pages=20,
+            same_origin_only=True,
+            skip_known_urls=True,
+        )
+        if sitemap is None and link_selector is not None
+        else None
+    )
     spec = SelectorConfig(
         version="1.0.0",
         connector_type=ConnectorType.STATIC_HTML,
@@ -393,12 +513,8 @@ def _synthesize_detail_metadata_spec(
         item_selector="css:html",
         fields=field_map,
         extra_fields=extra_map,
-        detail_page=DetailPageSpec(
-            link_selector=link_selector,
-            max_detail_pages=20,
-            same_origin_only=True,
-            skip_known_urls=True,
-        ),
+        detail_page=detail_page_cfg,
+        sitemap=sitemap,
     )
     if score_selector_config_hygiene(spec)[0] > 0.0:
         return None
@@ -506,8 +622,28 @@ class DiscoveryPreview:
     rendered_by_browser: bool = False
 
 
-def slugify_source_id(url: str, existing_ids: Collection[str] = ()) -> str:
-    """Derive a valid SourceConfig.source_id slug from url, avoiding collisions."""
+def _extract_meaningful_path_segments(url: str, *, max_segments: int = 2) -> tuple[str, ...]:
+    raw_path = unquote(urlsplit(url).path or "")
+    segments: list[str] = []
+    for raw_seg in raw_path.split("/"):
+        cleaned = raw_seg.strip().lower()
+        if not cleaned:
+            continue
+        for ext in _STRIP_SLUG_EXTENSIONS:
+            if cleaned.endswith(ext) and len(cleaned) > len(ext):
+                cleaned = cleaned[: -len(ext)]
+                break
+        normalized = _NON_SLUG_RE.sub("-", cleaned).strip("-_")
+        if not normalized or normalized in _GENERIC_SLUG_PATH_SEGMENTS:
+            continue
+        segments.append(normalized)
+        if len(segments) >= max_segments:
+            break
+    return tuple(segments)
+
+
+def slugify_source_id(url: str, existing_ids: Collection[str] | None = None) -> str:
+    """Derive a valid SourceConfig.source_id slug from url, using path segments on collision."""
     hostname = (urlsplit(url).hostname or "").lower().strip(".")
     if hostname.startswith("www.") and len(hostname) > 4:
         hostname = hostname[4:]
@@ -520,14 +656,30 @@ def slugify_source_id(url: str, existing_ids: Collection[str] = ()) -> str:
     if len(base) < 2:
         base = "source"
 
-    taken = set(existing_ids)
+    taken = set(existing_ids) if existing_ids is not None else set()
     if base not in taken:
         return base
+
+    collision_base = base
+    path_segments = _extract_meaningful_path_segments(url, max_segments=2)
+    if path_segments:
+        path_suffix = "-".join(path_segments)
+        max_host_len = _MAX_SLUG_LEN - len(path_suffix) - 1
+        if max_host_len >= 2:
+            trimmed_host = base[:max_host_len].rstrip("-_") or base[:2]
+            path_slug = f"{trimmed_host}-{path_suffix}"[:_MAX_SLUG_LEN].rstrip("-_")
+        else:
+            trimmed_host = base[:20].rstrip("-_") or base[:2]
+            path_slug = f"{trimmed_host}-{path_suffix}"[:_MAX_SLUG_LEN].rstrip("-_")
+        if len(path_slug) >= 2:
+            if path_slug not in taken:
+                return path_slug
+            collision_base = path_slug
 
     counter = 2
     while True:
         suffix = f"_{counter}"
-        prefix = base[: _MAX_SLUG_LEN - len(suffix)].rstrip("-_") or "s"
+        prefix = collision_base[: _MAX_SLUG_LEN - len(suffix)].rstrip("-_") or "s"
         candidate = f"{prefix}{suffix}"
         if candidate not in taken:
             return candidate
@@ -776,8 +928,9 @@ class SourceDiscoveryService:
         fields: Sequence[ExtractionFieldSpec] = (),
         allow_browser_fallback: bool = False,
         crawl_details: bool = False,
+        max_sample_items: int | None = _MAX_PREVIEW_ITEMS,
     ) -> DiscoveryPreview:
-        """Fetch url with compliance checks, detect connector type, and preview up to 3 rows."""
+        """Fetch url with compliance checks, detect connector type, and preview sample rows."""
         preview = self._discover_without_warnings(
             url,
             source_id=source_id,
@@ -787,6 +940,7 @@ class SourceDiscoveryService:
             fields=fields,
             allow_browser_fallback=allow_browser_fallback,
             crawl_details=crawl_details,
+            max_sample_items=max_sample_items,
         )
         robots_notes = self._collect_robots_notes(preview.base_url)
         if robots_notes:
@@ -829,6 +983,7 @@ class SourceDiscoveryService:
         fields: Sequence[ExtractionFieldSpec] = (),
         allow_browser_fallback: bool = False,
         crawl_details: bool = False,
+        max_sample_items: int | None = _MAX_PREVIEW_ITEMS,
     ) -> DiscoveryPreview:
         _validate_discovery_url(url)
         if self._url_validator is not None:
@@ -875,6 +1030,7 @@ class SourceDiscoveryService:
                 target_doc=doc,
                 preset=preset,
                 fields=cleaned_fields,
+                max_sample_items=max_sample_items,
             )
             return preview
 
@@ -888,6 +1044,7 @@ class SourceDiscoveryService:
                 target_doc=doc,
                 preset=preset,
                 fields=cleaned_fields,
+                max_sample_items=max_sample_items,
             )
             return preview
 
@@ -898,6 +1055,7 @@ class SourceDiscoveryService:
             keywords=cleaned_keywords,
             preset=preset,
             fields=cleaned_fields,
+            max_sample_items=max_sample_items,
         )
         if discourse_preview is not None:
             return discourse_preview
@@ -910,6 +1068,7 @@ class SourceDiscoveryService:
                 keywords=cleaned_keywords,
                 preset=preset,
                 fields=cleaned_fields,
+                max_sample_items=max_sample_items,
             )
             if direct_json_preview is not None:
                 return direct_json_preview
@@ -941,6 +1100,7 @@ class SourceDiscoveryService:
                 keywords=cleaned_keywords,
                 preset=preset,
                 fields=cleaned_fields,
+                max_sample_items=max_sample_items,
             )
             if alt_preview is not None:
                 return alt_preview
@@ -954,6 +1114,7 @@ class SourceDiscoveryService:
                 keywords=cleaned_keywords,
                 preset=preset,
                 fields=cleaned_fields,
+                max_sample_items=max_sample_items,
             )
             if promoted_preview is not None:
                 return (
@@ -971,8 +1132,34 @@ class SourceDiscoveryService:
             fields=cleaned_fields,
             allow_browser_fallback=allow_browser_fallback,
             crawl_details=crawl_details,
+            max_sample_items=max_sample_items,
         )
-        extra_notes = (*alt_notes, *xhr_notes)
+
+        # 6. Bounded robots.txt sitemap escape hatch (ONLY when every prior stage failed)
+        sitemap_notes: tuple[str, ...] = ()
+        if (
+            not fallback_preview.contract_passed
+            and self._robots_policy is not None
+            and not (self._cancel_token is not None and self._cancel_token.is_cancelled)
+        ):
+            sitemap_preview, sitemap_notes = self._try_sitemap_fallback(
+                doc=doc,
+                source_id=resolved_id,
+                keywords=cleaned_keywords,
+                preset=preset,
+                fields=cleaned_fields,
+                max_sample_items=max_sample_items,
+            )
+            if sitemap_preview is not None:
+                extra_success_notes = (*alt_notes, *xhr_notes)
+                if extra_success_notes:
+                    return replace(
+                        sitemap_preview,
+                        notes=(*sitemap_preview.notes, *extra_success_notes),
+                    )
+                return sitemap_preview
+
+        extra_notes = (*alt_notes, *xhr_notes, *sitemap_notes)
         if extra_notes:
             return replace(fallback_preview, notes=(*fallback_preview.notes, *extra_notes))
         return fallback_preview
@@ -990,6 +1177,7 @@ class SourceDiscoveryService:
         notes: tuple[str, ...] = (),
         preset: ExtractionPreset = ExtractionPreset.MENTION,
         fields: tuple[ExtractionFieldSpec, ...] = (),
+        max_sample_items: int | None = _MAX_PREVIEW_ITEMS,
     ) -> tuple[DiscoveryPreview, int]:
         default_spec, contract = self._default_spec_loader(connector_type, source_id)
         spec = selector_override if selector_override is not None else default_spec
@@ -1036,11 +1224,14 @@ class SourceDiscoveryService:
                 contract_passed = False
                 violations.append(collapse_msg)
                 all_notes.append(collapse_msg)
+        sample_mentions = (
+            parsed if max_sample_items is None else parsed[: max(0, max_sample_items)]
+        )
         preview = DiscoveryPreview(
             source_id=source_id,
             connector_type=connector_type,
             base_url=base_url,
-            sample_mentions=parsed[:_MAX_PREVIEW_ITEMS],
+            sample_mentions=sample_mentions,
             contract_passed=contract_passed,
             contract_violations=tuple(violations),
             custom_selector_yaml=custom_selector_yaml,
@@ -1061,6 +1252,7 @@ class SourceDiscoveryService:
         keywords: tuple[str, ...],
         preset: ExtractionPreset = ExtractionPreset.MENTION,
         fields: tuple[ExtractionFieldSpec, ...] = (),
+        max_sample_items: int | None = _MAX_PREVIEW_ITEMS,
     ) -> DiscoveryPreview | None:
         origin = _normalized_origin(doc.url)
         posts_url = f"{origin}/posts.json"
@@ -1088,6 +1280,7 @@ class SourceDiscoveryService:
             target_doc=probe_doc,
             preset=preset,
             fields=fields,
+            max_sample_items=max_sample_items,
         )
         return preview
 
@@ -1099,6 +1292,7 @@ class SourceDiscoveryService:
         keywords: tuple[str, ...],
         preset: ExtractionPreset = ExtractionPreset.MENTION,
         fields: tuple[ExtractionFieldSpec, ...] = (),
+        max_sample_items: int | None = _MAX_PREVIEW_ITEMS,
     ) -> DiscoveryPreview | None:
         if not (200 <= doc.status_code <= 299) or not doc.body.strip():
             return None
@@ -1135,6 +1329,7 @@ class SourceDiscoveryService:
             notes=(f"Detected public JSON API ({candidate.item_selector}).",),
             preset=effective_preset,
             fields=effective_fields,
+            max_sample_items=max_sample_items,
         )
         if parsed_count >= 2 and preview.contract_passed:
             return preview
@@ -1148,6 +1343,7 @@ class SourceDiscoveryService:
         keywords: tuple[str, ...],
         preset: ExtractionPreset = ExtractionPreset.MENTION,
         fields: tuple[ExtractionFieldSpec, ...] = (),
+        max_sample_items: int | None = _MAX_PREVIEW_ITEMS,
     ) -> tuple[DiscoveryPreview | None, tuple[str, ...]]:
         notes: list[str] = []
         seen_tokenized: set[str] = set()
@@ -1288,6 +1484,7 @@ class SourceDiscoveryService:
                 ),
                 preset=effective_preset,
                 fields=effective_fields,
+                max_sample_items=max_sample_items,
             )
             if parsed_count >= 2 and preview.contract_passed:
                 return preview, ()
@@ -1305,6 +1502,7 @@ class SourceDiscoveryService:
         keywords: tuple[str, ...],
         preset: ExtractionPreset = ExtractionPreset.MENTION,
         fields: tuple[ExtractionFieldSpec, ...] = (),
+        max_sample_items: int | None = _MAX_PREVIEW_ITEMS,
     ) -> tuple[DiscoveryPreview | None, tuple[str, ...]]:
         notes: list[str] = []
         try:
@@ -1345,6 +1543,7 @@ class SourceDiscoveryService:
                 notes=(*notes, f"Discovered RSS/Atom feed link: {feed_url}"),
                 preset=preset,
                 fields=fields,
+                max_sample_items=max_sample_items,
             )
             if (
                 not preview.contract_passed
@@ -1396,6 +1595,7 @@ class SourceDiscoveryService:
         js_shell_notes: tuple[str, ...],
         preset: ExtractionPreset,
         fields: tuple[ExtractionFieldSpec, ...],
+        max_sample_items: int | None = _MAX_PREVIEW_ITEMS,
     ) -> DiscoveryPreview:
         if candidate_spec.detail_page is not None:
             link_hygiene = assess_selector_hygiene(
@@ -1507,6 +1707,7 @@ class SourceDiscoveryService:
             ),
             preset=preset,
             fields=fields,
+            max_sample_items=max_sample_items,
         )
         return draft_preview
 
@@ -1520,6 +1721,7 @@ class SourceDiscoveryService:
         fields: tuple[ExtractionFieldSpec, ...] = (),
         allow_browser_fallback: bool = False,
         crawl_details: bool = False,
+        max_sample_items: int | None = _MAX_PREVIEW_ITEMS,
     ) -> DiscoveryPreview:
         listing_structured = detect_page_presets(doc.body, include_opengraph=False)
         is_js_shell = detect_js_rendered_shell(doc.body)
@@ -1548,6 +1750,7 @@ class SourceDiscoveryService:
             crawl_details=crawl_details,
             sample_detail_doc=sample_detail_doc,
             is_js_shell=is_js_shell,
+            max_sample_items=max_sample_items,
         )
         post_render_notes: tuple[str, ...] = (
             (
@@ -1582,6 +1785,7 @@ class SourceDiscoveryService:
                 preset=preset,
                 fields=fields,
                 crawl_details=crawl_details,
+                max_sample_items=max_sample_items,
             )
 
         return static_result
@@ -1596,6 +1800,7 @@ class SourceDiscoveryService:
         preset: ExtractionPreset,
         fields: tuple[ExtractionFieldSpec, ...],
         crawl_details: bool,
+        max_sample_items: int | None = _MAX_PREVIEW_ITEMS,
     ) -> DiscoveryPreview:
         """Retry once with headless Playwright when an SSR+CSR shell yields no passing cards."""
         if self._browser_renderer is None:
@@ -1667,6 +1872,7 @@ class SourceDiscoveryService:
                 keywords=keywords,
                 preset=preset,
                 fields=fields,
+                max_sample_items=max_sample_items,
             )
             if promoted_preview is not None and promoted_preview.contract_passed:
                 return replace(promoted_preview, rendered_by_browser=False)
@@ -1679,6 +1885,7 @@ class SourceDiscoveryService:
             fields=fields,
             allow_browser_fallback=True,
             crawl_details=crawl_details,
+            max_sample_items=max_sample_items,
         )
         if rendered_preview.contract_passed:
             merged_notes = (
@@ -1699,6 +1906,7 @@ class SourceDiscoveryService:
         crawl_details: bool = False,
         sample_detail_doc: RawDocument | None = None,
         is_js_shell: bool = False,
+        max_sample_items: int | None = _MAX_PREVIEW_ITEMS,
     ) -> DiscoveryPreview:
         default_spec, _ = self._default_spec_loader(ConnectorType.STATIC_HTML, source_id)
         if not crawl_details:
@@ -1710,6 +1918,7 @@ class SourceDiscoveryService:
                 target_doc=doc,
                 preset=preset,
                 fields=fields,
+                max_sample_items=max_sample_items,
             )
             if default_count >= 1 and default_preview.contract_passed:
                 return default_preview
@@ -1737,6 +1946,7 @@ class SourceDiscoveryService:
                     ),
                     preset=emb_preset,
                     fields=emb_fields,
+                    max_sample_items=max_sample_items,
                 )
                 if emb_count >= 1 and emb_preview.contract_passed:
                     return emb_preview
@@ -1748,6 +1958,7 @@ class SourceDiscoveryService:
                 keywords=keywords,
                 preset=preset,
                 fields=fields,
+                max_sample_items=max_sample_items,
             )
             if dom_preview is not None:
                 return dom_preview
@@ -1779,6 +1990,7 @@ class SourceDiscoveryService:
                 keywords=keywords,
                 preset=preset,
                 fields=fields,
+                max_sample_items=max_sample_items,
             )
             if listing_fallback is not None and listing_fallback.contract_passed:
                 return replace(
@@ -1817,6 +2029,7 @@ class SourceDiscoveryService:
                 js_shell_notes=js_shell_notes,
                 preset=preset,
                 fields=fields,
+                max_sample_items=max_sample_items,
             )
             if zero_cost_detail is not None:
                 return zero_cost_detail
@@ -1828,6 +2041,7 @@ class SourceDiscoveryService:
                     keywords=keywords,
                     preset=preset,
                     fields=fields,
+                    max_sample_items=max_sample_items,
                 )
                 if listing_fallback is not None and listing_fallback.contract_passed:
                     return replace(
@@ -1941,6 +2155,7 @@ class SourceDiscoveryService:
                         js_shell_notes=js_shell_notes,
                         preset=preset,
                         fields=fields,
+                        max_sample_items=max_sample_items,
                     )
                 draft_preview, _ = self._evaluate(
                     connector_type=ConnectorType.STATIC_HTML,
@@ -1953,6 +2168,7 @@ class SourceDiscoveryService:
                     notes=(*js_shell_notes, "Drafted static_html selectors using configured LLM."),
                     preset=preset,
                     fields=fields,
+                    max_sample_items=max_sample_items,
                 )
                 return draft_preview
 
@@ -2022,6 +2238,7 @@ class SourceDiscoveryService:
         js_shell_notes: tuple[str, ...],
         preset: ExtractionPreset,
         fields: tuple[ExtractionFieldSpec, ...],
+        max_sample_items: int | None = _MAX_PREVIEW_ITEMS,
     ) -> DiscoveryPreview | None:
         link_match = self._pick_detail_link_selector(listing_doc, sample_detail_doc)
         if link_match is None:
@@ -2069,6 +2286,7 @@ class SourceDiscoveryService:
                     ),
                     preset=emb_preset,
                     fields=emb_fields,
+                    max_sample_items=max_sample_items,
                 )
                 if parsed_count >= 1 and preview.contract_passed:
                     return preview
@@ -2100,6 +2318,7 @@ class SourceDiscoveryService:
                     ),
                     preset=preset,
                     fields=fields,
+                    max_sample_items=max_sample_items,
                 )
                 product_ok = preset != ExtractionPreset.PRODUCT or (
                     bool(preview.sample_mentions)
@@ -2119,6 +2338,7 @@ class SourceDiscoveryService:
         keywords: tuple[str, ...],
         preset: ExtractionPreset,
         fields: tuple[ExtractionFieldSpec, ...],
+        max_sample_items: int | None = _MAX_PREVIEW_ITEMS,
     ) -> DiscoveryPreview | None:
         if not doc.body.strip():
             return None
@@ -2215,11 +2435,387 @@ class SourceDiscoveryService:
                 notes=note,
                 preset=preset,
                 fields=fields,
+                max_sample_items=max_sample_items,
             )
             if count >= min_items and preview.contract_passed:
                 return preview
 
         return None
+
+    def _validate_sitemap_candidate_url(
+        self,
+        raw_url: str,
+        *,
+        doc_origin: str,
+        notes: list[str],
+        label: str,
+    ) -> str | None:
+        cleaned = raw_url.strip()
+        if not cleaned:
+            return None
+        try:
+            _validate_discovery_url(cleaned)
+            target_origin = _normalized_origin(cleaned)
+        except ValueError:
+            return None
+        if self._url_validator is not None:
+            try:
+                self._url_validator(cleaned)
+            except (PolicyBlockedError, FetchError, ValueError):
+                notes.append(
+                    f"Skipped {label} blocked by URL policy: {sanitize_url_for_note(cleaned)}"
+                )
+                return None
+        if target_origin != doc_origin:
+            return None
+        if self._robots_policy is not None:
+            try:
+                allowed = self._robots_policy.is_allowed(cleaned, self._user_agent)
+            except JobCancelledError:
+                raise
+            except Exception:
+                allowed = False
+            if not allowed:
+                return None
+        return strip_fragment(cleaned)
+
+    @staticmethod
+    def _match_sitemap_item_prefix(url: str) -> str | None:
+        path = (urlsplit(url).path or "").lower()
+        for prefix in _SITEMAP_ITEM_PREFIXES:
+            idx = path.find(prefix)
+            if idx == -1:
+                continue
+            tail = path[idx + len(prefix) :].strip("/")
+            if tail:
+                return prefix
+        return None
+
+    def _evaluate_sitemap_candidate(
+        self,
+        *,
+        sampled_docs: Sequence[RawDocument],
+        base_url: str,
+        source_id: str,
+        keywords: tuple[str, ...],
+        candidate_spec: SelectorConfig,
+        preset: ExtractionPreset,
+        fields: tuple[ExtractionFieldSpec, ...],
+        notes: Sequence[str],
+        max_sample_items: int | None,
+    ) -> DiscoveryPreview | None:
+        try:
+            validated_spec = SelectorConfig.model_validate(
+                candidate_spec.model_dump(mode="python")
+            )
+        except Exception:
+            return None
+        _, contract = self._default_spec_loader(ConnectorType.STATIC_HTML, source_id)
+        source_cfg = SourceConfig(
+            source_id=source_id,
+            connector_type=ConnectorType.STATIC_HTML,
+            base_url=base_url,
+            keywords=keywords,
+            preset=preset,
+            fields=fields,
+        )
+        extraction_schema = resolve_extraction_schema(source_cfg)
+        effective_contract = resolve_effective_contract(
+            contract,
+            source=source_cfg,
+            selector_config=validated_spec,
+        )
+        parser = self._registry.create(ConnectorType.STATIC_HTML, self._fetcher).parser
+        parsed_all: list[RawMention] = []
+        for sample_doc in sampled_docs:
+            parsed_all.extend(parser.parse(sample_doc, source_cfg, validated_spec))
+        if not parsed_all:
+            return None
+
+        baseline = VolumeBaseline(
+            source_id=source_id,
+            window_days=effective_contract.volume_rule.window_days,
+        )
+        report = self._validator.validate(
+            parsed_all,
+            effective_contract,
+            baseline,
+            extraction_schema=extraction_schema,
+        )
+        if not report.passed:
+            return None
+
+        if len(parsed_all) >= 2:
+            unique_urls = {
+                strip_fragment(m.canonical_url)
+                for m in parsed_all
+                if isinstance(m.canonical_url, str) and m.canonical_url.strip()
+            }
+            if len(unique_urls) < max(2, int(len(parsed_all) * 0.5)):
+                return None
+
+        if preset == ExtractionPreset.PRODUCT and validated_spec.embedded_state is None:
+            priced = sum(
+                1 for m in parsed_all if _is_finite_number(m.extra_fields.get("price"))
+            )
+            if priced * 2 < len(parsed_all):
+                return None
+
+        spec_yaml = serialize_selector_yaml(validated_spec)
+        parsed_tuple = tuple(parsed_all)
+        sample_mentions = (
+            parsed_tuple
+            if max_sample_items is None
+            else parsed_tuple[: max(0, max_sample_items)]
+        )
+        return DiscoveryPreview(
+            source_id=source_id,
+            connector_type=ConnectorType.STATIC_HTML,
+            base_url=base_url,
+            sample_mentions=sample_mentions,
+            contract_passed=True,
+            contract_violations=(),
+            custom_selector_yaml=spec_yaml,
+            custom_selector_config=validated_spec,
+            needs_manual_selectors=False,
+            notes=(*notes, "Discovered via robots.txt sitemap fallback ($0 LLM)"),
+            preset=preset,
+            fields=fields,
+            rendered_by_browser=any(d.rendered_by_browser for d in sampled_docs),
+        )
+
+    def _try_sitemap_fallback(
+        self,
+        *,
+        doc: RawDocument,
+        source_id: str,
+        keywords: tuple[str, ...],
+        preset: ExtractionPreset,
+        fields: tuple[ExtractionFieldSpec, ...],
+        max_sample_items: int | None = _MAX_PREVIEW_ITEMS,
+    ) -> tuple[DiscoveryPreview | None, tuple[str, ...]]:
+        if self._robots_policy is None:
+            return None, ()
+        if self._cancel_token is not None and self._cancel_token.is_cancelled:
+            return None, ()
+
+        notes: list[str] = []
+        try:
+            doc_origin = _normalized_origin(doc.url)
+        except ValueError:
+            return None, ()
+
+        try:
+            advertised = self._robots_policy.sitemaps(doc.url)
+        except JobCancelledError:
+            raise
+        except Exception:
+            return None, ()
+        if not advertised:
+            return None, ()
+
+        # Fetch at most 1 top-level sitemap (skipping SSRF/cross-origin/disallowed entries)
+        top_sitemap_url: str | None = None
+        for raw_sm in advertised:
+            valid_sm = self._validate_sitemap_candidate_url(
+                raw_sm, doc_origin=doc_origin, notes=notes, label="sitemap"
+            )
+            if valid_sm is not None:
+                top_sitemap_url = valid_sm
+                break
+        if top_sitemap_url is None:
+            return None, tuple(notes)
+
+        try:
+            sm_doc = self._fetcher.fetch(top_sitemap_url, headers=_SITEMAP_ACCEPT_HEADERS)
+        except JobCancelledError:
+            raise
+        except (PolicyBlockedError, NeedsPaidApiError, FetchError, BrowserUnavailableError):
+            return None, tuple(notes)
+        if sm_doc.not_modified or not sm_doc.body.strip():
+            return None, tuple(notes)
+
+        try:
+            parsed = parse_sitemap_xml(sm_doc.body, source_url=sm_doc.url)
+        except FetchError:
+            return None, tuple(notes)
+
+        effective_sitemap_url = strip_fragment(sm_doc.url)
+        if parsed.kind == "sitemapindex":
+            if self._cancel_token is not None and self._cancel_token.is_cancelled:
+                return None, tuple(notes)
+            hints = _SITEMAP_CHILD_HINTS.get(preset, frozenset())
+            ranked_children = sorted(
+                parsed.child_sitemaps,
+                key=lambda child: (
+                    0
+                    if (set(re.findall(r"[a-z]+", (urlsplit(child).path or "").lower())) & hints)
+                    else 1,
+                    child,
+                ),
+            )
+            child_url: str | None = None
+            for cand_child in ranked_children:
+                valid_child = self._validate_sitemap_candidate_url(
+                    cand_child, doc_origin=doc_origin, notes=notes, label="child sitemap"
+                )
+                if valid_child is not None:
+                    child_url = valid_child
+                    break
+            if child_url is None:
+                return None, tuple(notes)
+            try:
+                child_doc = self._fetcher.fetch(child_url, headers=_SITEMAP_ACCEPT_HEADERS)
+            except JobCancelledError:
+                raise
+            except (PolicyBlockedError, NeedsPaidApiError, FetchError, BrowserUnavailableError):
+                return None, tuple(notes)
+            if child_doc.not_modified or not child_doc.body.strip():
+                return None, tuple(notes)
+            try:
+                parsed = parse_sitemap_xml(child_doc.body, source_url=child_doc.url)
+            except FetchError:
+                return None, tuple(notes)
+            if parsed.kind != "urlset":
+                return None, tuple(notes)
+            effective_sitemap_url = strip_fragment(child_doc.url)
+
+        clusters: dict[str, list[SitemapUrlEntry]] = {}
+        seen_locs: set[str] = set()
+        for entry in parsed.urls:
+            cleaned_loc = strip_fragment(entry.loc.strip())
+            if not cleaned_loc or cleaned_loc in seen_locs:
+                continue
+            try:
+                _validate_discovery_url(cleaned_loc)
+                entry_origin = _normalized_origin(cleaned_loc)
+            except ValueError:
+                continue
+            if entry_origin != doc_origin:
+                continue
+            prefix = self._match_sitemap_item_prefix(cleaned_loc)
+            if prefix is None:
+                continue
+            seen_locs.add(cleaned_loc)
+            clusters.setdefault(prefix, []).append(
+                SitemapUrlEntry(loc=cleaned_loc, lastmod=entry.lastmod)
+            )
+
+        if not clusters:
+            return None, tuple(notes)
+
+        preferred_prefixes = set(_PRESET_SITEMAP_PREFIXES.get(preset, ()))
+        best_prefix = max(
+            clusters,
+            key=lambda pfx: (
+                1 if pfx in preferred_prefixes else 0,
+                len(clusters[pfx]),
+                -_SITEMAP_ITEM_PREFIXES.index(pfx),
+            ),
+        )
+        cluster_entries = clusters[best_prefix]
+        epoch_min = datetime.min.replace(tzinfo=UTC)
+        dated = sorted(
+            (e for e in cluster_entries if e.lastmod is not None),
+            key=lambda e: (e.lastmod if e.lastmod is not None else epoch_min, e.loc),
+            reverse=True,
+        )
+        undated = [e for e in cluster_entries if e.lastmod is None]
+        ordered_candidates = [*dated, *undated]
+
+        sampled_docs: list[RawDocument] = []
+        attempted = 0
+        for entry in ordered_candidates:
+            if len(sampled_docs) >= _MAX_SITEMAP_SAMPLE_ITEMS or attempted >= 6:
+                break
+            if self._cancel_token is not None and self._cancel_token.is_cancelled:
+                return None, tuple(notes)
+            valid_item = self._validate_sitemap_candidate_url(
+                entry.loc, doc_origin=doc_origin, notes=notes, label="sitemap item"
+            )
+            if valid_item is None:
+                continue
+            attempted += 1
+            try:
+                item_doc = self._fetcher.fetch(valid_item)
+            except JobCancelledError:
+                raise
+            except (PolicyBlockedError, NeedsPaidApiError, FetchError, BrowserUnavailableError):
+                continue
+            if item_doc.not_modified or not item_doc.body.strip():
+                continue
+            sampled_docs.append(item_doc.model_copy(update={"crawl_stage": "detail"}))
+
+        if not sampled_docs:
+            return None, tuple(notes)
+
+        url_pattern = rf"{re.escape(best_prefix)}[^/?#]+"
+        sitemap_spec = SitemapSpec(
+            sitemap_url=effective_sitemap_url,
+            url_pattern=url_pattern,
+            max_urls=20,
+            same_origin_only=True,
+            skip_known_urls=True,
+            use_lastmod_checkpoint=True,
+        )
+
+        # Strategy A: Tier 0 embedded state (JSON-LD / hydration state)
+        embedded_match = discover_embedded_state_with_schema(
+            sampled_docs[0].body,
+            source_id=source_id,
+            base_url=sampled_docs[0].url,
+            preset=preset,
+            fields=fields,
+        )
+        if embedded_match is not None:
+            emb_spec, _, _, emb_preset, emb_fields = embedded_match
+            sitemap_emb_spec = emb_spec.model_copy(
+                update={
+                    "detail_page": None,
+                    "load_more": None,
+                    "sitemap": sitemap_spec,
+                }
+            )
+            emb_preview = self._evaluate_sitemap_candidate(
+                sampled_docs=sampled_docs,
+                base_url=doc.url,
+                source_id=source_id,
+                keywords=keywords,
+                candidate_spec=sitemap_emb_spec,
+                preset=emb_preset,
+                fields=emb_fields,
+                notes=notes,
+                max_sample_items=max_sample_items,
+            )
+            if emb_preview is not None:
+                return emb_preview, ()
+
+        # Strategy B: Deterministic detail-page structured metadata extraction
+        meta_match = _synthesize_detail_metadata_spec(
+            sample_detail_doc=sampled_docs[0],
+            link_selector=None,
+            source_id=source_id,
+            preset=preset,
+            fields=fields,
+            sitemap=sitemap_spec,
+        )
+        if meta_match is not None:
+            meta_spec, _ = meta_match
+            meta_preview = self._evaluate_sitemap_candidate(
+                sampled_docs=sampled_docs,
+                base_url=doc.url,
+                source_id=source_id,
+                keywords=keywords,
+                candidate_spec=meta_spec,
+                preset=preset,
+                fields=fields,
+                notes=notes,
+                max_sample_items=max_sample_items,
+            )
+            if meta_preview is not None:
+                return meta_preview, ()
+
+        return None, tuple(notes)
 
     def _load_playbook(self, url: str) -> SitePlaybook | None:
         if self._memory_store is None:

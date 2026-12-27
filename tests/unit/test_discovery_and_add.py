@@ -631,7 +631,15 @@ def test_cli_add_missing_config_yes_autosuffix_and_manual_fallback(
         ["add", rss_url_2, "--config", str(cfg_path), "--yes"],
     )
     assert add2.exit_code == 0, add2.output
-    assert "blog-example-com_2" in add2.output
+    assert "blog-example-com-changelog" in add2.output
+
+    # Duplicate path collision falls back cleanly to _2
+    add2_dup = _RUNNER.invoke(
+        cli_mod.app,
+        ["add", rss_url_2, "--config", str(cfg_path), "--yes"],
+    )
+    assert add2_dup.exit_code == 0, add2_dup.output
+    assert "blog-example-com-changelog_2" in add2_dup.output
 
     # 3. No-LLM static_html fallback: decline exits 0 without modifying config
     before_decline = cfg_path.read_text(encoding="utf-8")
@@ -653,7 +661,8 @@ def test_cli_add_missing_config_yes_autosuffix_and_manual_fallback(
     raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     assert [s["source_id"] for s in raw_cfg["sources"]] == [
         "blog-example-com",
-        "blog-example-com_2",
+        "blog-example-com-changelog",
+        "blog-example-com-changelog_2",
         "manual-example-com",
     ]
 
