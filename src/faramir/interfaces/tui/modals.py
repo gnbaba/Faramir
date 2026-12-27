@@ -16,6 +16,7 @@ from textual.worker import Worker, WorkerState
 
 from faramir.connectors.discovery import DiscoveryPreview
 from faramir.connectors.registry import build_default_registry
+from faramir.domain.changes import ChangeEvent, ChangeEventType
 from faramir.domain.enums import ConnectorType
 from faramir.domain.models import Mention
 from faramir.domain.schemas import (
@@ -50,6 +51,7 @@ from faramir.interfaces.tui.llm_modal import (
 
 __all__ = [
     "AddSourceModal",
+    "ChangesModal",
     "ConfirmRemoveModal",
     "DiscoveryContextLike",
     "DiscoveryFactory",
@@ -791,3 +793,121 @@ class ConfirmRemoveModal(ModalScreen[bool]):
     @on(Button.Pressed, "#btn-confirm-remove")
     def _on_confirm_pressed(self) -> None:
         self.dismiss(True)
+
+
+_CHANGE_TYPE_COLORS: dict[ChangeEventType, str] = {
+    ChangeEventType.ADDED: "#a6e3a1",
+    ChangeEventType.CHANGED: "#f9e2af",
+    ChangeEventType.REMOVED: "#f38ba8",
+}
+
+
+def _format_modal_change_transition(event: ChangeEvent) -> str:
+    if event.event_type == ChangeEventType.ADDED:
+        return f"+ {_truncate_cell(event.new_value or event.title or '-', 34)}"
+    if event.event_type == ChangeEventType.REMOVED:
+        return f"- {_truncate_cell(event.old_value or event.title or '-', 34)}"
+    old_part = _truncate_cell(event.old_value or "-", 16)
+    new_part = _truncate_cell(event.new_value or "-", 16)
+    return f"{old_part} -> {new_part}"
+
+
+class ChangesModal(ModalScreen[None]):
+    """Modal displaying recent detected ChangeEvents for a source or the full workspace."""
+
+    DEFAULT_CSS = """
+    ChangesModal {
+        align: center middle;
+        background: #11111b 78%;
+    }
+    #changes-modal-card {
+        width: 92%;
+        max-width: 108;
+        height: 86%;
+        max-height: 94%;
+        padding: 0 1;
+    }
+    #changes-empty {
+        color: #a6adc8;
+        margin-bottom: 1;
+    }
+    #changes-table {
+        height: 1fr;
+        width: 1fr;
+        background: #1e1e2e;
+        border: round #45475a;
+    }
+    #changes-actions {
+        margin-top: 0;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "close", "Close", show=False)]
+
+    def __init__(
+        self,
+        *,
+        events: Sequence[ChangeEvent],
+        source_id: str | None = None,
+    ) -> None:
+        super().__init__()
+        self._events = tuple(events)
+        self._source_id = source_id
+
+    def compose(self) -> ComposeResult:
+        scope_label = f"source '{self._source_id}'" if self._source_id else "all sources"
+        card = Vertical(id="changes-modal-card", classes="modal-card")
+        card.border_title = f"Detected Changes — {self._source_id or 'All Sources'}"
+        with card:
+            yield Static(
+                f"{len(self._events)} recent change event(s) for {scope_label}.",
+                classes="modal-subtitle",
+                markup=False,
+            )
+            empty_notice = Static(
+                "No change events recorded yet for this scope.",
+                id="changes-empty",
+                markup=False,
+            )
+            empty_notice.display = len(self._events) == 0
+            yield empty_notice
+            table: DataTable[str] = DataTable(
+                id="changes-table",
+                cursor_type="row",
+                zebra_stripes=True,
+            )
+            table.display = len(self._events) > 0
+            yield table
+            with Horizontal(id="changes-actions", classes="modal-actions"):
+                yield Button("Close", id="btn-changes-close", classes="btn-primary")
+
+    def on_mount(self) -> None:
+        table = self.query_one("#changes-table", DataTable)
+        table.add_columns("Detected", "Source", "Type", "Field", "Old -> New", "Delta", "Item")
+        for ev in self._events:
+            detected = ev.detected_at.strftime("%m-%d %H:%M")
+            color = _CHANGE_TYPE_COLORS.get(ev.event_type, "#cdd6f4")
+            type_badge = f"[{color}]{escape(ev.event_type.value)}[/]"
+            delta = f"{ev.delta_pct:+.1f}%" if ev.delta_pct is not None else "-"
+            item_label = _truncate_cell(ev.title or ev.external_id, 28)
+            table.add_row(
+                escape(detected),
+                escape(ev.source_id),
+                type_badge,
+                escape(ev.field_name or "-"),
+                escape(_format_modal_change_transition(ev)),
+                escape(delta),
+                escape(item_label),
+                key=str(ev.event_id),
+            )
+        if self._events:
+            table.focus()
+        else:
+            self.query_one("#btn-changes-close", Button).focus()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#btn-changes-close")
+    def _on_close_pressed(self) -> None:
+        self.dismiss(None)

@@ -3,13 +3,16 @@ from __future__ import annotations
 import logging
 import signal
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from types import FrameType
 from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
 
-from faramir.domain.enums import AutoHealMode, QuarantineStatus, RunStatus
+from faramir.domain.contracts import HealthAlert
+from faramir.domain.enums import AlertSeverity, AutoHealMode, QuarantineStatus, RunStatus
 from faramir.domain.models import ScrapeRun, SourceConfig
 from faramir.healing.loop import HealOutcome
 from faramir.healing.replay import ReplayOutcome
@@ -18,6 +21,7 @@ from faramir.interfaces.bootstrap import (
     AppContainer,
     _emit_deferred_quarantine_or_recovery_alert,
     build_healing_verification_inputs,
+    dispatch_post_run_deliveries,
     format_selector_version,
     promote_replayed_scrape_run,
     resolve_default_fixtures_dir,
@@ -31,6 +35,18 @@ logger = logging.getLogger(__name__)
 
 _HEALED_STATUSES = frozenset({"healed_from_memory", "healed_by_structural", "healed_by_llm"})
 _NON_POISONING_STATUSES = frozenset({"skipped_interstitial", "cancelled"})
+
+
+@dataclass(frozen=True, slots=True)
+class _CycleSourceOutcome:
+    source_id: str
+    status: str
+    items_upserted: int = 0
+    not_modified: bool = False
+    changes_added: int = 0
+    changes_changed: int = 0
+    changes_removed: int = 0
+    errored: bool = False
 
 
 def _auto_heal_source_and_promote(
@@ -172,6 +188,8 @@ class SourceScheduler:
         )
         self._attempted_heal_fingerprints: dict[str, str] = {}
         self._heal_guard_lock = threading.Lock()
+        self._cycle_lock = threading.Lock()
+        self._pending_cycle_outcomes: dict[str, _CycleSourceOutcome] = {}
         self._stop_event = threading.Event()
         self._health_server: HealthServer | None = None
         self._scheduler: BackgroundScheduler | None = None
@@ -296,7 +314,141 @@ class SourceScheduler:
                 )
             return None
 
-    def _run_job(self, source: SourceConfig) -> None:
+    def _build_cycle_outcome(
+        self,
+        source: SourceConfig,
+        run: ScrapeRun | None,
+        *,
+        errored: bool = False,
+    ) -> _CycleSourceOutcome:
+        if errored or run is None:
+            return _CycleSourceOutcome(
+                source_id=source.source_id,
+                status="failed",
+                errored=True,
+            )
+        is_304 = run.http_not_modified > 0 and run.items_upserted == 0
+        raw_added = run.run_meta.get("changes_added", 0)
+        raw_changed = run.run_meta.get("changes_changed", 0)
+        raw_removed = run.run_meta.get("changes_removed", 0)
+        return _CycleSourceOutcome(
+            source_id=source.source_id,
+            status=run.status.value,
+            items_upserted=run.items_upserted,
+            not_modified=is_304,
+            changes_added=raw_added if isinstance(raw_added, int) else 0,
+            changes_changed=raw_changed if isinstance(raw_changed, int) else 0,
+            changes_removed=raw_removed if isinstance(raw_removed, int) else 0,
+            errored=run.status in {RunStatus.FAILED, RunStatus.QUARANTINED},
+        )
+
+    def _emit_cycle_digest(self, outcomes: Sequence[_CycleSourceOutcome]) -> None:
+        if not self._container.config.cycle_digest or not outcomes:
+            return
+        succeeded = sum(
+            1
+            for item in outcomes
+            if item.status == RunStatus.SUCCEEDED.value and not item.not_modified
+        )
+        not_modified = sum(1 for item in outcomes if item.not_modified)
+        quarantined = sum(1 for item in outcomes if item.status == RunStatus.QUARANTINED.value)
+        failed = sum(
+            1
+            for item in outcomes
+            if item.status not in {RunStatus.SUCCEEDED.value, RunStatus.QUARANTINED.value}
+        )
+        total_upserted = sum(item.items_upserted for item in outcomes)
+        total_added = sum(item.changes_added for item in outcomes)
+        total_changed = sum(item.changes_changed for item in outcomes)
+        total_removed = sum(item.changes_removed for item in outcomes)
+        has_errors = quarantined > 0 or failed > 0
+
+        severity = AlertSeverity.WARNING if has_errors else AlertSeverity.INFO
+        title = (
+            f"Cycle digest: {len(outcomes)} source(s) "
+            f"({succeeded} ok, {not_modified} 304, {quarantined} quar, {failed} fail)"
+        )
+        lines = [
+            f"Summary: upserted={total_upserted} "
+            f"changes=+{total_added}/~{total_changed}/-{total_removed}",
+        ]
+        for item in outcomes[:15]:
+            status_label = "304" if item.not_modified else item.status
+            lines.append(
+                f"  - {item.source_id}: {status_label} "
+                f"(upserted={item.items_upserted}, "
+                f"+{item.changes_added}/~{item.changes_changed}/-{item.changes_removed})"
+            )
+        if len(outcomes) > 15:
+            lines.append(f"  ... and {len(outcomes) - 15} more")
+
+        try:
+            self._container.alert_sink.send(
+                HealthAlert(
+                    source_id="faramir-cycle",
+                    severity=severity,
+                    title=title,
+                    message="\n".join(lines),
+                    created_at=datetime.now(UTC),
+                    details={
+                        "sources_run": len(outcomes),
+                        "succeeded": succeeded,
+                        "not_modified": not_modified,
+                        "quarantined": quarantined,
+                        "failed": failed,
+                        "items_upserted": total_upserted,
+                        "changes_added": total_added,
+                        "changes_changed": total_changed,
+                        "changes_removed": total_removed,
+                    },
+                )
+            )
+        except Exception as exc:
+            logger.warning("Failed to dispatch cycle digest alert: %s", exc)
+
+    def _record_interval_cycle_outcome(self, outcome: _CycleSourceOutcome) -> None:
+        if not self._container.config.cycle_digest:
+            return
+        expected_ids = {src.source_id for src in self._scheduled_sources()}
+        if not expected_ids:
+            return
+        ready_batch: list[_CycleSourceOutcome] | None = None
+        with self._cycle_lock:
+            self._pending_cycle_outcomes[outcome.source_id] = outcome
+            if expected_ids.issubset(self._pending_cycle_outcomes):
+                ready_batch = [
+                    self._pending_cycle_outcomes[src.source_id]
+                    for src in self._scheduled_sources()
+                    if src.source_id in self._pending_cycle_outcomes
+                ]
+                self._pending_cycle_outcomes.clear()
+        if ready_batch:
+            self._emit_cycle_digest(ready_batch)
+
+    def run_cycle(
+        self,
+        sources: Sequence[SourceConfig] | None = None,
+    ) -> tuple[ScrapeRun | None, ...]:
+        """Run one full cycle across sources and emit one aggregated cycle digest if enabled."""
+        targets = tuple(self._scheduled_sources() if sources is None else sources)
+        runs: list[ScrapeRun | None] = []
+        outcomes: list[_CycleSourceOutcome] = []
+        for source in targets:
+            if self._stop_event.is_set():
+                break
+            run, outcome = self._execute_job(source, record_interval_cycle=False)
+            runs.append(run)
+            outcomes.append(outcome)
+        if outcomes:
+            self._emit_cycle_digest(outcomes)
+        return tuple(runs)
+
+    def _execute_job(
+        self,
+        source: SourceConfig,
+        *,
+        record_interval_cycle: bool = True,
+    ) -> tuple[ScrapeRun | None, _CycleSourceOutcome]:
         try:
             defer_in_scheduler = (
                 self._source_runner is run_single_source
@@ -318,6 +470,7 @@ class SourceScheduler:
                 run.items_fetched,
                 run.items_upserted,
             )
+            promoted_in_scheduler = False
             if (
                 self._auto_heal
                 and run.status == RunStatus.QUARANTINED
@@ -325,6 +478,7 @@ class SourceScheduler:
             ):
                 updated_run = self._maybe_auto_heal(source, run=run)
                 if updated_run is not None:
+                    promoted_in_scheduler = updated_run.status == RunStatus.SUCCEEDED
                     run = updated_run
             if defer_in_scheduler and run.run_meta.get("quarantine_alert_deferred"):
                 _emit_deferred_quarantine_or_recovery_alert(
@@ -333,12 +487,34 @@ class SourceScheduler:
                     run,
                     fallback_status="skipped",
                 )
+            if (
+                (self._source_runner is not run_single_source or promoted_in_scheduler)
+                and (source.post_run_recipes or source.post_run_webhooks)
+            ):
+                dispatch_post_run_deliveries(
+                    config_path=None,
+                    config=self._container.config,
+                    source=source,
+                    run=run,
+                    container=self._container,
+                )
+            outcome = self._build_cycle_outcome(source, run)
+            if record_interval_cycle:
+                self._record_interval_cycle_outcome(outcome)
+            return run, outcome
         except Exception as exc:
             logger.exception(
                 "Scheduled run raised unhandled error for source=%s (%s)",
                 source.source_id,
                 type(exc).__name__,
             )
+            outcome = self._build_cycle_outcome(source, None, errored=True)
+            if record_interval_cycle:
+                self._record_interval_cycle_outcome(outcome)
+            return None, outcome
+
+    def _run_job(self, source: SourceConfig) -> None:
+        self._execute_job(source, record_interval_cycle=True)
 
     def _install_signal_handlers(self) -> list[tuple[int, Any]]:
         if threading.current_thread() is not threading.main_thread():
@@ -390,10 +566,7 @@ class SourceScheduler:
                 )
 
             if self._run_on_start:
-                for source in sources:
-                    if self._stop_event.is_set():
-                        break
-                    self._run_job(source)
+                self.run_cycle(sources)
 
             if not self._stop_event.is_set():
                 scheduler.start()

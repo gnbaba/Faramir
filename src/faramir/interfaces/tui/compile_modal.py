@@ -9,10 +9,11 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Select, SelectionList, Static
+from textual.widgets import Button, Checkbox, Input, Select, SelectionList, Static
 from textual.widgets.selection_list import Selection
 from textual.worker import Worker, WorkerState, get_current_worker
 
+from faramir.domain.changes import ChangeEventType
 from faramir.domain.compile import (
     CORE_COMPILE_COLUMNS,
     DEFAULT_COMPILE_CORE_COLUMNS,
@@ -35,7 +36,11 @@ from faramir.infrastructure.recipes import (
     save_recipe,
 )
 from faramir.pipeline.compiler import MentionCompiler
-from faramir.ports.repositories import MentionRepository
+from faramir.ports.repositories import (
+    ChangeEventRepository,
+    MentionRepository,
+    RunRepository,
+)
 
 _NEW_RECIPE_VALUE = ""
 
@@ -51,9 +56,13 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
         mention_repo: MentionRepository,
         config_path: Path,
         configured_source_ids: Sequence[str] = (),
+        change_repo: ChangeEventRepository | None = None,
+        run_repo: RunRepository | None = None,
     ) -> None:
         super().__init__()
         self._mention_repo = mention_repo
+        self._change_repo = change_repo
+        self._run_repo = run_repo
         self._config_path = config_path
         self._recipes_dir = recipes_dir_for_config(config_path)
         self._exports_dir = exports_dir_for_config(config_path)
@@ -63,6 +72,7 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
         self._saved_recipes: list[CompileRecipe] = []
         self._syncing_form = False
         self._last_format_value: str = CompileFormat.CSV.value
+        self._active_change_event_types: tuple[ChangeEventType, ...] = ()
         self._last_preview_key: (
             tuple[CompileFormat, tuple[str, ...], CompileFilter] | None
         ) = None
@@ -216,6 +226,13 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
                         classes="compile-input",
                     )
 
+                yield Checkbox(
+                    "Changed only (delta)",
+                    value=False,
+                    id="compile-changed-only",
+                    compact=True,
+                )
+
             yield Static("Preview: calculating...", id="compile-preview-status", markup=False)
             with Horizontal(classes="modal-actions", id="compile-actions"):
                 yield Button("Compile", id="btn-compile-run", classes="btn-primary")
@@ -279,6 +296,10 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
 
             self.query_one("#compile-recipe-name", Input).value = recipe.name
             self.query_one("#compile-output-filename", Input).value = recipe.output_filename or ""
+            changed_cb = self.query_one("#compile-changed-only", Checkbox)
+            with changed_cb.prevent(Checkbox.Changed):
+                changed_cb.value = recipe.filters.changed_only
+            self._active_change_event_types = recipe.filters.change_event_types
         finally:
             self._syncing_form = False
 
@@ -321,6 +342,11 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
         if not self._syncing_form:
             self._trigger_preview()
 
+    @on(Checkbox.Changed, "#compile-changed-only")
+    def _on_changed_only_toggled(self) -> None:
+        if not self._syncing_form:
+            self._trigger_preview()
+
     def _build_recipe_from_form(self, *, require_slug: bool = False) -> CompileRecipe:
         sources_list: SelectionList[str] = self.query_one("#compile-sources-list", SelectionList)
         columns_list: SelectionList[str] = self.query_one("#compile-columns-list", SelectionList)
@@ -338,6 +364,7 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
 
         raw_filename = self.query_one("#compile-output-filename", Input).value.strip()
         output_filename = raw_filename or None
+        changed_only = bool(self.query_one("#compile-changed-only", Checkbox).value)
 
         return CompileRecipe(
             name=name,
@@ -347,6 +374,8 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
                 source_ids=selected_sources,
                 deduplicate=dedupe,
                 sort_order=sort_order,
+                changed_only=changed_only,
+                change_event_types=self._active_change_event_types if changed_only else (),
             ),
             output_filename=output_filename,
         )
@@ -383,7 +412,11 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
         if worker.is_cancelled or not self.is_mounted:
             return
         try:
-            dataset = MentionCompiler(self._mention_repo).preview(recipe)
+            dataset = MentionCompiler(
+                self._mention_repo,
+                change_repo=self._change_repo,
+                run_repo=self._run_repo,
+            ).preview(recipe)
         except Exception as exc:
             if worker.is_cancelled or not self.is_mounted:
                 return
@@ -435,7 +468,11 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
         if worker.is_cancelled or not self.is_mounted:
             return
         try:
-            dataset = MentionCompiler(self._mention_repo).preview(recipe)
+            dataset = MentionCompiler(
+                self._mention_repo,
+                change_repo=self._change_repo,
+                run_repo=self._run_repo,
+            ).preview(recipe)
             if worker.is_cancelled or not self.is_mounted:
                 return
             destination = resolve_recipe_output_path(self._exports_dir, recipe)

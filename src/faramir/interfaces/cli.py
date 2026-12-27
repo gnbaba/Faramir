@@ -105,6 +105,7 @@ from faramir.interfaces.bootstrap import (
     build_initial_config_yaml,
     build_mcp_client_config,
     build_source_config_from_preview,
+    collect_source_trust_snapshots,
     derive_fixture_base_url,
     discover_fixture_cases,
     ensure_mcp_workspace_initialized,
@@ -115,12 +116,14 @@ from faramir.interfaces.bootstrap import (
     is_sqlite_url,
     persist_discovery_memory,
     persist_discovery_playbook,
+    remove_source_from_config,
     resolve_default_fixtures_dir,
     resolve_default_migrations_dir,
     resolve_source_contract,
     rollback_source_selector,
     run_configured_sources,
     seed_source_selectors,
+    update_source_auto_heal_in_config,
     write_config_safely,
 )
 from faramir.interfaces.console import (
@@ -1464,6 +1467,92 @@ def add(
 
 
 @app.command()
+def remove(
+    source_id: Annotated[
+        str,
+        typer.Argument(help="Configured source_id to remove from config.yaml."),
+    ],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Remove source without interactive confirmation."),
+    ] = False,
+) -> None:
+    """Remove a source from config.yaml atomically while preserving historical DB rows."""
+    resolved_config = resolve_config_path(config)
+    app_config = _load_config_or_exit(resolved_config)
+    clean_id = source_id.strip()
+    if not any(src.source_id == clean_id for src in app_config.sources):
+        typer.echo(f"Unknown source_id: {clean_id}", err=True)
+        raise typer.Exit(code=2)
+
+    if not yes:
+        confirmed = typer.confirm(
+            f"Remove source '{clean_id}' from {resolved_config}? "
+            "Historical mentions in the database will be preserved.",
+            default=False,
+        )
+        if not confirmed:
+            typer.echo("Cancelled; config.yaml was not modified.")
+            return
+
+    try:
+        remove_source_from_config(config_path=resolved_config, source_id=clean_id)
+    except (OSError, ValueError, ValidationError, yaml.YAMLError) as exc:
+        typer.echo(f"Remove failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        f"Removed source '{clean_id}' from {resolved_config} (historical DB rows preserved)."
+    )
+
+
+@app.command(name="auto-heal")
+def auto_heal_command(
+    source_id: Annotated[
+        str,
+        typer.Argument(help="Configured source_id to update in config.yaml."),
+    ],
+    mode: Annotated[
+        str,
+        typer.Argument(help="Per-source inline auto-heal mode: off, deterministic, or full."),
+    ],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
+) -> None:
+    """Update a source's inline auto_heal mode in config.yaml atomically."""
+    try:
+        parsed_mode = AutoHealMode(mode.strip().lower())
+    except ValueError as exc:
+        valid = ", ".join(member.value for member in AutoHealMode)
+        raise typer.BadParameter(
+            f"Invalid auto-heal mode {mode!r}. Expected one of: {valid}."
+        ) from exc
+
+    resolved_config = resolve_config_path(config)
+    app_config = _load_config_or_exit(resolved_config)
+    clean_id = source_id.strip()
+    if not any(src.source_id == clean_id for src in app_config.sources):
+        typer.echo(f"Unknown source_id: {clean_id}", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        update_source_auto_heal_in_config(resolved_config, clean_id, parsed_mode)
+    except (OSError, ValueError, ValidationError, yaml.YAMLError) as exc:
+        typer.echo(f"Auto-heal update failed: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        f"Updated auto_heal for '{clean_id}' to '{parsed_mode.value}' in {resolved_config}."
+    )
+
+
+@app.command()
 def status(
     ctx: typer.Context,
     config: Annotated[
@@ -1474,8 +1563,12 @@ def status(
         str | None,
         typer.Option("--source", help="Show status only for the specified source_id."),
     ] = None,
+    plain: Annotated[
+        bool,
+        typer.Option("--plain", help="Disable Rich tables, colors, and spinners."),
+    ] = False,
 ) -> None:
-    """Show per-source operational status directly from the configured database."""
+    """Show per-source operational status and Trust Signals directly from the database."""
     resolved_config = resolve_config_path(config)
     app_config = _load_config_or_exit(resolved_config)
     if source is not None:
@@ -1487,36 +1580,37 @@ def status(
     else:
         targets = app_config.sources
 
-    rich_enabled = _use_rich(ctx)
+    rich_enabled = _use_rich(ctx) and not plain
     try:
         with (
             status_spinner("Loading source status...", enabled=rich_enabled),
             build_db_container(app_config) as db,
         ):
-            latest_runs = db.run_repo.get_latest_runs_by_source(source_id=source)
-            mention_counts = db.mention_repo.count_by_source(source_id=source)
-            pending_counts = db.quarantine_repo.count_pending_by_source(source_id=source)
+            snapshots = collect_source_trust_snapshots(db, targets, source_id=source)
             rows: list[SourceStatusRow] = []
-            for src in targets:
-                latest = latest_runs.get(src.source_id)
-                active_sel = db.selector_repo.get_active(src.source_id)
+            for snap in snapshots:
                 rows.append(
                     SourceStatusRow(
-                        source_id=src.source_id,
-                        connector=src.connector_type.value,
-                        last_status=latest.status.value if latest is not None else "never",
+                        source_id=snap.source_id,
+                        connector=snap.connector_type.value,
+                        last_status=snap.last_status,
                         last_run=(
-                            latest.started_at.strftime("%Y-%m-%d %H:%M UTC")
-                            if latest is not None
+                            snap.latest_run.started_at.strftime("%Y-%m-%d %H:%M UTC")
+                            if snap.latest_run is not None
                             else "never"
                         ),
-                        mentions=mention_counts.get(src.source_id, 0),
-                        active_selector=(
-                            format_selector_version(active_sel)
-                            if active_sel is not None
-                            else "unseeded"
-                        ),
-                        pending_quarantine=pending_counts.get(src.source_id, 0),
+                        mentions=snap.total_mentions,
+                        active_selector=snap.selector_version or "unseeded",
+                        pending_quarantine=snap.pending_quarantine,
+                        items_fetched=snap.items_fetched,
+                        baseline_ratio=snap.baseline_ratio,
+                        baseline_run_count=snap.baseline_run_count,
+                        field_fill_rates=snap.field_fill_rates,
+                        selector_origin=snap.selector_origin,
+                        recent_changes_24h=snap.recent_changes_24h,
+                        dropped_reasons=snap.dropped_reasons,
+                        near_duplicates_clustered=snap.near_duplicates_clustered,
+                        http_not_modified=snap.http_not_modified,
                     )
                 )
     except Exception as exc:
@@ -1836,6 +1930,24 @@ def run(
             typer.echo(
                 f"  auto-heal ({scrape_run.source_id}, mode={ah_mode}): {ah_status}"
             )
+
+    for scrape_run in runs:
+        exported = scrape_run.run_meta.get("post_run_exported_files")
+        webhooks_sent = scrape_run.run_meta.get("post_run_webhooks_sent")
+        delivery_errors = scrape_run.run_meta.get("post_run_errors")
+        if exported or webhooks_sent or delivery_errors:
+            parts: list[str] = []
+            if isinstance(exported, list) and exported:
+                parts.append(f"exported={','.join(str(x) for x in exported)}")
+            if isinstance(webhooks_sent, int) and webhooks_sent > 0:
+                parts.append(f"webhooks_sent={webhooks_sent}")
+            if isinstance(delivery_errors, list) and delivery_errors:
+                parts.append(f"errors={len(delivery_errors)}")
+            if parts:
+                typer.echo(f"  post-run ({scrape_run.source_id}): {' '.join(parts)}")
+            if isinstance(delivery_errors, list):
+                for err_line in delivery_errors:
+                    typer.echo(f"    post-run warning: {err_line}", err=True)
 
     if any(scrape_run.status in _FAILED_RUN_STATUSES for scrape_run in runs):
         raise typer.Exit(code=1)
@@ -2396,6 +2508,20 @@ def compile_mentions(
         str | None,
         typer.Option("--save-recipe", help="Save effective settings as recipes/<slug>.yaml."),
     ] = None,
+    changed_only: Annotated[
+        bool | None,
+        typer.Option(
+            "--changed-only/--no-changed-only",
+            help="Export only items with detected change events (delta compile).",
+        ),
+    ] = None,
+    change_type: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--change-type",
+            help="Filter changed-only events by type: added, changed, or removed (repeatable).",
+        ),
+    ] = None,
 ) -> None:
     """Compile multi-source mentions into CSV, JSON, JSONL, Markdown, Obsidian, Excel, or RSS."""
     resolved_config = resolve_config_path(config)
@@ -2408,11 +2534,12 @@ def compile_mentions(
         for item in saved:
             src_label = ",".join(item.filters.source_ids) if item.filters.source_ids else "all"
             col_label = str(len(item.columns)) if item.columns else "default"
+            delta_suffix = " changed_only=true" if item.filters.changed_only else ""
             desc_suffix = f" - {item.description}" if item.description else ""
             typer.echo(
                 f"{item.name}: format={item.format.value} sources={src_label} "
                 f"columns={col_label} dedupe={item.filters.deduplicate.value} "
-                f"limit={item.filters.limit}{desc_suffix}"
+                f"limit={item.filters.limit}{delta_suffix}{desc_suffix}"
             )
         return
 
@@ -2463,6 +2590,31 @@ def compile_mentions(
     if limit is not None and not (1 <= limit <= 10_000):
         raise typer.BadParameter("Expected --limit to be between 1 and 10000.")
 
+    parsed_change_tokens = _split_multi_flag(change_type)
+    parsed_change_types: tuple[ChangeEventType, ...] | None = None
+    if parsed_change_tokens is not None:
+        validated_types: list[ChangeEventType] = []
+        for token in parsed_change_tokens:
+            try:
+                validated_types.append(ChangeEventType(token.lower()))
+            except ValueError as exc:
+                valid = ", ".join(member.value for member in ChangeEventType)
+                raise typer.BadParameter(
+                    f"Invalid --change-type {token!r}. Expected one of: {valid}."
+                ) from exc
+        parsed_change_types = tuple(dict.fromkeys(validated_types))
+
+    effective_changed_only = (
+        changed_only
+        if changed_only is not None
+        else (True if parsed_change_types else base_filter.changed_only)
+    )
+    effective_change_types = (
+        parsed_change_types
+        if parsed_change_types is not None
+        else base_filter.change_event_types
+    )
+
     since_utc = _parse_since_utc(since) if since is not None else base_filter.since
     until_utc = _parse_since_utc(until) if until is not None else base_filter.until
     parsed_sources = _split_multi_flag(sources)
@@ -2506,6 +2658,8 @@ def compile_mentions(
                 deduplicate=effective_dedupe,
                 sort_order=effective_sort,
                 limit=limit if limit is not None else base_filter.limit,
+                changed_only=effective_changed_only,
+                change_event_types=effective_change_types,
             ),
             output_filename=safe_output_filename,
         )
@@ -2522,7 +2676,11 @@ def compile_mentions(
             else resolve_recipe_output_path(exports_dir, effective_recipe)
         )
         with build_db_container(app_config) as db:
-            compiler = MentionCompiler(db.mention_repo)
+            compiler = MentionCompiler(
+                db.mention_repo,
+                change_repo=db.change_repo,
+                run_repo=db.run_repo,
+            )
             dataset = compiler.preview(effective_recipe)
         result = write_compiled_dataset(dataset, effective_recipe, destination)
         saved_recipe_path: Path | None = None

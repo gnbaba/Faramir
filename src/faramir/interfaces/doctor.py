@@ -21,6 +21,7 @@ from faramir import __version__
 from faramir.connectors.registry import ConnectorRegistry, build_default_registry
 from faramir.domain.enums import ConnectorType
 from faramir.domain.exceptions import SelectorConfigError
+from faramir.domain.llm_catalog import ModelTier, classify_llm_model
 from faramir.infrastructure.config import (
     AppConfig,
     load_app_config,
@@ -605,14 +606,25 @@ def _check_llm_byok(
         )
 
     host_label = _safe_host_label(base_url)
+    rec = classify_llm_model(model)
+    tier_note = (
+        f"tier={rec.tier.value}: {rec.reason}"
+        if rec.reason
+        else f"tier={rec.tier.value}"
+    )
+    advisory_remediation = (
+        rec.reason if rec.tier in {ModelTier.CAUTION, ModelTier.AVOID} and rec.reason else None
+    )
     if offline:
         return DoctorCheck(
             name="llm_byok",
             status="skip",
             summary=(
                 f"Configured ({host_label}, model={model}, "
-                f"api_key={'yes' if has_key else 'no'}); skipped live probe (--offline)."
+                f"api_key={'yes' if has_key else 'no'}, {tier_note}); "
+                "skipped live probe (--offline)."
             ),
+            remediation=advisory_remediation,
         )
 
     probe = probe_llm_endpoint(base_url, model, api_key, timeout_seconds=8.0)
@@ -620,7 +632,7 @@ def _check_llm_byok(
         return DoctorCheck(
             name="llm_byok",
             status="fail",
-            summary=_sanitize_text(probe.message, api_key),
+            summary=f"{_sanitize_text(probe.message, api_key)} [{tier_note}]",
             remediation=(
                 "Verify FARAMIR_LLM_BASE_URL, FARAMIR_LLM_MODEL, and FARAMIR_LLM_API_KEY "
                 "(or press 'k' in 'faramir ui')."
@@ -637,9 +649,10 @@ def _check_llm_byok(
             name="llm_byok",
             status="pass",
             summary=(
-                f"Reachable ({host_label}, {detail}). "
+                f"Reachable ({host_label}, {detail}, {tier_note}). "
                 "Use --probe-completion to test live inference."
             ),
+            remediation=advisory_remediation,
         )
 
     completion = probe_llm_completion(base_url, model, api_key, timeout_seconds=15.0)
@@ -647,12 +660,16 @@ def _check_llm_byok(
         return DoctorCheck(
             name="llm_byok",
             status="pass",
-            summary=f"Reachable and live completion succeeded ({host_label}, model={model}).",
+            summary=(
+                f"Reachable and live completion succeeded "
+                f"({host_label}, model={model}, {tier_note})."
+            ),
+            remediation=advisory_remediation,
         )
     return DoctorCheck(
         name="llm_byok",
         status="fail",
-        summary=_sanitize_text(completion.message, api_key),
+        summary=f"{_sanitize_text(completion.message, api_key)} [{tier_note}]",
         remediation="Retry shortly or switch models ('k' in 'faramir ui').",
     )
 

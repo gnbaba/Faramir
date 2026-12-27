@@ -15,7 +15,7 @@ import tempfile
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -32,7 +32,8 @@ from faramir.connectors.discovery import (
 from faramir.connectors.registry import ConnectorRegistry, build_default_registry
 from faramir.connectors.structural_healer import DeterministicStructuralSynthesizer
 from faramir.domain.cancellation import CancellationToken
-from faramir.domain.contracts import DataContract, HealthAlert
+from faramir.domain.changes import ChangeEvent
+from faramir.domain.contracts import DataContract, HealthAlert, VolumeBaseline
 from faramir.domain.enums import (
     AlertSeverity,
     AutoHealMode,
@@ -76,6 +77,10 @@ from faramir.infrastructure.alerts import (
     LoggingAlertSink,
     WebhookAlertSink,
 )
+from faramir.infrastructure.alerts.webhook_sink import (
+    post_json_webhook,
+    redact_webhook_text,
+)
 from faramir.infrastructure.browser import PlaywrightBrowserRenderer
 from faramir.infrastructure.config import (
     AppConfig,
@@ -107,6 +112,7 @@ from faramir.infrastructure.db.sqlite import (
     SqliteSelectorRepository,
     run_sqlite_migrations,
 )
+from faramir.infrastructure.exports.compile_writers import write_compiled_dataset
 from faramir.infrastructure.exports.file_exporter import atomic_write_file
 from faramir.infrastructure.http import (
     CompliantHttpFetcher,
@@ -121,6 +127,11 @@ from faramir.infrastructure.http.curl_cffi_fetcher import (
 )
 from faramir.infrastructure.llm import OpenAICompatibleRepairer
 from faramir.infrastructure.memory_store import FileSiteMemoryStore, split_markdown_frontmatter
+from faramir.infrastructure.recipes import (
+    load_recipe,
+    resolve_recipe_output_path,
+)
+from faramir.pipeline.compiler import MentionCompiler
 from faramir.pipeline.deduplicator import TwoStageDeduplicator
 from faramir.pipeline.differ import ChangeDiffer
 from faramir.pipeline.normalizer import MentionNormalizer
@@ -798,6 +809,14 @@ def _source_config_to_yaml_dict(
         source_dict["storage_state_path"] = source.storage_state_path
     if source.auto_heal != AutoHealMode.OFF:
         source_dict["auto_heal"] = source.auto_heal.value
+    if source.alert_rules:
+        source_dict["alert_rules"] = [
+            rule.model_dump(mode="json", exclude_none=True) for rule in source.alert_rules
+        ]
+    if source.post_run_recipes:
+        source_dict["post_run_recipes"] = list(source.post_run_recipes)
+    if source.post_run_webhooks:
+        source_dict["post_run_webhooks"] = list(source.post_run_webhooks)
     if source.extra_params:
         source_dict["extra_params"] = dict(source.extra_params)
     return source_dict
@@ -910,7 +929,7 @@ def append_source_to_config(
     return config_path
 
 
-_LIST_ITEM_RE = re.compile(r"^([ \t]+)-[ \t]+")
+_ANY_LIST_ITEM_RE = re.compile(r"^([ \t]*)-[ \t]+")
 
 
 def _remove_source_block(raw_text: str, source_id: str) -> str:
@@ -942,7 +961,7 @@ def _remove_source_block(raw_text: str, source_id: str) -> str:
     item_starts: list[int] = []
     item_indent: int | None = None
     for idx in range(sources_idx + 1, items_end):
-        match = _LIST_ITEM_RE.match(lines[idx])
+        match = _ANY_LIST_ITEM_RE.match(lines[idx])
         if match is None:
             continue
         indent_len = len(match.group(1))
@@ -1034,7 +1053,6 @@ def remove_source_from_config(
 
 
 _AUTO_HEAL_KEY_RE = re.compile(r"^([ \t]*)auto_heal:[ \t]*.*$")
-_ANY_LIST_ITEM_RE = re.compile(r"^([ \t]*)-[ \t]+")
 
 
 def _update_source_auto_heal_block(
@@ -2984,6 +3002,350 @@ def _build_source_fetcher(
     )
 
 
+_MIN_BASELINE_RUNS_FOR_RATIO = 3
+_POST_RUN_WEBHOOK_MAX_CHANGES = 20
+
+
+def _is_missing_change_table_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "no such table: change_events" in msg
+        or 'relation "change_events" does not exist' in msg
+        or ("change_events" in msg and "does not exist" in msg)
+    )
+
+
+def _extract_dropped_reasons(run_meta: Mapping[str, Any]) -> dict[str, int]:
+    raw = run_meta.get("dropped_reasons")
+    if not isinstance(raw, Mapping):
+        return {}
+    cleaned: dict[str, int] = {}
+    for key, val in raw.items():
+        if isinstance(key, str) and isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            cleaned[key] = val
+    return cleaned
+
+
+def _extract_near_duplicates_clustered(run_meta: Mapping[str, Any]) -> int:
+    raw = run_meta.get("near_duplicates_clustered", 0)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    return 0
+
+
+@dataclass(frozen=True, slots=True)
+class SourceTrustSnapshot:
+    """Unified per-source operational trust metrics shared across CLI, TUI, and MCP."""
+
+    source_id: str
+    connector_type: ConnectorType
+    latest_run: ScrapeRun | None
+    last_status: str
+    items_fetched: int | None
+    items_upserted: int | None
+    items_deduped: int | None
+    items_dropped: int | None
+    http_not_modified: int
+    dropped_reasons: dict[str, int]
+    near_duplicates_clustered: int
+    total_mentions: int
+    baseline_run_count: int
+    baseline_raw_median: float
+    baseline_median: float | None
+    baseline_ratio: float | None
+    field_fill_rates: dict[str, float]
+    selector_version: str | None
+    selector_origin: str | None
+    recent_changes_24h: int
+    pending_quarantine: int
+
+
+def collect_source_trust_snapshots(
+    db: DbReadContainer,
+    sources: Sequence[SourceConfig],
+    *,
+    source_id: str | None = None,
+    baseline_window_days: int = 7,
+    now: datetime | None = None,
+) -> tuple[SourceTrustSnapshot, ...]:
+    """Aggregate unified per-source Trust Signals using existing read-only repository ports."""
+    targets = (
+        tuple(src for src in sources if src.source_id == source_id)
+        if source_id is not None
+        else tuple(sources)
+    )
+    if not targets:
+        return ()
+
+    latest_runs = db.run_repo.get_latest_runs_by_source(source_id=source_id)
+    mention_counts = db.mention_repo.count_by_source(source_id=source_id)
+    pending_counts = db.quarantine_repo.count_pending_by_source(source_id=source_id)
+    effective_now = (now or datetime.now(UTC)).astimezone(UTC)
+    since_24h = effective_now - timedelta(hours=24)
+
+    snapshots: list[SourceTrustSnapshot] = []
+    for src in targets:
+        sid = src.source_id
+        latest = latest_runs.get(sid)
+        active_sel = db.selector_repo.get_active(sid)
+        baseline_fn = getattr(db.run_repo, "get_volume_baseline", None)
+        baseline = (
+            baseline_fn(sid, baseline_window_days)
+            if callable(baseline_fn)
+            else VolumeBaseline(source_id=sid, window_days=baseline_window_days)
+        )
+
+        has_baseline = baseline.run_count >= _MIN_BASELINE_RUNS_FOR_RATIO
+        baseline_median = float(baseline.median_items) if has_baseline else None
+        is_304_noop = (
+            latest is not None
+            and latest.http_not_modified > 0
+            and latest.items_fetched == 0
+        )
+        if (
+            has_baseline
+            and baseline.median_items > 0.0
+            and latest is not None
+            and not is_304_noop
+        ):
+            baseline_ratio: float | None = round(latest.items_fetched / baseline.median_items, 2)
+        else:
+            baseline_ratio = None
+
+        field_fill_rates: dict[str, float] = {}
+        if latest is not None and latest.null_rates:
+            for field_name, null_rate in sorted(latest.null_rates.items()):
+                clamped_null = max(0.0, min(1.0, float(null_rate)))
+                field_fill_rates[field_name] = round(1.0 - clamped_null, 4)
+
+        recent_changes = 0
+        if db.change_repo is not None:
+            try:
+                recent_changes = db.change_repo.count_changes(source_id=sid, since=since_24h)
+            except Exception as exc:
+                if not _is_missing_change_table_error(exc):
+                    raise
+
+        snapshots.append(
+            SourceTrustSnapshot(
+                source_id=sid,
+                connector_type=src.connector_type,
+                latest_run=latest,
+                last_status=latest.status.value if latest is not None else "never",
+                items_fetched=latest.items_fetched if latest is not None else None,
+                items_upserted=latest.items_upserted if latest is not None else None,
+                items_deduped=latest.items_deduped if latest is not None else None,
+                items_dropped=latest.items_dropped if latest is not None else None,
+                http_not_modified=latest.http_not_modified if latest is not None else 0,
+                dropped_reasons=_extract_dropped_reasons(latest.run_meta)
+                if latest is not None
+                else {},
+                near_duplicates_clustered=_extract_near_duplicates_clustered(latest.run_meta)
+                if latest is not None
+                else 0,
+                total_mentions=mention_counts.get(sid, 0),
+                baseline_run_count=baseline.run_count,
+                baseline_raw_median=float(baseline.median_items),
+                baseline_median=baseline_median,
+                baseline_ratio=baseline_ratio,
+                field_fill_rates=field_fill_rates,
+                selector_version=(
+                    format_selector_version(active_sel) if active_sel is not None else None
+                ),
+                selector_origin=active_sel.created_by.value if active_sel is not None else None,
+                recent_changes_24h=recent_changes,
+                pending_quarantine=pending_counts.get(sid, 0),
+            )
+        )
+    return tuple(snapshots)
+
+
+@dataclass(frozen=True, slots=True)
+class PostRunDeliverySummary:
+    """Fault-isolated outcome of post-run recipe exports and webhook deliveries."""
+
+    skipped_reason: str | None = None
+    exported_files: tuple[str, ...] = ()
+    exported_paths: tuple[str, ...] = ()
+    webhooks_sent: int = 0
+    errors: tuple[str, ...] = ()
+
+
+def dispatch_post_run_deliveries(
+    config_path: Path | None,
+    config: AppConfig,
+    source: SourceConfig,
+    run: ScrapeRun,
+    container: AppContainer,
+    *,
+    webhook_client: httpx.Client | None = None,
+    now: datetime | None = None,
+) -> PostRunDeliverySummary:
+    """Run post_run_recipes and post_run_webhooks for a succeeded run with strict isolation."""
+    _ = config
+    if not source.post_run_recipes and not source.post_run_webhooks:
+        return PostRunDeliverySummary(skipped_reason="no_deliveries_configured")
+    if run.status != RunStatus.SUCCEEDED:
+        return PostRunDeliverySummary(skipped_reason=f"run_status_{run.status.value}")
+    if run.http_not_modified > 0 and run.items_upserted == 0:
+        return PostRunDeliverySummary(skipped_reason="http_not_modified")
+
+    effective_now = (now or datetime.now(UTC)).astimezone(UTC)
+    base_dir = (
+        config_path.resolve().parent
+        if config_path is not None
+        else (container.config_dir.resolve() if container.config_dir is not None else None)
+    )
+
+    exported_files: list[str] = []
+    exported_paths: list[str] = []
+    errors: list[str] = []
+
+    if source.post_run_recipes:
+        if base_dir is None:
+            err_msg = (
+                f"Cannot execute post_run_recipes for {source.source_id}: "
+                "workspace config_dir is not set"
+            )
+            logger.warning(err_msg)
+            errors.append(err_msg)
+        else:
+            recipes_dir = base_dir / "recipes"
+            exports_dir = base_dir / "exports"
+            compiler = MentionCompiler(
+                container.mention_repo,
+                change_repo=container.change_repo,
+                run_repo=container.run_repo,
+            )
+            for slug in source.post_run_recipes:
+                try:
+                    recipe = load_recipe(recipes_dir, slug)
+                    if recipe.filters.changed_only:
+                        dataset = compiler.preview(
+                            recipe,
+                            run_ids={source.source_id: run.run_id},
+                        )
+                        if not dataset.rows:
+                            logger.info(
+                                "Skipping empty changed_only post-run recipe '%s' for source=%s",
+                                slug,
+                                source.source_id,
+                            )
+                            continue
+                    else:
+                        dataset = compiler.preview(recipe)
+                    destination = resolve_recipe_output_path(
+                        exports_dir,
+                        recipe,
+                        now=effective_now,
+                    )
+                    result = write_compiled_dataset(
+                        dataset,
+                        recipe,
+                        destination,
+                        compiled_at=effective_now,
+                    )
+                    exported_paths.append(result.output_path)
+                    exported_files.append(Path(result.output_path).name)
+                except Exception as exc:
+                    safe_err = redact_webhook_text(str(exc).strip() or type(exc).__name__)
+                    msg = f"post_run_recipe '{slug}' failed: {safe_err}"
+                    logger.warning("Post-run recipe failed source=%s: %s", source.source_id, msg)
+                    errors.append(msg)
+
+    webhooks_sent = 0
+    if source.post_run_webhooks:
+        run_changes: tuple[ChangeEvent, ...] = ()
+        if container.change_repo is not None:
+            try:
+                run_changes = tuple(
+                    container.change_repo.list_changes(
+                        source_id=source.source_id,
+                        run_id=run.run_id,
+                        limit=_POST_RUN_WEBHOOK_MAX_CHANGES,
+                    )
+                )
+            except Exception as exc:
+                if not _is_missing_change_table_error(exc):
+                    logger.warning(
+                        "Failed to load change preview for post-run webhook source=%s: %s",
+                        source.source_id,
+                        type(exc).__name__,
+                    )
+
+        raw_added = run.run_meta.get("changes_added", 0)
+        raw_changed = run.run_meta.get("changes_changed", 0)
+        raw_removed = run.run_meta.get("changes_removed", 0)
+        payload: dict[str, Any] = {
+            "event": "faramir.run.succeeded",
+            "source_id": source.source_id,
+            "run_id": str(run.run_id),
+            "status": run.status.value,
+            "items_fetched": run.items_fetched,
+            "items_upserted": run.items_upserted,
+            "changes_added": raw_added if isinstance(raw_added, int) else 0,
+            "changes_changed": raw_changed if isinstance(raw_changed, int) else 0,
+            "changes_removed": raw_removed if isinstance(raw_removed, int) else 0,
+            "changed_items": [
+                {
+                    "external_id": ev.external_id,
+                    "canonical_url": ev.canonical_url,
+                    "title": ev.title,
+                    "event_type": ev.event_type.value,
+                    "field_name": ev.field_name,
+                    "old_value": ev.old_value,
+                    "new_value": ev.new_value,
+                    "delta_pct": ev.delta_pct,
+                }
+                for ev in run_changes[:_POST_RUN_WEBHOOK_MAX_CHANGES]
+            ],
+            "exported_files": list(exported_files),
+        }
+
+        active_client = webhook_client if webhook_client is not None else container.webhook_client
+        for webhook_url in source.post_run_webhooks:
+            try:
+                post_json_webhook(
+                    webhook_url,
+                    payload,
+                    client=active_client,
+                    timeout_seconds=10.0,
+                    url_validator=container.url_validator,
+                )
+                webhooks_sent += 1
+            except Exception as exc:
+                safe_err = redact_webhook_text(str(exc).strip() or type(exc).__name__)
+                msg = f"post_run_webhook failed: {safe_err}"
+                logger.warning("Post-run webhook failed source=%s: %s", source.source_id, msg)
+                errors.append(msg)
+
+    return PostRunDeliverySummary(
+        skipped_reason=None,
+        exported_files=tuple(exported_files),
+        exported_paths=tuple(exported_paths),
+        webhooks_sent=webhooks_sent,
+        errors=tuple(errors),
+    )
+
+
+def _attach_post_run_delivery_meta(
+    run: ScrapeRun,
+    summary: PostRunDeliverySummary,
+) -> ScrapeRun:
+    if summary.skipped_reason is not None:
+        return run
+    extra: dict[str, Any] = {}
+    if summary.exported_files:
+        extra["post_run_exported_files"] = list(summary.exported_files)
+    if summary.webhooks_sent:
+        extra["post_run_webhooks_sent"] = summary.webhooks_sent
+    if summary.errors:
+        extra["post_run_errors"] = list(summary.errors)
+    if not extra:
+        return run
+    return run.model_copy(update={"run_meta": {**run.run_meta, **extra}})
+
+
 def run_single_source(
     container: AppContainer,
     source: SourceConfig,
@@ -3037,6 +3399,7 @@ def run_single_source(
             cancel_token=effective_token,
             defer_quarantine_alert=effective_defer,
         )
+        final_run: ScrapeRun = run
         if (
             inline_auto_heal
             and isinstance(run, ScrapeRun)
@@ -3083,8 +3446,21 @@ def run_single_source(
                     healed_run,
                     fallback_status="missing_batch",
                 )
-            return healed_run
-        return run
+            final_run = healed_run
+
+        if (
+            isinstance(final_run, ScrapeRun)
+            and (source.post_run_recipes or source.post_run_webhooks)
+        ):
+            delivery_summary = dispatch_post_run_deliveries(
+                config_path=None,
+                config=container.config,
+                source=source,
+                run=final_run,
+                container=container,
+            )
+            final_run = _attach_post_run_delivery_meta(final_run, delivery_summary)
+        return final_run
     finally:
         for resource in reversed(source_resources):
             if effective_token is not None and hasattr(resource, "close"):

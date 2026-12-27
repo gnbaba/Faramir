@@ -59,8 +59,8 @@ from faramir.interfaces.bootstrap import (
     build_db_container,
     build_discovery_service,
     build_source_config_from_preview,
+    collect_source_trust_snapshots,
     ensure_migrations_applied,
-    format_selector_version,
     run_configured_sources,
 )
 from faramir.pipeline.compiler import MentionCompiler
@@ -473,7 +473,7 @@ class FaramirMcpService:
         }
 
     def get_source_health(self, *, source_id: str | None = None) -> dict[str, Any]:
-        """Return operational health metrics and 7-day baselines for configured sources."""
+        """Return operational health metrics, 7-day baselines, and Trust Signals for sources."""
         fresh_config = self._load_fresh_config()
         targets: tuple[SourceConfig, ...]
         if source_id is not None:
@@ -487,20 +487,21 @@ class FaramirMcpService:
         else:
             targets = fresh_config.sources
 
-        latest_runs = self._db.run_repo.get_latest_runs_by_source(source_id=source_id)
-        mention_counts = self._db.mention_repo.count_by_source(source_id=source_id)
-        pending_counts = self._db.quarantine_repo.count_pending_by_source(source_id=source_id)
+        snapshots = collect_source_trust_snapshots(
+            self._db,
+            targets,
+            source_id=source_id,
+            baseline_window_days=_BASELINE_WINDOW_DAYS,
+            now=self._clock(),
+        )
 
         sources: list[dict[str, Any]] = []
-        for src in targets:
-            sid = src.source_id
-            latest = latest_runs.get(sid)
-            active_sel = self._db.selector_repo.get_active(sid)
-            baseline = self._db.run_repo.get_volume_baseline(sid, _BASELINE_WINDOW_DAYS)
+        for snap in snapshots:
+            latest = snap.latest_run
             sources.append(
                 {
-                    "source_id": sid,
-                    "connector_type": src.connector_type.value,
+                    "source_id": snap.source_id,
+                    "connector_type": snap.connector_type.value,
                     "last_run_status": latest.status.value if latest is not None else None,
                     "last_run_started_at": (
                         latest.started_at.isoformat() if latest is not None else None
@@ -515,15 +516,21 @@ class FaramirMcpService:
                     "last_contract_passed": (
                         latest.contract_passed if latest is not None else None
                     ),
-                    "active_selector_version": (
-                        format_selector_version(active_sel) if active_sel is not None else None
-                    ),
-                    "total_mentions": mention_counts.get(sid, 0),
-                    "pending_quarantined_batches": pending_counts.get(sid, 0),
+                    "active_selector_version": snap.selector_version,
+                    "total_mentions": snap.total_mentions,
+                    "pending_quarantined_batches": snap.pending_quarantine,
                     "baseline_7d": {
-                        "run_count": baseline.run_count,
-                        "median_items": baseline.median_items,
+                        "run_count": snap.baseline_run_count,
+                        "median_items": snap.baseline_raw_median,
                     },
+                    "baseline_median": snap.baseline_median,
+                    "baseline_ratio": snap.baseline_ratio,
+                    "field_fill_rates": dict(snap.field_fill_rates),
+                    "selector_version": snap.selector_version,
+                    "selector_origin": snap.selector_origin,
+                    "dropped_reasons": dict(snap.dropped_reasons),
+                    "near_duplicates_clustered": snap.near_duplicates_clustered,
+                    "recent_changes_24h": snap.recent_changes_24h,
                 }
             )
         return {"sources": sources}
@@ -896,6 +903,7 @@ class FaramirMcpService:
         format: str | None = None,
         since_iso: str | None = None,
         limit: int | None = None,
+        changed_only: bool = False,
     ) -> dict[str, Any]:
         """Compile and atomically write an export strictly inside <config_dir>/exports/."""
         self._require_write_mode()
@@ -934,6 +942,10 @@ class FaramirMcpService:
                     f"Unknown or invalid compile recipe {clean_recipe_name!r}. "
                     f"Available recipes: {avail_text}"
                 ) from exc
+            if changed_only and not recipe.filters.changed_only:
+                recipe = recipe.model_copy(
+                    update={"filters": recipe.filters.model_copy(update={"changed_only": True})}
+                )
             result_recipe_name = recipe.name
             result_source_id = (
                 recipe.filters.source_ids[0]
@@ -970,6 +982,7 @@ class FaramirMcpService:
                     source_ids=(clean_source_id,),
                     since=since_dt,
                     limit=effective_limit,
+                    changed_only=changed_only,
                 ),
             )
             result_recipe_name = safe_name
@@ -979,7 +992,11 @@ class FaramirMcpService:
             now = self._clock()
             exports_dir = exports_dir_for_config(self._config_path)
             destination = resolve_recipe_output_path(exports_dir, recipe, now=now)
-            compiler = MentionCompiler(self._db.mention_repo)
+            compiler = MentionCompiler(
+                self._db.mention_repo,
+                change_repo=self._db.change_repo,
+                run_repo=self._db.run_repo,
+            )
             dataset = compiler.preview(recipe)
             result = write_compiled_dataset(dataset, recipe, destination, compiled_at=now)
 
@@ -1184,6 +1201,7 @@ def create_mcp_server(
             format: str | None = None,
             since_iso: str | None = None,
             limit: int | None = None,
+            changed_only: bool = False,
         ) -> dict[str, Any]:
             """Compile mentions to a file strictly inside the workspace exports/ directory."""
             try:
@@ -1193,6 +1211,7 @@ def create_mcp_server(
                     format=format,
                     since_iso=since_iso,
                     limit=limit,
+                    changed_only=changed_only,
                 )
             except (
                 ValueError,

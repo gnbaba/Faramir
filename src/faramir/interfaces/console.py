@@ -4,7 +4,7 @@ import os
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import IO, Any, TextIO
 
 import typer
@@ -43,6 +43,52 @@ class SourceStatusRow:
     mentions: int
     active_selector: str
     pending_quarantine: int
+    items_fetched: int | None = None
+    baseline_ratio: float | None = None
+    baseline_run_count: int = 0
+    field_fill_rates: Mapping[str, float] = field(default_factory=dict)
+    selector_origin: str | None = None
+    recent_changes_24h: int = 0
+    dropped_reasons: Mapping[str, int] = field(default_factory=dict)
+    near_duplicates_clustered: int = 0
+    http_not_modified: int = 0
+
+
+_LOW_PRIORITY_FILL_FIELDS = frozenset({"canonical_url", "url", "external_id"})
+
+
+def _format_items_baseline(row: SourceStatusRow) -> str:
+    if row.items_fetched is None:
+        return "-"
+    if row.http_not_modified > 0 and row.items_fetched == 0:
+        return "0 (304)"
+    if row.baseline_ratio is not None:
+        return f"{row.items_fetched} ({row.baseline_ratio:.1f}x)"
+    return f"{row.items_fetched} (new)"
+
+
+def _format_fill_rates(
+    rates: Mapping[str, float],
+    *,
+    max_fields: int = 4,
+) -> str:
+    if not rates:
+        return "-"
+    ordered = sorted(
+        rates.items(),
+        key=lambda kv: (kv[1], 1 if kv[0] in _LOW_PRIORITY_FILL_FIELDS else 0, kv[0]),
+    )
+    shown = ordered[:max_fields]
+    parts = [f"{name} {round(rate * 100)}%" for name, rate in shown]
+    if len(ordered) > max_fields:
+        parts.append(f"+{len(ordered) - max_fields}")
+    return ", ".join(parts)
+
+
+def _format_dropped_reasons(reasons: Mapping[str, int]) -> str:
+    if not reasons:
+        return ""
+    return ",".join(f"{key}:{val}" for key, val in sorted(reasons.items()))
 
 
 def is_rich_enabled(
@@ -187,7 +233,7 @@ def render_status_dashboard(
     rich_enabled: bool = False,
     console: Console | None = None,
 ) -> None:
-    """Render `faramir status` per-source operational dashboard."""
+    """Render `faramir status` per-source operational dashboard with Trust Signals."""
     if not rows:
         if rich_enabled:
             _print(_resolve_rich_console(console), "No sources configured.")
@@ -197,13 +243,31 @@ def render_status_dashboard(
 
     if not rich_enabled:
         for row in rows:
-            typer.echo(
+            items_text = _format_items_baseline(row)
+            fill_text = _format_fill_rates(row.field_fill_rates, max_fields=6)
+            origin_text = row.selector_origin or "-"
+            diag_parts: list[str] = []
+            if row.dropped_reasons:
+                diag_parts.append(f"dropped={_format_dropped_reasons(row.dropped_reasons)}")
+            if row.near_duplicates_clustered > 0:
+                diag_parts.append(f"clustered={row.near_duplicates_clustered}")
+            diag_suffix = f" {' '.join(diag_parts)}" if diag_parts else ""
+            line = (
                 f"{row.source_id}: connector={row.connector} last_status={row.last_status} "
                 f"last_run={row.last_run} mentions={row.mentions} "
-                f"active_selector={row.active_selector} "
-                f"pending_quarantine={row.pending_quarantine}"
+                f"items={items_text} fill=[{fill_text}] "
+                f"active_selector={row.active_selector} origin={origin_text} "
+                f"changes_24h={row.recent_changes_24h} "
+                f"pending_quarantine={row.pending_quarantine}{diag_suffix}"
             )
+            typer.echo(_sanitize_for_stream(line, sys.stdout))
         return
+
+    out = _resolve_rich_console(console)
+    target_stream = getattr(out, "file", sys.stdout)
+
+    def _safe(text: str) -> str:
+        return escape(_sanitize_for_stream(text, target_stream))
 
     table = Table(title="Faramir Source Status", box=box.ROUNDED)
     table.add_column("source_id", style="bold", overflow="fold")
@@ -211,25 +275,45 @@ def render_status_dashboard(
     table.add_column("last_status", overflow="fold")
     table.add_column("last_run", overflow="fold")
     table.add_column("mentions", justify="right", overflow="fold")
-    table.add_column("active_selector", overflow="fold")
-    table.add_column("pending_quarantine", justify="right", overflow="fold")
+    table.add_column("active_selector", min_width=9, overflow="fold")
+    table.add_column("trust", overflow="fold")
 
     for row in rows:
-        pending_text = (
-            f"[bold yellow]{row.pending_quarantine}[/bold yellow]"
-            if row.pending_quarantine > 0
-            else "0"
+        items_text = _format_items_baseline(row)
+        mentions_cell = (
+            f"{row.mentions}\n[dim]{_safe(items_text)}[/dim]"
+            if row.items_fetched is not None
+            else str(row.mentions)
         )
+        selector_cell = (
+            f"{_safe(row.active_selector)}\n[dim]{_safe(row.selector_origin)}[/dim]"
+            if row.selector_origin
+            else _safe(row.active_selector)
+        )
+        trust_parts: list[str] = []
+        if row.pending_quarantine > 0:
+            trust_parts.append(f"[bold yellow]quar:{row.pending_quarantine}[/bold yellow]")
+        else:
+            trust_parts.append("quar:0")
+        if row.field_fill_rates:
+            fill_str = _safe(_format_fill_rates(row.field_fill_rates, max_fields=3))
+            trust_parts.append(f"fill:{fill_str}")
+        trust_parts.append(f"chg24h:{row.recent_changes_24h}")
+        if row.dropped_reasons:
+            trust_parts.append(f"drop:{_safe(_format_dropped_reasons(row.dropped_reasons))}")
+        if row.near_duplicates_clustered > 0:
+            trust_parts.append(f"clust:{row.near_duplicates_clustered}")
+
         table.add_row(
-            escape(row.source_id),
-            escape(row.connector),
-            _format_status_badge(row.last_status),
-            escape(row.last_run),
-            str(row.mentions),
-            escape(row.active_selector),
-            pending_text,
+            _safe(row.source_id),
+            _safe(row.connector),
+            _format_status_badge(_sanitize_for_stream(row.last_status, target_stream)),
+            _safe(row.last_run),
+            mentions_cell,
+            selector_cell,
+            "\n".join(trust_parts),
         )
-    _print(_resolve_rich_console(console), table)
+    _print(out, table)
 
 
 def render_mentions_table(

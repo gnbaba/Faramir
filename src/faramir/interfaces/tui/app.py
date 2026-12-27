@@ -41,16 +41,20 @@ from faramir.infrastructure.db.sqlite.database import SqliteDatabase
 from faramir.interfaces.bootstrap import (
     AppContainer,
     DbReadContainer,
+    SelectorRollbackResult,
+    SourceTrustSnapshot,
     build_container,
     build_db_container,
     build_discovery_service,
     build_healing_verification_inputs,
+    collect_source_trust_snapshots,
     ensure_migrations_applied,
     format_selector_version,
     is_sqlite_url,
     remove_source_from_config,
     resolve_default_fixtures_dir,
     resolve_source_contract,
+    rollback_source_selector,
     run_configured_sources,
     run_single_source,
     seed_source_selectors,
@@ -61,6 +65,7 @@ from faramir.interfaces.tui.compile_modal import CompileStudioModal
 from faramir.interfaces.tui.formatters import build_reading_content as _build_reading_content
 from faramir.interfaces.tui.modals import (
     AddSourceModal,
+    ChangesModal,
     ConfirmRemoveModal,
     DiscoveryFactory,
     ExportMentionsModal,
@@ -85,6 +90,7 @@ _CONNECTOR_SHORT: dict[str, str] = {
     "rss_atom": "rss",
     "discourse": "disc",
     "hacker_news": "hn",
+    "json_api": "json",
     "static_html": "html",
 }
 
@@ -111,8 +117,8 @@ _PANE_TIPS: dict[PaneName, str] = {
         "or 'Ctrl+P' / '?' for all commands."
     ),
     "sources": (
-        "Tip: Press 'r' to scrape selected source, 'R' for all, 'H' to cycle auto-heal, "
-        "'Enter' to filter mentions, 'a' to add, or 'd' to remove."
+        "Tip: Press 'r' to scrape, 'R' for all, 'v' for changes, 'u' to rollback selector, "
+        "'H' to cycle auto-heal, 'Enter' to filter mentions, 'a' to add, or 'd' to remove."
     ),
     "mentions": (
         "Tip: Press '/' to search mentions, 'c' to clear filters, "
@@ -375,6 +381,7 @@ def _build_source_inspector(
     mention_count: int,
     pending_quarantine: int,
     selector_version: str,
+    trust: SourceTrustSnapshot | None = None,
 ) -> Content:
     status_str = latest_run.status.value if latest_run is not None else "never"
     dot_color, dot = _STATUS_DOTS.get(status_str, ("#a6adc8", "○"))
@@ -384,6 +391,11 @@ def _build_source_inspector(
         else "never"
     )
     keywords = ", ".join(source.keywords) if source.keywords else "(none — ingest all)"
+    selector_label = (
+        f"{selector_version} ({trust.selector_origin})"
+        if trust is not None and trust.selector_origin
+        else selector_version
+    )
     parts: list[str | tuple[str, str]] = [
         (source.source_id, "bold #f5e0dc"),
         "\n\n",
@@ -400,7 +412,7 @@ def _build_source_inspector(
         (last_run_str, "#cdd6f4"),
         "\n",
         ("Selector:    ", "#6c7086"),
-        (selector_version, "#b4befe"),
+        (selector_label, "#b4befe"),
         "\n",
         ("Quarantine:  ", "#6c7086"),
         (
@@ -444,6 +456,51 @@ def _build_source_inspector(
                     "\n",
                 ]
             )
+    if trust is not None:
+        parts.extend(["\n", ("Trust Signals", "bold #89b4fa"), "\n"])
+        if trust.http_not_modified > 0 and (trust.items_fetched or 0) == 0:
+            baseline_text = "304 Not Modified (no-op)"
+        elif trust.baseline_ratio is not None and trust.baseline_median is not None:
+            baseline_text = (
+                f"{trust.items_fetched} vs {trust.baseline_median:.1f} median "
+                f"({trust.baseline_ratio:.2f}x, {trust.baseline_run_count} runs)"
+            )
+        elif trust.items_fetched is not None:
+            baseline_text = (
+                f"{trust.items_fetched} items "
+                f"(building baseline: {trust.baseline_run_count}/3 runs)"
+            )
+        else:
+            baseline_text = "(no runs yet)"
+        parts.extend([("  Baseline:  ", "#6c7086"), (baseline_text, "#cdd6f4"), "\n"])
+
+        if trust.field_fill_rates:
+            fill_items = ", ".join(
+                f"{name} {round(rate * 100)}%"
+                for name, rate in sorted(trust.field_fill_rates.items())
+            )
+        else:
+            fill_items = "-"
+        parts.extend([("  Fill Rate: ", "#6c7086"), (fill_items, "#a6e3a1"), "\n"])
+
+        parts.extend(
+            [
+                ("  Changes:   ", "#6c7086"),
+                (
+                    f"{trust.recent_changes_24h} in last 24h",
+                    "#f9e2af" if trust.recent_changes_24h > 0 else "#a6adc8",
+                ),
+                ("  ·  Near-Dup Clusters: ", "#6c7086"),
+                (str(trust.near_duplicates_clustered), "#cdd6f4"),
+                "\n",
+            ]
+        )
+        if trust.dropped_reasons:
+            dropped_str = ", ".join(
+                f"{reason}={count}" for reason, count in sorted(trust.dropped_reasons.items())
+            )
+            parts.extend([("  Dropped:   ", "#6c7086"), (dropped_str, "#f9e2af"), "\n"])
+
     parts.extend(
         [
             "\n",
@@ -454,6 +511,10 @@ def _build_source_inspector(
             (" Run   ", "#a6adc8"),
             ("[R]", "bold #89b4fa"),
             (" Run All   ", "#a6adc8"),
+            ("[v]", "bold #f9e2af"),
+            (" Changes   ", "#a6adc8"),
+            ("[u]", "bold #f9e2af"),
+            (" Rollback   ", "#a6adc8"),
             ("[H]", "bold #a6e3a1"),
             (" Auto-Heal   ", "#a6adc8"),
             ("[Enter]", "bold #89b4fa"),
@@ -554,6 +615,8 @@ class FaramirTuiApp(App[None]):
         Binding("R", "run_all", "Run All"),
         Binding("d", "remove_selected", "Remove"),
         Binding("H", "cycle_auto_heal", "Auto-Heal"),
+        Binding("v", "view_changes", "Changes"),
+        Binding("u", "rollback_selector", "Rollback"),
         Binding("slash", "focus_search", "Search"),
         Binding("c", "clear_filters", "Clear", show=False),
         Binding("C", "compile_studio", "Compile"),
@@ -612,6 +675,7 @@ class FaramirTuiApp(App[None]):
         self._mention_counts: dict[str, int] = {}
         self._pending_counts: dict[str, int] = {}
         self._active_selectors: dict[str, str] = {}
+        self._trust_snapshots: dict[str, SourceTrustSnapshot] = {}
 
         self._source_ids_by_row: dict[str, str] = {}
         self._mention_keys_by_row: dict[str, tuple[str, str]] = {}
@@ -759,8 +823,10 @@ class FaramirTuiApp(App[None]):
             return self._active_cancel_token is not None
         if action in {"run_selected", "run_all", "remove_selected"}:
             return self._active_pane in {"sources", "status"}
-        if action == "cycle_auto_heal":
+        if action in {"cycle_auto_heal", "rollback_selector"}:
             return self._active_pane == "sources"
+        if action == "view_changes":
+            return self._active_pane in {"status", "sources", "mentions"}
         if action in {"focus_search", "export_mentions", "clear_filters"}:
             return self._active_pane == "mentions"
         if action == "heal_selected":
@@ -903,10 +969,19 @@ class FaramirTuiApp(App[None]):
     def _refresh_sources_panel(self) -> None:
         if self._db is None:
             return
-        self._latest_runs = dict(self._db.run_repo.get_latest_runs_by_source())
+        snapshots = collect_source_trust_snapshots(self._db, self._config.sources)
+        self._trust_snapshots = {snap.source_id: snap for snap in snapshots}
+        self._latest_runs = {
+            snap.source_id: snap.latest_run
+            for snap in snapshots
+            if snap.latest_run is not None
+        }
         self._mention_counts = dict(self._db.mention_repo.count_by_source())
         self._pending_counts = dict(self._db.quarantine_repo.count_pending_by_source())
-        self._active_selectors = {}
+        self._active_selectors = {
+            snap.source_id: snap.selector_version or "unseeded"
+            for snap in snapshots
+        }
 
         self._refresh_status_line()
 
@@ -916,12 +991,8 @@ class FaramirTuiApp(App[None]):
         self._source_ids_by_row.clear()
 
         for src in self._config.sources:
-            latest = self._latest_runs.get(src.source_id)
-            active_sel = self._db.selector_repo.get_active(src.source_id)
-            status_str = latest.status.value if latest is not None else "never"
-            self._active_selectors[src.source_id] = (
-                format_selector_version(active_sel) if active_sel is not None else "unseeded"
-            )
+            snap = self._trust_snapshots.get(src.source_id)
+            status_str = snap.last_status if snap is not None else "never"
             short_type = _CONNECTOR_SHORT.get(src.connector_type.value, src.connector_type.value)
             table.add_row(
                 _format_source_cell(src.source_id, status_str),
@@ -1122,6 +1193,7 @@ class FaramirTuiApp(App[None]):
                 mention_count=self._mention_counts.get(target.source_id, 0),
                 pending_quarantine=self._pending_counts.get(target.source_id, 0),
                 selector_version=self._active_selectors.get(target.source_id, "unseeded"),
+                trust=self._trust_snapshots.get(target.source_id),
             ),
         )
 
@@ -1638,8 +1710,80 @@ class FaramirTuiApp(App[None]):
             mention_repo=self._db.mention_repo,
             config_path=self._config_path,
             configured_source_ids=tuple(src.source_id for src in self._config.sources),
+            change_repo=self._db.change_repo,
+            run_repo=self._db.run_repo,
         )
         self.push_screen(modal, callback=self._on_compile_dismissed)
+
+    def action_view_changes(self) -> None:
+        if self._db is None:
+            self._notify_safe("Database connection is not open.", severity="error")
+            return
+        if self._db.change_repo is None:
+            self._notify_safe("Change tracking repository is not configured.", severity="warning")
+            return
+        selected_source = (
+            self._selected_row_key("#sources-table")
+            if self._active_pane == "sources"
+            else None
+        )
+        try:
+            events = tuple(
+                self._db.change_repo.list_changes(
+                    source_id=selected_source,
+                    limit=100,
+                )
+            )
+        except Exception as exc:
+            self._notify_safe(
+                f"Failed to load change events: {type(exc).__name__}: {exc}",
+                severity="error",
+            )
+            return
+        self.push_screen(ChangesModal(events=events, source_id=selected_source))
+
+    def action_rollback_selector(self) -> None:
+        if self._db is None:
+            self._notify_safe("Database connection is not open.", severity="error")
+            return
+        source_id = self._selected_row_key("#sources-table")
+        if source_id is None:
+            self._notify_safe("No source selected to roll back.", severity="warning")
+            return
+        self._rollback_selector_worker(source_id)
+
+    @work(thread=True, exclusive=True, group="rollback-selector")
+    def _rollback_selector_worker(self, source_id: str) -> None:
+        if self._db is None:
+            return
+        try:
+            result = rollback_source_selector(self._db.selector_repo, source_id)
+        except ValueError as exc:
+            self.call_from_thread(
+                self._notify_safe,
+                f"Rollback skipped: {exc}",
+                severity="warning",
+            )
+            return
+        except Exception as exc:
+            self.call_from_thread(
+                self._notify_safe,
+                f"Rollback failed: {type(exc).__name__}: {exc}",
+                severity="error",
+            )
+            return
+        self.call_from_thread(self._after_selector_rolled_back, result)
+
+    def _after_selector_rolled_back(self, result: SelectorRollbackResult) -> None:
+        self._refresh_all_panels()
+        msg = (
+            f"Rolled back selector for '{result.source_id}': "
+            f"{result.previous_version} ({result.previous_origin.value}) -> "
+            f"{result.restored_version} ({result.restored_origin.value})"
+        )
+        self._append_activity("ok", msg)
+        self.recent_notifications.append(msg)
+        self.notify(msg, markup=False)
 
     def _on_compile_dismissed(self, result: CompileResult | None) -> None:
         if result is not None:
