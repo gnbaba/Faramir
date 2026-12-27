@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
-from typing import Literal
+import re
+from collections.abc import Callable, Mapping
+from typing import Any, Literal
 
 import httpx
 
@@ -12,6 +13,55 @@ from faramir.infrastructure.http.ssrf import validate_public_http_url
 
 _LOGGER = logging.getLogger(__name__)
 _DISCORD_MAX_CONTENT = 2000
+_SECRET_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+@)")
+_BEARER_RE = re.compile(r"(Bearer\s+)\S+", re.IGNORECASE)
+_QUERY_TOKEN_RE = re.compile(
+    r"([?&](?:token|key|api_key|secret|password|sig|signature|access_token)=)[^&\s]+",
+    re.IGNORECASE,
+)
+
+
+def redact_webhook_text(text: str) -> str:
+    """Strip embedded credentials, bearer tokens, and secret query params from webhook errors."""
+    cleaned = _SECRET_URL_RE.sub(r"\1***@", text)
+    cleaned = _BEARER_RE.sub(r"\1***", cleaned)
+    cleaned = _QUERY_TOKEN_RE.sub(r"\1***", cleaned)
+    return cleaned
+
+
+def post_json_webhook(
+    webhook_url: str,
+    payload: Mapping[str, Any],
+    *,
+    client: httpx.Client | None = None,
+    timeout_seconds: float = 10.0,
+    url_validator: Callable[[str], str] | None = None,
+) -> int:
+    """Validate webhook_url against SSRF and POST a JSON payload with follow_redirects=False."""
+    validated_url = validate_http_url(webhook_url)
+    validator: Callable[[str], str] = (
+        url_validator if url_validator is not None else validate_public_http_url
+    )
+    validator(validated_url)
+
+    def _send(active_client: httpx.Client) -> int:
+        resp = active_client.post(
+            validated_url,
+            json=dict(payload),
+            follow_redirects=False,
+            timeout=timeout_seconds,
+        )
+        resp.raise_for_status()
+        return resp.status_code
+
+    try:
+        if client is not None and not client.is_closed:
+            return _send(client)
+        with httpx.Client(timeout=timeout_seconds) as ephemeral_client:
+            return _send(ephemeral_client)
+    except Exception as exc:
+        safe_msg = redact_webhook_text(str(exc).strip() or type(exc).__name__)
+        raise RuntimeError(f"Webhook delivery failed ({type(exc).__name__}): {safe_msg}") from exc
 
 _SEVERITY_LOG_LEVEL: dict[AlertSeverity, int] = {
     AlertSeverity.INFO: logging.INFO,

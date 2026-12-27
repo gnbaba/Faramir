@@ -249,7 +249,12 @@ class PipelineOrchestrator:
             partial_reasons=partial_reasons,
         )
         self._save_checkpoint(source.source_id, raw, cp, cursor)
-        run_meta = {**run.run_meta, **change_meta} if change_meta else run.run_meta
+        diag_meta: dict[str, Any] = {
+            "near_duplicates_clustered": dedupe.near_duplicates_clustered,
+        }
+        if norm.dropped_reasons:
+            diag_meta["dropped_reasons"] = dict(norm.dropped_reasons)
+        run_meta = {**run.run_meta, **change_meta, **diag_meta}
         finished = run.model_copy(update={
             "status": de.RunStatus.SUCCEEDED, "finished_at": self._clock(),
             "items_fetched": len(raw), "items_upserted": upserted,
@@ -276,17 +281,21 @@ class PipelineOrchestrator:
                 last_status="succeeded",
             )
         if (
-            source.alert_on_changes
+            (source.alert_on_changes or bool(source.alert_rules))
             and change_summary is not None
             and not change_summary.baseline_indexed
             and len(change_events) > 0
         ):
-            self._emit_change_alert(
-                source=source,
-                run_id=run.run_id,
-                events=change_events,
-                summary=change_summary,
-            )
+            matched_pairs = dch.filter_alertable_changes(change_events, source.alert_rules)
+            if matched_pairs:
+                self._emit_change_alert(
+                    source=source,
+                    run_id=run.run_id,
+                    events=tuple(ev for ev, _ in matched_pairs),
+                    summary=change_summary,
+                    rule_names=tuple(name for _, name in matched_pairs),
+                    filtered_by_rules=bool(source.alert_rules),
+                )
         return finished
 
     def _find_existing_canonical(
@@ -686,27 +695,56 @@ class PipelineOrchestrator:
         run_id: UUID,
         events: Sequence[dch.ChangeEvent],
         summary: dch.ChangeSummary,
+        rule_names: Sequence[str] = (),
+        filtered_by_rules: bool = False,
     ) -> None:
-        title = (
-            f"[{source.source_id}] {len(events)} change(s) detected "
-            f"(+{summary.added}/~{summary.changed}/-{summary.removed})"
-        )
-        lines = [_format_change_event_line(event) for event in events[:10]]
+        matched_rules = tuple(dict.fromkeys(name for name in rule_names if name))
+        if filtered_by_rules:
+            added = sum(1 for ev in events if ev.event_type == dch.ChangeEventType.ADDED)
+            changed = sum(1 for ev in events if ev.event_type == dch.ChangeEventType.CHANGED)
+            removed = sum(1 for ev in events if ev.event_type == dch.ChangeEventType.REMOVED)
+            rule_tag = f" [{', '.join(matched_rules)}]" if matched_rules else ""
+            title = (
+                f"[{source.source_id}] {len(events)} change(s) matched{rule_tag} "
+                f"(+{added}/~{changed}/-{removed})"
+            )
+        else:
+            added = summary.added
+            changed = summary.changed
+            removed = summary.removed
+            title = (
+                f"[{source.source_id}] {len(events)} change(s) detected "
+                f"(+{added}/~{changed}/-{removed})"
+            )
+
+        lines: list[str] = []
+        for idx, event in enumerate(events[:10]):
+            line = _format_change_event_line(event)
+            rule_label = rule_names[idx] if idx < len(rule_names) else ""
+            if rule_label:
+                lines.append(f"[{rule_label}] {line}")
+            else:
+                lines.append(line)
         if len(events) > 10:
             lines.append(f"... and {len(events) - 10} more")
+
+        details: dict[str, Any] = {
+            "added": added,
+            "changed": changed,
+            "removed": removed,
+            "total": len(events),
+            "run_id": str(run_id),
+        }
+        if matched_rules:
+            details["matched_rules"] = list(matched_rules)
+
         self._emit_alert(
             source.source_id,
             de.AlertSeverity.INFO,
             title,
             "\n".join(lines),
             run_id,
-            {
-                "added": summary.added,
-                "changed": summary.changed,
-                "removed": summary.removed,
-                "total": len(events),
-                "run_id": str(run_id),
-            },
+            details,
         )
 
     def _emit_alert(
