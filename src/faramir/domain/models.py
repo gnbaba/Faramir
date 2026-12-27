@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -10,8 +11,11 @@ from uuid import UUID
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue
 
 from faramir.domain.cancellation import CancellationToken
+from faramir.domain.changes import AlertRule
 from faramir.domain.enums import AutoHealMode, ConnectorType, HttpProfile, RunStatus
 from faramir.domain.schemas import ExtractionFieldSpec, ExtractionPreset
+
+_RECIPE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 
 _U64_MAX = (1 << 64) - 1
 _I64_MIN = -(1 << 63)
@@ -101,10 +105,20 @@ def redact_proxy_url(proxy_url: str | None) -> str | None:
     )
 
 
+def validate_recipe_slug(value: str) -> str:
+    """Validate a strict recipe slug matching ^[a-z0-9][a-z0-9_-]{1,63}$."""
+    if not isinstance(value, str) or not _RECIPE_SLUG_RE.match(value):
+        raise ValueError(
+            f"Invalid recipe slug {value!r}: must match ^[a-z0-9][a-z0-9_-]{{1,63}}$"
+        )
+    return value
+
+
 UtcDatetime = Annotated[datetime, AfterValidator(ensure_utc)]
 HttpUrlStr = Annotated[str, AfterValidator(validate_http_url)]
 ProxyUrlStr = Annotated[str | None, AfterValidator(validate_proxy_url)]
 StorageStatePathStr = Annotated[str | None, AfterValidator(validate_storage_state_path)]
+RecipeSlugStr = Annotated[str, AfterValidator(validate_recipe_slug)]
 SlugStr = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")]
 ContentHashStr = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{64}$")]
 SimHashInt = Annotated[int, Field(ge=0, le=_U64_MAX)]
@@ -131,6 +145,9 @@ class SourceConfig(BaseModel):
     change_ignore_fields: tuple[str, ...] = ()
     change_numeric_threshold_pct: float | None = Field(default=None, ge=0.0, le=10000.0)
     alert_on_changes: bool = False
+    alert_rules: tuple[AlertRule, ...] = ()
+    post_run_recipes: tuple[RecipeSlugStr, ...] = ()
+    post_run_webhooks: tuple[HttpUrlStr, ...] = ()
     auto_heal: AutoHealMode = AutoHealMode.OFF
     extra_params: dict[str, JsonValue] = Field(default_factory=dict)
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from datetime import datetime
 from enum import StrEnum
@@ -8,9 +7,9 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from faramir.domain.changes import ChangeEventType
 from faramir.domain.models import Mention
-
-_RECIPE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+from faramir.domain.models import validate_recipe_slug as validate_recipe_slug
 
 _WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
     {
@@ -100,15 +99,6 @@ def format_extension(fmt: CompileFormat) -> str:
     return _FORMAT_EXTENSIONS[fmt]
 
 
-def validate_recipe_slug(value: str) -> str:
-    """Validate a strict recipe slug matching ^[a-z0-9][a-z0-9_-]{1,63}$."""
-    if not isinstance(value, str) or not _RECIPE_SLUG_RE.match(value):
-        raise ValueError(
-            f"Invalid recipe slug {value!r}: must match ^[a-z0-9][a-z0-9_-]{{1,63}}$"
-        )
-    return value
-
-
 def validate_output_filename(value: str) -> str:
     """Validate a strict relative output filename safe on POSIX and Windows."""
     if not isinstance(value, str) or not value:
@@ -145,6 +135,15 @@ class CompileFilter(BaseModel):
     deduplicate: CompileDedupeMode = CompileDedupeMode.CANONICAL_URL
     sort_order: CompileSortOrder = CompileSortOrder.FETCHED_DESC
     limit: int = Field(default=1000, ge=1, le=10_000)
+    changed_only: bool = False
+    change_event_types: tuple[ChangeEventType, ...] = ()
+
+    @field_validator("change_event_types")
+    @classmethod
+    def _dedupe_change_event_types(
+        cls, value: tuple[ChangeEventType, ...]
+    ) -> tuple[ChangeEventType, ...]:
+        return tuple(dict.fromkeys(value))
 
     @field_validator("source_ids", "presets", "tags")
     @classmethod

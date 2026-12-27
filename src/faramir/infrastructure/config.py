@@ -157,6 +157,7 @@ class AppConfig(BaseModel):
     alert_webhook_url: HttpUrlStr | None = None
     alert_webhook_format: Literal["generic", "slack", "discord"] = "generic"
     alert_apprise_urls: tuple[str, ...] = ()
+    cycle_digest: bool = False
     user_agent: str = "FaramirBot/0.1"
     default_rate_limit_seconds: float = Field(default=1.0, ge=0.0)
     health_host: str = "127.0.0.1"

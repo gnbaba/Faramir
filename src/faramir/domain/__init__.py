@@ -3,10 +3,14 @@ from __future__ import annotations
 from faramir.domain.changes import (
     DEFAULT_IGNORE_FIELDS,
     MAX_CHANGE_VALUE_CHARS,
+    AlertDirection,
+    AlertRule,
     ChangeEvent,
     ChangeEventType,
     ChangeSummary,
     PresenceUpdateResult,
+    evaluate_alert_rules,
+    filter_alertable_changes,
 )
 from faramir.domain.compile import (
     CORE_COMPILE_COLUMNS,
@@ -160,6 +164,8 @@ __all__ = [
     "DEFAULT_COMPILE_CORE_COLUMNS",
     "DEFAULT_IGNORE_FIELDS",
     "AUTO_HEAL_WINDOW_HOURS",
+    "AlertDirection",
+    "AlertRule",
     "AlertSeverity",
     "AutoHealAttemptRecord",
     "AutoHealMode",
@@ -253,6 +259,8 @@ __all__ = [
     "detect_provider_preset",
     "ensure_canonical_url_field",
     "ensure_utc",
+    "evaluate_alert_rules",
+    "filter_alertable_changes",
     "format_custom_fields_shorthand",
     "format_extension",
     "format_playbook_for_llm",
