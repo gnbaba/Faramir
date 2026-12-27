@@ -1327,3 +1327,303 @@ def test_scheduler_cycle_digest_toggle_and_aggregation(tmp_path: Path) -> None:
     assert digest.details["items_upserted"] == 4
     assert digest.details["changes_added"] == 2
     assert digest.details["changes_changed"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. v0.5.0 Polish: Populated-First Fill Rates, Empty Tag Filter, Command Center & Config
+# ---------------------------------------------------------------------------
+
+
+def test_v050_fill_rate_ordering_populated_first_in_console_and_tui(tmp_path: Path) -> None:
+    from faramir.interfaces.console import _format_fill_rates as console_format_fill_rates
+    from faramir.interfaces.tui.app import _format_fill_rates as tui_format_fill_rates
+
+    rates = {
+        "availability": 0.0,
+        "currency": 0.0,
+        "image_url": 0.0,
+        "sku": 0.0,
+        "price": 1.0,
+        "title": 1.0,
+        "url": 1.0,
+        "brand": 0.5,
+    }
+    assert console_format_fill_rates(rates, max_fields=3) == "price 100%, title 100%, url 100%, +5"
+    assert (
+        console_format_fill_rates(rates, max_fields=6)
+        == "price 100%, title 100%, url 100%, brand 50%, availability 0%, currency 0%, +2"
+    )
+    assert (
+        tui_format_fill_rates(rates, max_fields=6)
+        == "price 100%, title 100%, url 100%, brand 50%, availability 0%, currency 0%, +2"
+    )
+
+    # Verify rendered CLI status output and TUI Inspector both put populated fields first
+    row = SourceStatusRow(
+        source_id="shop-watch",
+        connector="json_api",
+        last_status="succeeded",
+        last_run="2026-12-27 12:00 UTC",
+        mentions=5,
+        active_selector="1.0.0+11111111",
+        pending_quarantine=0,
+        items_fetched=5,
+        field_fill_rates=rates,
+    )
+    buf = io.StringIO()
+    render_status_dashboard(
+        [row],
+        rich_enabled=True,
+        console=Console(file=buf, safe_box=True, no_color=True, width=160),
+    )
+    rendered_cli = buf.getvalue()
+    assert "price 100%, title 100%, url 100%" in rendered_cli
+    assert "availability 0%" not in rendered_cli
+
+    cfg_path, app_cfg, db_path = _write_sqlite_workspace(tmp_path)
+    with SqliteDatabase(app_cfg.database_url) as db:
+        run_sqlite_migrations(db, _SQLITE_MIGRATIONS)
+        SqliteRunRepository(db).create_run(
+            ScrapeRun(
+                run_id=uuid4(),
+                source_id="shop-watch",
+                connector_type=ConnectorType.JSON_API,
+                selector_version="1.0.0+11111111",
+                status=RunStatus.SUCCEEDED,
+                started_at=_NOW,
+                finished_at=_NOW,
+                items_fetched=5,
+                items_upserted=5,
+                null_rates={k: round(1.0 - v, 4) for k, v in rates.items()},
+                contract_passed=True,
+            )
+        )
+    assert db_path.is_file()
+
+    async def _check_tui() -> None:
+        app = FaramirTuiApp(config_path=cfg_path, config=app_cfg, environ={})
+        async with app.run_test(size=(120, 36), notifications=True) as pilot:
+            await pilot.pause()
+            inspector_text = str(app.query_one("#inspector-content", Static).content)
+            assert "Fill Rate:" in inspector_text
+            price_pos = inspector_text.index("price 100%")
+            title_pos = inspector_text.index("title 100%")
+            avail_pos = inspector_text.index("availability 0%")
+            assert price_pos < title_pos < avail_pos
+
+    asyncio.run(_check_tui())
+
+
+def test_v050_tui_empty_tag_select_disabled_and_reenables_when_tags_exist(
+    tmp_path: Path,
+) -> None:
+    from textual.widgets import Select
+
+    cfg_path, app_cfg, _ = _write_sqlite_workspace(tmp_path)
+    run_id = uuid4()
+    with SqliteDatabase(app_cfg.database_url) as db:
+        run_sqlite_migrations(db, _SQLITE_MIGRATIONS)
+        SqliteRunRepository(db).create_run(
+            ScrapeRun(
+                run_id=run_id,
+                source_id="shop-watch",
+                connector_type=ConnectorType.JSON_API,
+                selector_version="1.0.0+11111111",
+                status=RunStatus.SUCCEEDED,
+                started_at=_NOW,
+                finished_at=_NOW,
+                items_fetched=1,
+                items_upserted=1,
+                contract_passed=True,
+            )
+        )
+        SqliteMentionRepository(db).upsert_batch(
+            [
+                Mention(
+                    source_id="shop-watch",
+                    external_id="untagged-1",
+                    canonical_url="https://shop.example.com/p/untagged-1",
+                    published_at=_NOW,
+                    fetched_at=_NOW,
+                    title="Untagged Keyboard",
+                    body="No tags assigned yet.",
+                    tags=(),
+                    content_hash="c" * 64,
+                    simhash=333,
+                    selector_version="1.0.0+11111111",
+                )
+            ],
+            run_id,
+        )
+
+    async def _run() -> None:
+        app = FaramirTuiApp(config_path=cfg_path, config=app_cfg, environ={})
+        async with app.run_test(size=(120, 36), notifications=True) as pilot:
+            await pilot.pause()
+            tag_select = app.query_one("#mentions-tag-select", Select)
+            assert tag_select.disabled is True
+            assert tag_select.value == ""
+            labels = [str(label) for label, _ in tag_select._options]
+            assert labels == ["#All (0 tags)"]
+
+            # Clearing filters with 0 tags must never raise InvalidSelectValueError
+            app.action_clear_filters()
+            await pilot.pause()
+            assert tag_select.disabled is True
+            assert tag_select.value == ""
+
+            # Insert a tagged mention into SQLite and refresh -> Select auto re-enables
+            assert app._db is not None
+            app._db.mention_repo.upsert_batch(
+                [
+                    Mention(
+                        source_id="shop-watch",
+                        external_id="tagged-2",
+                        canonical_url="https://shop.example.com/p/tagged-2",
+                        published_at=_NOW + timedelta(minutes=1),
+                        fetched_at=_NOW + timedelta(minutes=1),
+                        title="Discounted Keyboard",
+                        body="Price drop alert",
+                        tags=("pricing",),
+                        content_hash="d" * 64,
+                        simhash=444,
+                        selector_version="1.0.0+11111111",
+                    )
+                ],
+                run_id,
+            )
+            app._refresh_all_panels()
+            await pilot.pause()
+
+            assert tag_select.disabled is False
+            reloaded_labels = [str(label) for label, _ in tag_select._options]
+            assert reloaded_labels == ["#All", "#pricing"]
+            tag_select.value = "pricing"
+            await pilot.pause()
+            assert app.query_one("#mentions-table", DataTable).row_count == 1
+
+    asyncio.run(_run())
+
+
+def test_v050_command_center_complete_self_documenting_and_valid_callbacks(
+    tmp_path: Path,
+) -> None:
+    from faramir.interfaces.tui.commands import FaramirCommandProvider, _TuiCommandHost
+
+    cfg_path, app_cfg, _ = _write_sqlite_workspace(tmp_path)
+
+    async def _run() -> None:
+        app = FaramirTuiApp(config_path=cfg_path, config=app_cfg, environ={})
+        async with app.run_test(size=(120, 36), notifications=True) as pilot:
+            await pilot.pause()
+            assert isinstance(app, _TuiCommandHost)
+
+            provider = FaramirCommandProvider(app.screen)
+            entries = provider._entries()
+            labels = {label for label, _, _ in entries}
+
+            expected_labels = {
+                "Panel 1: Status",
+                "Panel 2: Sources",
+                "Panel 3: Mentions",
+                "Panel 4: Quarantine",
+                "Add site URL",
+                "Run selected source",
+                "Run all sources",
+                "Remove selected source",
+                "Cycle Auto-Heal mode",
+                "View Changes history",
+                "Rollback active selector",
+                "Filter mentions to selected source",
+                "Compile Studio",
+                "Export filtered mentions",
+                "Search mentions",
+                "Clear mention filters",
+                "Heal selected batch",
+                "Cancel active job",
+                "Configure BYOK LLM / API Key",
+                "Edit config.yaml",
+                "Reload workspace & config",
+                "Quit Faramir",
+            }
+            assert labels == expected_labels
+
+            for label, help_text, callback in entries:
+                assert len(help_text) >= 45, f"Help text too terse for {label!r}: {help_text!r}"
+                assert "(" in help_text and help_text.endswith(")"), (
+                    f"Missing shortcut hint in help text for {label!r}: {help_text!r}"
+                )
+                assert callable(callback), f"Non-callable callback for {label!r}"
+                owner = getattr(callback, "__self__", None)
+                method_name = getattr(callback, "__name__", "")
+                if owner is not None:
+                    assert owner is app
+                    assert callable(getattr(FaramirTuiApp, method_name))
+
+            # Verify every method declared on _TuiCommandHost exists on FaramirTuiApp
+            for proto_attr in (
+                "action_focus_pane",
+                "action_add_source",
+                "action_run_selected",
+                "action_run_all",
+                "action_remove_selected",
+                "action_cycle_auto_heal",
+                "action_view_changes",
+                "action_rollback_selector",
+                "action_filter_selected_source",
+                "action_compile_studio",
+                "action_export_mentions",
+                "action_focus_search",
+                "action_clear_filters",
+                "action_heal_selected",
+                "action_cancel_active_job",
+                "action_configure_llm",
+                "action_edit_config",
+                "action_reload_config",
+                "exit",
+            ):
+                assert callable(getattr(FaramirTuiApp, proto_attr))
+
+            # Verify discover() and help-text fuzzy search both yield helpful hits
+            discovered = [hit async for hit in provider.discover()]
+            assert len(discovered) == len(expected_labels)
+            price_hits = [hit async for hit in provider.search("price drops")]
+            assert any(
+                "View Changes history" in str(hit.text or hit.prompt) for hit in price_hits
+            )
+
+    asyncio.run(_run())
+
+
+def test_v050_config_example_yaml_loads_cleanly() -> None:
+    from faramir.domain.enums import HttpProfile
+    from faramir.domain.schemas import ExtractionPreset
+
+    example_path = _REPO_ROOT / "config.example.yaml"
+    cfg = load_app_config(example_path, environ={})
+    assert cfg.cycle_digest is False
+    assert len(cfg.sources) == 4
+    connectors = {src.connector_type for src in cfg.sources}
+    assert connectors == {
+        ConnectorType.DISCOURSE,
+        ConnectorType.HACKER_NEWS,
+        ConnectorType.RSS_ATOM,
+        ConnectorType.STATIC_HTML,
+    }
+    by_id = {src.source_id: src for src in cfg.sources}
+    prod = by_id["product-directory"]
+    assert prod.preset == ExtractionPreset.PRODUCT
+    assert prod.http_profile == HttpProfile.BROWSER
+    assert prod.allow_browser_fallback is False
+    assert prod.auto_heal == AutoHealMode.DETERMINISTIC
+    assert len(prod.alert_rules) == 1
+
+    raw_text = example_path.read_text(encoding="utf-8")
+    for documented_opt in (
+        "alert_apprise_urls",
+        "post_run_recipes",
+        "post_run_webhooks",
+        "json_api",
+    ):
+        assert documented_opt in raw_text
+

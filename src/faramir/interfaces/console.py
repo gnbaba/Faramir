@@ -54,9 +54,6 @@ class SourceStatusRow:
     http_not_modified: int = 0
 
 
-_LOW_PRIORITY_FILL_FIELDS = frozenset({"canonical_url", "url", "external_id"})
-
-
 def _format_items_baseline(row: SourceStatusRow) -> str:
     if row.items_fetched is None:
         return "-"
@@ -76,7 +73,7 @@ def _format_fill_rates(
         return "-"
     ordered = sorted(
         rates.items(),
-        key=lambda kv: (kv[1], 1 if kv[0] in _LOW_PRIORITY_FILL_FIELDS else 0, kv[0]),
+        key=lambda kv: (0 if kv[1] > 0.0 else 1, -kv[1], kv[0]),
     )
     shown = ordered[:max_fields]
     parts = [f"{name} {round(rate * 100)}%" for name, rate in shown]

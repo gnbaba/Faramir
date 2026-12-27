@@ -159,6 +159,24 @@ def _format_source_cell(source_id: str, status: str) -> str:
     return f"[{color}]{dot}[/] {escape(source_id)}"
 
 
+def _format_fill_rates(
+    rates: Mapping[str, float],
+    *,
+    max_fields: int = 6,
+) -> str:
+    if not rates:
+        return "-"
+    ordered = sorted(
+        rates.items(),
+        key=lambda kv: (0 if kv[1] > 0.0 else 1, -kv[1], kv[0]),
+    )
+    shown = ordered[:max_fields]
+    parts = [f"{name} {round(rate * 100)}%" for name, rate in shown]
+    if len(ordered) > max_fields:
+        parts.append(f"+{len(ordered) - max_fields}")
+    return ", ".join(parts)
+
+
 def _counter_subtitle(cursor_idx: int, total: int) -> str:
     if total <= 0:
         return "0 of 0"
@@ -474,13 +492,7 @@ def _build_source_inspector(
             baseline_text = "(no runs yet)"
         parts.extend([("  Baseline:  ", "#6c7086"), (baseline_text, "#cdd6f4"), "\n"])
 
-        if trust.field_fill_rates:
-            fill_items = ", ".join(
-                f"{name} {round(rate * 100)}%"
-                for name, rate in sorted(trust.field_fill_rates.items())
-            )
-        else:
-            fill_items = "-"
+        fill_items = _format_fill_rates(trust.field_fill_rates, max_fields=6)
         parts.extend([("  Fill Rate: ", "#6c7086"), (fill_items, "#a6e3a1"), "\n"])
 
         parts.extend(
@@ -730,11 +742,12 @@ class FaramirTuiApp(App[None]):
                         )
                         yield source_select
                         tag_select: Select[str] = Select(
-                            (("#All", _ALL_FILTER),),
+                            (("#All (0 tags)", _ALL_FILTER),),
                             value=_ALL_FILTER,
                             allow_blank=False,
                             id="mentions-tag-select",
                             compact=True,
+                            disabled=True,
                         )
                         yield tag_select
                         yield Button("Clr", id="btn-clear-filters", compact=True)
@@ -1030,10 +1043,13 @@ class FaramirTuiApp(App[None]):
             ("All", _ALL_FILTER),
             *((sid, sid) for sid in source_ids),
         )
-        tag_options_tuple = (
-            ("#All", _ALL_FILTER),
-            *((f"#{tag}", tag) for tag in distinct_tags),
-        )
+        if distinct_tags:
+            tag_options_tuple: tuple[tuple[str, str], ...] = (
+                ("#All", _ALL_FILTER),
+                *((f"#{tag}", tag) for tag in distinct_tags),
+            )
+        else:
+            tag_options_tuple = (("#All (0 tags)", _ALL_FILTER),)
 
         self._syncing_filters = True
         try:
@@ -1051,6 +1067,7 @@ class FaramirTuiApp(App[None]):
                         current_tag if current_tag in distinct_tags else _ALL_FILTER
                     )
                 self._last_tag_options = tag_options_tuple
+            tag_select.disabled = not distinct_tags
         finally:
             self._syncing_filters = False
 
@@ -1437,11 +1454,7 @@ class FaramirTuiApp(App[None]):
         if self._active_pane == "sources":
             self._render_source_inspector()
 
-    @on(DataTable.RowSelected, "#sources-table")
-    def _on_source_row_selected(self, event: DataTable.RowSelected) -> None:
-        source_id = str(event.row_key.value) if event.row_key.value is not None else ""
-        if not source_id:
-            return
+    def _filter_mentions_to_source(self, source_id: str) -> None:
         source_select = self.query_one("#mentions-source-select", Select)
         valid_values = {val for _, val in self._last_source_options}
         if source_id in valid_values:
@@ -1454,6 +1467,20 @@ class FaramirTuiApp(App[None]):
             self._refresh_mentions_panel()
             self._append_activity("info", f"filtered mentions to source '{source_id}'")
             self._set_active_pane("mentions", focus_widget=True)
+
+    def action_filter_selected_source(self) -> None:
+        source_id = self._selected_row_key("#sources-table")
+        if source_id is None:
+            self._notify_safe("No source selected to filter.", severity="warning")
+            return
+        self._filter_mentions_to_source(source_id)
+
+    @on(DataTable.RowSelected, "#sources-table")
+    def _on_source_row_selected(self, event: DataTable.RowSelected) -> None:
+        source_id = str(event.row_key.value) if event.row_key.value is not None else ""
+        if not source_id:
+            return
+        self._filter_mentions_to_source(source_id)
 
     @on(DataTable.RowHighlighted, "#mentions-table")
     @on(DataTable.RowSelected, "#mentions-table")
