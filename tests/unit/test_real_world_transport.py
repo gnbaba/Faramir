@@ -1042,3 +1042,139 @@ def test_r31_curl_cffi_streaming_max_bytes_aborts_mid_stream_without_content_len
     assert session.calls[0][1]["stream"] is True
     assert chunks_yielded == 2  # Aborted mid-stream before consuming chunk 3
     assert closed_flag["closed"] is True
+
+
+def test_r33_playwright_large_ssr_networkidle_skeleton_and_scroll_nudge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_public_dns(monkeypatch)
+    target = "https://example.com/collections/wallets"
+
+    large_ssr_header_links = "".join(
+        f'<a href="/nav/cat-{i}">Category {i}</a>' for i in range(40)
+    )
+    initial_large_html = (
+        f"<!doctype html><html><body><header>{large_ssr_header_links}</header>"
+        '<main><div class="product-skeleton animate-pulse">Loading...</div>'
+        + ("<p>SSR marketing copy for wallet collection.</p>" * 20)
+        + "</main></body></html>"
+    )
+    hydrated_after_scroll_html = (
+        f"<!doctype html><html><body><header>{large_ssr_header_links}</header>"
+        "<main>"
+        + "".join(
+            f'<div class="wallet-card"><a href="/products/wallet-{i}">Wallet {i}</a>'
+            f"<span>$95.00</span></div>"
+            for i in range(8)
+        )
+        + "</main></body></html>"
+    )
+
+    def _run_large_ssr(*, raise_timeouts: bool) -> tuple[RawDocument, dict[str, Any]]:
+        log: dict[str, Any] = {
+            "load_states": [],
+            "wait_fns": [],
+            "evals": [],
+            "timeouts": [],
+            "scrolled": False,
+        }
+
+        class _LargeSsrPage:
+            url = target
+
+            def route(self, pattern: str, handler: Any) -> None:
+                return None
+
+            def goto(self, url: str, *, wait_until: str, timeout: int) -> Any:
+                return types.SimpleNamespace(status=200)
+
+            def wait_for_load_state(self, state: str, *, timeout: int) -> None:
+                log["load_states"].append((state, timeout))
+                if raise_timeouts:
+                    raise TimeoutError("wait_for_load_state timeout")
+
+            def evaluate(self, script: str) -> Any:
+                log["evals"].append(script)
+                if "querySelectorAll" in script:
+                    return {"skeletons": 1, "links": 40}
+                if "window.scrollTo" in script:
+                    log["scrolled"] = True
+                return None
+
+            def wait_for_function(self, expression: str, *, timeout: int) -> None:
+                log["wait_fns"].append((expression, timeout))
+                if raise_timeouts:
+                    raise TimeoutError("wait_for_function timeout")
+
+            def wait_for_timeout(self, ms: int) -> None:
+                log["timeouts"].append(ms)
+                if raise_timeouts:
+                    raise TimeoutError("wait_for_timeout timeout")
+
+            def content(self) -> str:
+                return hydrated_after_scroll_html if log["scrolled"] else initial_large_html
+
+            def close(self) -> None:
+                return None
+
+        page = _LargeSsrPage()
+
+        class _Ctx:
+            def new_page(self) -> _LargeSsrPage:
+                return page
+
+            def close(self) -> None:
+                return None
+
+        class _Browser:
+            def new_context(self, **kwargs: Any) -> _Ctx:
+                return _Ctx()
+
+            def close(self) -> None:
+                return None
+
+        class _Chromium:
+            def launch(self, **kwargs: Any) -> _Browser:
+                return _Browser()
+
+        class _PW:
+            def __enter__(self) -> Any:
+                return types.SimpleNamespace(chromium=_Chromium())
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+        pw_mod = types.ModuleType("playwright")
+        sync_mod = types.ModuleType("playwright.sync_api")
+        sync_mod.sync_playwright = lambda: _PW()  # type: ignore[attr-defined]
+        pw_mod.sync_api = sync_mod  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "playwright", pw_mod)
+        monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_mod)
+
+        renderer = PlaywrightBrowserRenderer(
+            nav_timeout_ms=15_000,
+            settle_timeout_ms=5_000,
+            clock=lambda: NOW,
+        )
+        return renderer.render(target, user_agent="FaramirBot/0.1"), log
+
+    # 1. Normal large SSR page runs bounded networkidle (<=4000ms), skeleton wait, and scroll nudge
+    doc_ok, log_ok = _run_large_ssr(raise_timeouts=False)
+    assert "Wallet 7" in doc_ok.body
+    assert len(log_ok["load_states"]) == 2
+    assert log_ok["load_states"][0][0] == "networkidle"
+    assert 0 < log_ok["load_states"][0][1] <= 4_000
+    assert log_ok["load_states"][1][0] == "networkidle"
+    assert 0 < log_ok["load_states"][1][1] <= 1_500
+    assert len(log_ok["wait_fns"]) == 1
+    assert 0 < log_ok["wait_fns"][0][1] <= 3_000
+    assert any("window.scrollTo" in s for s in log_ok["evals"])
+    assert log_ok["timeouts"] == [500]
+
+    # 2. TimeoutErrors on networkidle, skeleton wait, and post-scroll settle are swallowed cleanly
+    doc_to, log_to = _run_large_ssr(raise_timeouts=True)
+    assert doc_to.rendered_by_browser is True
+    assert "Wallet 7" in doc_to.body
+    assert len(log_to["load_states"]) == 2
+    assert len(log_to["wait_fns"]) == 1
+    assert any("window.scrollTo" in s for s in log_to["evals"])

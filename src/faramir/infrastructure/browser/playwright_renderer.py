@@ -39,6 +39,24 @@ _SPA_HYDRATION_MAX_WAIT_SECONDS = 6.0
 _SPA_POST_HYDRATION_SETTLE_MS = 400
 _SPA_SHELL_MIN_LINKS = 10
 _SPA_SHELL_MIN_TEXT_CHARS = 400
+_POST_LOAD_NETWORKIDLE_CAP_MS = 4_000
+_SKELETON_WAIT_CAP_MS = 3_000
+_SCROLL_NUDGE_NETWORKIDLE_CAP_MS = 1_500
+_SCROLL_NUDGE_SETTLE_MS = 500
+_SKELETON_SELECTOR_CSS = (
+    '[aria-busy="true"], .animate-pulse, [class*="skeleton"], [class*="shimmer"]'
+)
+_SKELETON_MARKER_RE = re.compile(
+    r'(?:aria-busy\s*=\s*["\']true["\']|animate-pulse|skeleton|shimmer)',
+    re.IGNORECASE,
+)
+_COUNT_SKELETONS_AND_LINKS_JS = (
+    "() => ({"
+    f"  skeletons: document.querySelectorAll('{_SKELETON_SELECTOR_CSS}').length,"
+    "  links: document.querySelectorAll('a[href]').length"
+    "})"
+)
+_SCROLL_NUDGE_JS = "window.scrollTo(0, Math.min(900, document.body.scrollHeight))"
 _SPA_HYDRATION_JS = (
     "() => {"
     "  const links = document.querySelectorAll('a[href]').length;"
@@ -603,29 +621,41 @@ class PlaywrightBrowserRenderer:
                 status = int(response.status) if response is not None else 200
                 _check_http_status(final_url, status)
 
-                if self._settle_timeout_ms > 0:
-                    with contextlib.suppress(Exception):
-                        page.wait_for_load_state("networkidle", timeout=self._settle_timeout_ms)
+                def _remaining_ms() -> int:
+                    elapsed_ms = int((time.monotonic() - nav_started) * 1000)
+                    return max(0, self._nav_timeout_ms - elapsed_ms)
+
+                # 1. Bounded networkidle settle for lazy SSR+CSR client fetches
+                wait_for_load_state = getattr(page, "wait_for_load_state", None)
+                if self._settle_timeout_ms > 0 and callable(wait_for_load_state):
+                    netidle_ms = min(
+                        _POST_LOAD_NETWORKIDLE_CAP_MS,
+                        self._settle_timeout_ms,
+                        _remaining_ms(),
+                    )
+                    if netidle_ms > 0:
+                        with contextlib.suppress(Exception):
+                            wait_for_load_state("networkidle", timeout=netidle_ms)
 
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()
 
+                # 2. Pre-hydration minimal shell wait (< 10 links or < 400 text chars)
                 wait_for_fn = getattr(page, "wait_for_function", None)
+                wait_for_timeout = getattr(page, "wait_for_timeout", None)
+                evaluate_fn = getattr(page, "evaluate", None)
                 if callable(wait_for_fn):
                     initial_html = str(page.content())
                     if _is_pre_hydration_shell(initial_html):
-                        elapsed = time.monotonic() - nav_started
-                        remaining = max(0.0, (self._nav_timeout_ms / 1000.0) - elapsed)
-                        hydration_wait_s = min(_SPA_HYDRATION_MAX_WAIT_SECONDS, remaining)
-                        if hydration_wait_s > 0.0:
+                        hydration_wait_ms = min(
+                            int(_SPA_HYDRATION_MAX_WAIT_SECONDS * 1000),
+                            _remaining_ms(),
+                        )
+                        if hydration_wait_ms > 0:
                             try:
-                                wait_for_fn(
-                                    _SPA_HYDRATION_JS,
-                                    timeout=int(hydration_wait_s * 1000),
-                                )
+                                wait_for_fn(_SPA_HYDRATION_JS, timeout=hydration_wait_ms)
                                 if cancel_token is not None:
                                     cancel_token.raise_if_cancelled()
-                                wait_for_timeout = getattr(page, "wait_for_timeout", None)
                                 if callable(wait_for_timeout):
                                     wait_for_timeout(_SPA_POST_HYDRATION_SETTLE_MS)
                             except JobCancelledError:
@@ -633,6 +663,71 @@ class PlaywrightBrowserRenderer:
                             except Exception:
                                 if cancel_token is not None and cancel_token.is_cancelled:
                                     raise JobCancelledError("Cancelled by operator") from None
+
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
+
+                # 3. Loading-skeleton settle wait when skeleton placeholders are present
+                if callable(wait_for_fn) and _remaining_ms() > 0:
+                    skeleton_count = 0
+                    baseline_links = 0
+                    if callable(evaluate_fn):
+                        with contextlib.suppress(Exception):
+                            probe = evaluate_fn(_COUNT_SKELETONS_AND_LINKS_JS)
+                            if isinstance(probe, Mapping):
+                                skeleton_count = int(probe.get("skeletons") or 0)
+                                baseline_links = int(probe.get("links") or 0)
+                    elif _SKELETON_MARKER_RE.search(str(page.content())) is not None:
+                        skeleton_count = 1
+                    if skeleton_count > 0:
+                        skel_wait_ms = min(_SKELETON_WAIT_CAP_MS, _remaining_ms())
+                        if skel_wait_ms > 0:
+                            skeleton_clear_js = (
+                                "() => {"
+                                f"  const s = document.querySelectorAll("
+                                f"'{_SKELETON_SELECTOR_CSS}').length;"
+                                "  const l = document.querySelectorAll('a[href]').length;"
+                                f"  return s < {skeleton_count} || l > {baseline_links};"
+                                "}"
+                            )
+                            try:
+                                wait_for_fn(skeleton_clear_js, timeout=skel_wait_ms)
+                            except JobCancelledError:
+                                raise
+                            except Exception:
+                                if cancel_token is not None and cancel_token.is_cancelled:
+                                    raise JobCancelledError("Cancelled by operator") from None
+
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
+
+                # 4. Single IntersectionObserver scroll nudge for lazy grids (load_more is None)
+                if (
+                    load_more is None
+                    and callable(evaluate_fn)
+                    and _remaining_ms() > 0
+                ):
+                    try:
+                        evaluate_fn(_SCROLL_NUDGE_JS)
+                    except JobCancelledError:
+                        raise
+                    except Exception:
+                        if cancel_token is not None and cancel_token.is_cancelled:
+                            raise JobCancelledError("Cancelled by operator") from None
+                    if cancel_token is not None:
+                        cancel_token.raise_if_cancelled()
+                    if self._settle_timeout_ms > 0 and callable(wait_for_load_state):
+                        post_netidle_ms = min(
+                            _SCROLL_NUDGE_NETWORKIDLE_CAP_MS,
+                            self._settle_timeout_ms,
+                            _remaining_ms(),
+                        )
+                        if post_netidle_ms > 0:
+                            with contextlib.suppress(Exception):
+                                wait_for_load_state("networkidle", timeout=post_netidle_ms)
+                    if callable(wait_for_timeout) and _remaining_ms() > 0:
+                        with contextlib.suppress(Exception):
+                            wait_for_timeout(min(_SCROLL_NUDGE_SETTLE_MS, _remaining_ms()))
 
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()
