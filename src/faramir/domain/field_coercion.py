@@ -124,12 +124,24 @@ CURRENCY_PRICE_RE: re.Pattern[str] = re.compile(
     rf"|\d(?:[\d.,\u00a0\u202f ]*\d)?\s*{_CURRENCY_TOKEN_PATTERN})"
 )
 _BARE_NUMBER_RE = re.compile(r"([+-]?)\s*(\d(?:[\d.,\u00a0\u202f ]*\d)?|\.\d+)")
+_PRICE_LEAD_IN_RE_PART = (
+    r"(?:(?:starting\s+at|starting\s+from|as\s+low\s+as|from|now|only|sale|price|was)"
+    r"(?:\s*:)?\s+)"
+)
 _STRICT_CURRENCY_PRICE_RE = re.compile(
-    rf"^(?:(?i:from)\s+)?(?P<sign1>[+-])?\s*"
+    rf"^(?:(?i:{_PRICE_LEAD_IN_RE_PART}))?(?P<sign1>[+-])?\s*"
     rf"(?P<prefix>{_CURRENCY_TOKEN_PATTERN})?\s*"
     rf"(?P<sign2>[+-])?\s*"
     rf"(?P<num>\d(?:[\d.,\u00a0\u202f ]*\d)?|\.\d+)\s*"
     rf"(?P<suffix>{_CURRENCY_TOKEN_PATTERN})?$"
+)
+_SINGLE_CURRENCY_EXPR = (
+    rf"(?:[+-]?\s*{_CURRENCY_TOKEN_PATTERN}\s*[+-]?\s*(?:\d(?:[\d.,\u00a0\u202f ]*\d)?|\.\d+)"
+    rf"|[+-]?\s*(?:\d(?:[\d.,\u00a0\u202f ]*\d)?|\.\d+)\s*{_CURRENCY_TOKEN_PATTERN})"
+)
+_DUAL_CURRENCY_PRICE_RE = re.compile(
+    rf"^(?:(?i:{_PRICE_LEAD_IN_RE_PART}))?(?P<first>{_SINGLE_CURRENCY_EXPR})"
+    rf"[\s,|/]+(?:(?i:{_PRICE_LEAD_IN_RE_PART}))?(?P<second>{_SINGLE_CURRENCY_EXPR})$"
 )
 
 _TRUTHY_STRINGS = frozenset({"true", "yes", "y", "1", "in stock", "available", "on"})
@@ -248,6 +260,19 @@ def _parse_number_string(text: str) -> float | None:
     return _normalize_number_groups(match.group(1), match.group(2))
 
 
+def _parse_single_currency_price(cleaned: str) -> float | None:
+    price_match = _STRICT_CURRENCY_PRICE_RE.fullmatch(cleaned)
+    if price_match is None:
+        return None
+    if price_match.group("prefix") is None and price_match.group("suffix") is None:
+        return None
+    sign1 = price_match.group("sign1") or ""
+    sign2 = price_match.group("sign2") or ""
+    if sign1 and sign2:
+        return None
+    return _normalize_number_groups(sign1 or sign2, price_match.group("num"))
+
+
 def _parse_price_string(text: str) -> float | None:
     cleaned = " ".join(text.replace("\x00", "").split())
     if not cleaned:
@@ -260,16 +285,18 @@ def _parse_price_string(text: str) -> float | None:
     if bare_match is not None:
         return _normalize_number_groups(bare_match.group(1), bare_match.group(2))
 
-    price_match = _STRICT_CURRENCY_PRICE_RE.fullmatch(cleaned)
-    if price_match is None:
-        return None
-    if price_match.group("prefix") is None and price_match.group("suffix") is None:
-        return None
-    sign1 = price_match.group("sign1") or ""
-    sign2 = price_match.group("sign2") or ""
-    if sign1 and sign2:
-        return None
-    return _normalize_number_groups(sign1 or sign2, price_match.group("num"))
+    single = _parse_single_currency_price(cleaned)
+    if single is not None:
+        return single
+
+    dual_match = _DUAL_CURRENCY_PRICE_RE.fullmatch(cleaned)
+    if dual_match is not None:
+        # Prefer the final/sale currency amount on dual-price nodes (e.g. "$95 $76")
+        sale_val = _parse_single_currency_price(dual_match.group("second"))
+        if sale_val is not None:
+            return sale_val
+        return _parse_single_currency_price(dual_match.group("first"))
+    return None
 
 
 def _coerce_number(raw_value: Any) -> float | None:

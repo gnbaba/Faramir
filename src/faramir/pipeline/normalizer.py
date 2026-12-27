@@ -24,20 +24,40 @@ _TRACKING_PARAMS = frozenset(
         "mc_cid",
         "mc_eid",
         "ref",
+        "ref_",
         "ref_src",
         "igshid",
         "yclid",
         "mkt_tok",
         "si",
+        "dib",
+        "dib_tag",
+        "qid",
+        "crid",
+        "sprefix",
+        "pf_rd_p",
+        "pf_rd_r",
+        "pf_rd_s",
+        "pf_rd_t",
+        "pf_rd_i",
+        "pf_rd_m",
+        "pd_rd_w",
+        "pd_rd_wg",
+        "pd_rd_r",
     }
 )
+_TRACKING_PARAM_PREFIXES: tuple[str, ...] = ("utm_", "pf_rd_", "pd_rd_")
+_TRAILING_REF_PATH_RE = re.compile(r"^(/.+)/ref=[A-Za-z0-9_.-]+$")
+_SEARCH_RANK_VALUE_RE = re.compile(r"^\d+-\d+(?:-[a-z]+)?$", re.IGNORECASE)
 _SIMHASH_TOKEN_RE = re.compile(r"[a-z0-9]+")
 _U64_BITS = 64
 
 
-def _is_tracking_param(key: str) -> bool:
+def _is_tracking_param(key: str, value: str = "") -> bool:
     lowered = key.lower()
-    return lowered.startswith("utm_") or lowered in _TRACKING_PARAMS
+    if lowered.startswith(_TRACKING_PARAM_PREFIXES) or lowered in _TRACKING_PARAMS:
+        return True
+    return lowered == "sr" and _SEARCH_RANK_VALUE_RE.fullmatch(value.strip()) is not None
 
 
 def _clean_optional(value: str | None) -> str | None:
@@ -134,11 +154,14 @@ def canonicalize_url(raw_url: str) -> str | None:
     path = parsed.path
     if path and path != "/":
         path = path.rstrip("/") or "/"
+        ref_match = _TRAILING_REF_PATH_RE.fullmatch(path)
+        if ref_match is not None:
+            path = ref_match.group(1)
 
     query_pairs = [
         (key, value)
         for key, value in parse_qsl(parsed.query, keep_blank_values=True)
-        if not _is_tracking_param(key)
+        if not _is_tracking_param(key, value)
     ]
     query = urlencode(sorted(query_pairs))
     candidate = urlunsplit((scheme, netloc, path, query, ""))

@@ -163,13 +163,18 @@ def _transform_regex_group(value: Any, pattern: str | None, _b: str | None) -> s
     extracted = (match.group(1) if match.lastindex else match.group(0)) if match else None
     return extracted if extracted and extracted.strip() else None
 
-def _transform_parse_price(value: Any, _p: str | None, _b: str | None) -> float | None:
+def parse_price(value: Any) -> float | None:
+    """Parse a currency price string (including prose-prefixed, dual sale, or Free) to float."""
     if isinstance(value, str) and _FREE_PRICE_RE.fullmatch(" ".join(value.split())) is not None:
         return 0.0
     coerced = coerce_extracted_field(value, ExtractionFieldType.PRICE)
     if isinstance(coerced, (int, float)) and not isinstance(coerced, bool):
         return float(coerced)
     return None
+
+
+def _transform_parse_price(value: Any, _p: str | None, _b: str | None) -> float | None:
+    return parse_price(value)
 
 
 _TRANSFORMS: dict[str, _TransformFn] = {

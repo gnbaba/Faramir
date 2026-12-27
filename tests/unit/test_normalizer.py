@@ -71,6 +71,46 @@ def test_canonicalize_url_strips_all_tracking_params_case_insensitively() -> Non
     assert canonicalize_url(url) == "https://example.com/p?keep=ok"
 
 
+def test_r33_canonicalize_url_strips_amazon_ephemeral_tracking_params() -> None:
+    url_a = (
+        "https://www.amazon.com/dp/B0CF3VGQFL"
+        "?dib=eyJ2IjoiMSJ9.abc&dib_tag=se&qid=1735000001&crid=CRID111&sprefix=mech%2Caps%2C120"
+        "&pf_rd_p=aaa&pd_rd_w=bbb&ref_=sr_1_1"
+    )
+    url_b = (
+        "https://www.amazon.com/dp/B0CF3VGQFL"
+        "?dib=eyJ2IjoiMSJ9.xyz&dib_tag=se&qid=1735999999&crid=CRID999&sprefix=keyb%2Caps%2C250"
+        "&pf_rd_r=zzz&pd_rd_wg=yyy&pd_rd_r=xxx"
+    )
+    expected = "https://www.amazon.com/dp/B0CF3VGQFL"
+    assert canonicalize_url(url_a) == expected
+    assert canonicalize_url(url_b) == expected
+    assert canonicalize_url(url_a) == canonicalize_url(url_b)
+
+    search_url = (
+        "https://www.amazon.com/s?k=mechanical+keyboard&qid=12345&crid=ABCD&sprefix=mech"
+    )
+    assert canonicalize_url(search_url) == "https://www.amazon.com/s?k=mechanical+keyboard"
+
+    rank_a = (
+        "https://www.amazon.com/Keyboard-Name/dp/B0CF3VGQFL/ref=sr_1_3"
+        "?keywords=mechanical+keyboard&sr=8-3"
+    )
+    rank_b = (
+        "https://www.amazon.com/Keyboard-Name/dp/B0CF3VGQFL/ref=sr_1_4"
+        "?keywords=mechanical+keyboard&sr=8-4"
+    )
+    assert canonicalize_url(rank_a) == (
+        "https://www.amazon.com/Keyboard-Name/dp/B0CF3VGQFL?keywords=mechanical+keyboard"
+    )
+    assert canonicalize_url(rank_a) == canonicalize_url(rank_b)
+    # Non-positional `sr` query parameters are preserved
+    assert (
+        canonicalize_url("https://example.com/search?sr=python&q=test")
+        == "https://example.com/search?q=test&sr=python"
+    )
+
+
 def test_canonicalize_url_rejects_invalid_and_control_char_urls() -> None:
     bad_urls = (
         "",
