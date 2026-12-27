@@ -112,6 +112,12 @@ def _render_csv(dataset: CompiledDataset) -> str:
     return buf.getvalue()
 
 
+def _render_json(dataset: CompiledDataset) -> str:
+    headers = [col.header for col in dataset.columns]
+    rows = [{header: row.get(header) for header in headers} for row in dataset.rows]
+    return f"{json.dumps(rows, indent=2, ensure_ascii=False, default=_json_default)}\n"
+
+
 def _render_jsonl(dataset: CompiledDataset) -> str:
     headers = [col.header for col in dataset.columns]
     lines: list[str] = []
@@ -205,6 +211,29 @@ def _render_obsidian(
     return f"---\n{frontmatter}---\n\n# {heading}\n\n{callout}\n\n{_render_markdown_table(dataset)}"
 
 
+def render_compiled_text(
+    dataset: CompiledDataset,
+    recipe: CompileRecipe,
+    *,
+    compiled_at: datetime | None = None,
+) -> str:
+    """Render a text-based CompileFormat (csv, json, jsonl, markdown, obsidian, rss)."""
+    timestamp = compiled_at or datetime.now(UTC)
+    if recipe.format == CompileFormat.CSV:
+        return _render_csv(dataset)
+    if recipe.format == CompileFormat.JSON:
+        return _render_json(dataset)
+    if recipe.format == CompileFormat.JSONL:
+        return _render_jsonl(dataset)
+    if recipe.format == CompileFormat.MARKDOWN:
+        return _render_markdown(dataset, recipe)
+    if recipe.format == CompileFormat.OBSIDIAN:
+        return _render_obsidian(dataset, recipe, compiled_at=timestamp)
+    if recipe.format == CompileFormat.RSS:
+        return render_compiled_rss_xml(dataset, recipe, compiled_at=timestamp)
+    raise ValueError(f"Unsupported text compile format: {recipe.format}")
+
+
 def write_compiled_dataset(
     dataset: CompiledDataset,
     recipe: CompileRecipe,
@@ -221,18 +250,7 @@ def write_compiled_dataset(
             destination, render_compiled_xlsx_bytes(dataset, recipe)
         )
     else:
-        if recipe.format == CompileFormat.CSV:
-            content = _render_csv(dataset)
-        elif recipe.format == CompileFormat.JSONL:
-            content = _render_jsonl(dataset)
-        elif recipe.format == CompileFormat.MARKDOWN:
-            content = _render_markdown(dataset, recipe)
-        elif recipe.format == CompileFormat.OBSIDIAN:
-            content = _render_obsidian(dataset, recipe, compiled_at=timestamp)
-        elif recipe.format == CompileFormat.RSS:
-            content = render_compiled_rss_xml(dataset, recipe, compiled_at=timestamp)
-        else:
-            raise ValueError(f"Unsupported compile format: {recipe.format}")
+        content = render_compiled_text(dataset, recipe, compiled_at=timestamp)
         written_path = atomic_write_file(destination, content)
     return CompileResult(
         output_path=str(written_path),

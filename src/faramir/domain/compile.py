@@ -28,6 +28,7 @@ class CompileFormat(StrEnum):
     """Supported output formats for Compile Studio."""
 
     CSV = "csv"
+    JSON = "json"
     JSONL = "jsonl"
     MARKDOWN = "markdown"
     OBSIDIAN = "obsidian"
@@ -84,6 +85,7 @@ _CORE_COLUMNS_LOWER: frozenset[str] = frozenset(col.lower() for col in CORE_COMP
 
 _FORMAT_EXTENSIONS: dict[CompileFormat, str] = {
     CompileFormat.CSV: ".csv",
+    CompileFormat.JSON: ".json",
     CompileFormat.JSONL: ".jsonl",
     CompileFormat.MARKDOWN: ".md",
     CompileFormat.OBSIDIAN: ".md",

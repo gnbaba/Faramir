@@ -888,3 +888,40 @@ def test_cli_compile_xlsx_and_rss_round_trip(tmp_path: Path) -> None:
     parsed = feedparser.parse(io.BytesIO(rss_out.read_bytes()))
     assert parsed.bozo is False
     assert len(parsed.entries) == 2
+
+
+def test_cli_compile_plain_json_format_end_to_end(tmp_path: Path) -> None:
+    from faramir.domain.compile import format_extension
+
+    assert format_extension(CompileFormat.JSON) == ".json"
+    config_path, _ = _seed_cli_sqlite_workspace(tmp_path)
+
+    json_out = tmp_path / "books.json"
+    res_json = _RUNNER.invoke(
+        cli_mod.app,
+        [
+            "compile",
+            "--config",
+            str(config_path),
+            "--sources",
+            "shop-a,shop-b",
+            "--preset",
+            "product",
+            "--columns",
+            "title,price,canonical_url",
+            "--format",
+            "json",
+            "--output",
+            str(json_out),
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    assert json_out.is_file()
+    parsed = json.loads(json_out.read_text(encoding="utf-8"))
+    assert isinstance(parsed, list)
+    assert len(parsed) == 1
+    assert parsed[0] == {
+        "title": "Book Fresh",
+        "price": 21.0,
+        "canonical_url": "https://example.com/shared",
+    }

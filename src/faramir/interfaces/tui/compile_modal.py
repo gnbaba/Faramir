@@ -124,6 +124,7 @@ class CompileStudioModal(ModalScreen[CompileResult | None]):
         )
         format_options: tuple[tuple[str, str], ...] = (
             ("Format: CSV (.csv)", CompileFormat.CSV.value),
+            ("Format: JSON (.json)", CompileFormat.JSON.value),
             ("Format: JSONL (.jsonl)", CompileFormat.JSONL.value),
             ("Format: Markdown (.md)", CompileFormat.MARKDOWN.value),
             ("Format: Obsidian (.md)", CompileFormat.OBSIDIAN.value),

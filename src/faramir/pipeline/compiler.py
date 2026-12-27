@@ -7,6 +7,7 @@ from typing import Any
 from faramir.domain.compile import (
     CompiledDataset,
     CompileDedupeMode,
+    CompileFilter,
     CompileRecipe,
     CompileSortOrder,
     ResolvedColumn,
@@ -113,11 +114,85 @@ def _extract_column_value(mention: Mention, column: ResolvedColumn) -> Any:
     return getattr(mention, column.key)
 
 
+def _matches_filter(mention: Mention, flt: CompileFilter) -> bool:
+    if flt.source_ids and mention.source_id not in flt.source_ids:
+        return False
+    if flt.presets and mention.schema_preset not in flt.presets:
+        return False
+    if flt.tags and not any(tag in flt.tags for tag in mention.tags):
+        return False
+    fetched_utc = _as_utc(mention.fetched_at)
+    since_utc = _as_utc_opt(flt.since)
+    until_utc = _as_utc_opt(flt.until)
+    if since_utc is not None and fetched_utc < since_utc:
+        return False
+    if until_utc is not None and fetched_utc > until_utc:
+        return False
+    if flt.search:
+        needle = flt.search.lower()
+        if needle not in (mention.title or "").lower() and needle not in mention.body.lower():
+            return False
+    return True
+
+
+def compile_mentions_in_memory(
+    mentions: Sequence[Mention],
+    recipe: CompileRecipe,
+    *,
+    available_extra_keys: Sequence[str] = (),
+    apply_filters: bool = True,
+    warnings: Sequence[str] = (),
+) -> CompiledDataset:
+    """Filter, deduplicate, sort, slice, and project Mentions purely in memory."""
+    flt = recipe.filters
+    matched = (
+        [mention for mention in mentions if _matches_filter(mention, flt)]
+        if apply_filters
+        else list(mentions)
+    )
+    survivors, duplicates_removed = _deduplicate_mentions(matched, flt.deduplicate)
+    ordered = _sort_mentions(survivors, flt.sort_order)
+    limited = ordered[: flt.limit]
+
+    resolved_extra_keys: tuple[str, ...] = ()
+    if not recipe.columns:
+        row_keys = (key for mention in limited for key in mention.extra_fields)
+        resolved_extra_keys = tuple(dict.fromkeys((*available_extra_keys, *row_keys)))
+
+    columns = resolve_compile_columns(
+        recipe.columns,
+        available_extra_keys=resolved_extra_keys,
+    )
+    rows = tuple(
+        {col.header: _extract_column_value(mention, col) for col in columns}
+        for mention in limited
+    )
+    sources_included = tuple(sorted({mention.source_id for mention in limited}))
+
+    return CompiledDataset(
+        rows=rows,
+        columns=columns,
+        sources_included=sources_included,
+        duplicates_removed=duplicates_removed,
+        total_matched=len(matched),
+        warnings=tuple(warnings),
+        mentions=tuple(limited),
+    )
+
+
 class MentionCompiler:
     """Pure DIP multi-source query, deduplication, sorting, and projection engine."""
 
     def __init__(self, mention_repo: MentionRepository) -> None:
         self._mention_repo = mention_repo
+
+    @staticmethod
+    def compile_mentions_in_memory(
+        mentions: Sequence[Mention],
+        recipe: CompileRecipe,
+    ) -> CompiledDataset:
+        """Compile an in-memory Mention sequence without touching any repository."""
+        return compile_mentions_in_memory(mentions, recipe)
 
     def preview(self, recipe: CompileRecipe) -> CompiledDataset:
         """Query matching mentions, deduplicate, sort, slice, and project onto resolved columns."""
@@ -145,44 +220,27 @@ class MentionCompiler:
                 limit=fetch_limit,
             )
         )
-
-        survivors, duplicates_removed = _deduplicate_mentions(fetched, flt.deduplicate)
-        ordered = _sort_mentions(survivors, flt.sort_order)
-        limited = ordered[: flt.limit]
-
-        available_extra_keys: tuple[str, ...] = ()
-        if not recipe.columns:
-            repo_keys = self._mention_repo.list_extra_field_keys(source_ids=source_ids)
-            row_keys = (key for mention in limited for key in mention.extra_fields)
-            available_extra_keys = tuple(dict.fromkeys((*repo_keys, *row_keys)))
-        columns = resolve_compile_columns(
-            recipe.columns,
-            available_extra_keys=available_extra_keys,
+        repo_keys: tuple[str, ...] = (
+            self._mention_repo.list_extra_field_keys(source_ids=source_ids)
+            if not recipe.columns
+            else ()
+        )
+        dataset = compile_mentions_in_memory(
+            fetched,
+            recipe,
+            available_extra_keys=repo_keys,
+            apply_filters=False,
         )
 
-        rows = tuple(
-            {col.header: _extract_column_value(mention, col) for col in columns}
-            for mention in limited
-        )
-        sources_included = tuple(sorted({mention.source_id for mention in limited}))
-
-        warnings: list[str] = []
+        survivor_count = len(fetched) - dataset.duplicates_removed
         if (
             flt.deduplicate != CompileDedupeMode.NONE
             and len(fetched) == fetch_limit
-            and (fetch_limit == _MAX_FETCH_WINDOW or len(survivors) < flt.limit)
+            and (fetch_limit == _MAX_FETCH_WINDOW or survivor_count < flt.limit)
         ):
-            warnings.append(
+            warning = (
                 f"Fetch window capped at {fetch_limit} rows before deduplication; "
                 "narrow filters if more rows exist."
             )
-
-        return CompiledDataset(
-            rows=rows,
-            columns=columns,
-            sources_included=sources_included,
-            duplicates_removed=duplicates_removed,
-            total_matched=len(fetched),
-            warnings=tuple(warnings),
-            mentions=tuple(limited),
-        )
+            return dataset.model_copy(update={"warnings": (*dataset.warnings, warning)})
+        return dataset
