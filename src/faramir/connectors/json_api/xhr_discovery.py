@@ -739,7 +739,13 @@ def draft_json_api_selector(
         if not all(isinstance(v, (str, int, float, bool)) for v in vals):
             return
         used_keys.add(orig_key)
-        extra_fields[snake] = FieldSelector(expr=(f"json:$.{orig_key}",))
+        transform: str | None = None
+        if snake in {"image", "image_url", "thumbnail"} and any(
+            isinstance(v, str) and v.strip().startswith(("http://", "https://", "//", "/"))
+            for v in vals
+        ):
+            transform = "resolve_relative_url"
+        extra_fields[snake] = FieldSelector(expr=(f"json:$.{orig_key}",), transform=transform)
         extra_orig_keys[snake] = orig_key
 
     for signal_name in _SIGNAL_EXTRA_KEYS:

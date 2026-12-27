@@ -2263,3 +2263,590 @@ def test_r32_palantir_lever_bare_title_ats_company_zero_browser_calls() -> None:
     assert all(m.extra_fields["company"] == "Palantir Technologies" for m in parsed)
     assert [m.title for m in parsed] == [title for _, title, _ in roles]
     assert [m.extra_fields["location"] for m in parsed] == [loc for _, _, loc in roles]
+
+
+# --- Slice R3.3: Final Extraction Polish Pass (All Offline, $0 LLM) ---
+
+
+def test_r33_steam_content_bearing_form_traversal_skips_login_form() -> None:
+    steam_url = "https://store.steampowered.example/search/?filter=topsellers"
+    games = tuple(
+        (str(10000 + i), f"Top Seller Adventure Game {i} Deluxe Edition", f"${19.99 + i:.2f}")
+        for i in range(1, 13)
+    )
+    rows = "".join(
+        f'<a class="search_result_row" data-ds-appid="{appid}" href="/app/{appid}/">'
+        f'  <div class="responsive_search_name_combined">'
+        f'    <span class="title">{name}</span>'
+        f'    <div class="search_released">12 Dec, 2026 - Very Positive Reviews</div>'
+        f'    <div class="discount_final_price">{price}</div>'
+        f"  </div>"
+        f"</a>"
+        for appid, name, price in games
+    )
+    steam_html = (
+        "<!doctype html><html><head><title>Steam Top Sellers</title></head><body>"
+        '<div class="top_bar">'
+        '<form id="login_form">'
+        '  <input type="text" name="username">'
+        '  <input type="password" name="password">'
+        '  <div class="login-card"><a href="/login">Sign In Now</a><span>$1.00</span></div>'
+        '  <div class="login-card"><a href="/join">Join Steam Free</a><span>$2.00</span></div>'
+        '  <div class="login-card"><a href="/help">Support Help</a><span>$3.00</span></div>'
+        "</form>"
+        "</div>"
+        '<form id="advsearchform" action="/search/">'
+        f'  <div id="search_resultsRows">{rows}</div>'
+        "</form>"
+        "</body></html>"
+    )
+
+    service, _ = _make_zero_llm_service({steam_url: _doc(steam_url, steam_html)})
+    preview = service.discover(steam_url, preset=ExtractionPreset.PRODUCT)
+
+    assert preview.contract_passed is True
+    assert preview.needs_manual_selectors is False
+    assert preview.custom_selector_yaml is not None
+    assert preview.custom_selector_config is not None
+    assert preview.custom_selector_config.item_selector == "css:a.search_result_row"
+
+    spec = parse_selector_yaml(preview.custom_selector_yaml)
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=steam_url,
+        preset=ExtractionPreset.PRODUCT,
+    )
+    parsed = StaticHtmlParser().parse(_doc(steam_url, steam_html), source, spec)
+    assert len(parsed) == 12
+    assert [m.title for m in parsed] == [name for _, name, _ in games]
+    assert parsed[0].extra_fields["price"] == pytest.approx(20.99)
+    assert all("Sign In" not in (m.title or "") for m in parsed)
+
+
+def test_r33_palantir_lever_nested_leaf_card_dominance_over_postings_group() -> None:
+    lever_url = "https://jobs.lever.co/palantir"
+    departments = (
+        (
+            "Engineering",
+            (
+                ("eng-1", "Forward Deployed Software Engineer", "New York, NY"),
+                ("eng-2", "Software Engineer - Infrastructure", "Washington, DC"),
+                ("eng-3", "Site Reliability Engineer", "Seattle, WA"),
+            ),
+        ),
+        (
+            "Design",
+            (
+                ("des-1", "Product Designer", "London, UK"),
+                ("des-2", "Design Systems Engineer", "Palo Alto, CA"),
+                ("des-3", "UX Researcher", "New York, NY"),
+            ),
+        ),
+        (
+            "Security",
+            (
+                ("sec-1", "Information Security Engineer", "Palo Alto, CA"),
+                ("sec-2", "Cryptography Engineer", "Denver, CO"),
+                ("sec-3", "Detection & Response Lead", "Washington, DC"),
+            ),
+        ),
+    )
+    groups_html = []
+    expected_titles: list[str] = []
+    for dept_name, postings in departments:
+        cards = []
+        for jid, title, loc in postings:
+            expected_titles.append(title)
+            cards.append(
+                f'<div class="posting">'
+                f'  <a class="posting-title" href="https://jobs.lever.co/palantir/{jid}">'
+                f'    <h5 data-qa="posting-name">{title}</h5>'
+                f'    <div class="posting-categories">'
+                f'      <span class="sort-by-location location">{loc}</span>'
+                f"    </div>"
+                f"  </a>"
+                f"</div>"
+            )
+        groups_html.append(
+            f'<div class="postings-group">'
+            f'  <div class="posting-category-title large-category-label">{dept_name}</div>'
+            f'  {"".join(cards)}'
+            f"</div>"
+        )
+
+    lever_html = (
+        "<!doctype html><html><head>"
+        "<title>Palantir Technologies</title>"
+        "</head><body><main>"
+        f'<div class="postings-wrapper">{"".join(groups_html)}</div>'
+        "</main></body></html>"
+    )
+
+    service, _ = _make_zero_llm_service({lever_url: _doc(lever_url, lever_html)})
+    preview = service.discover(lever_url, preset=ExtractionPreset.JOB)
+
+    assert preview.contract_passed is True
+    assert preview.needs_manual_selectors is False
+    assert preview.custom_selector_yaml is not None
+    assert preview.custom_selector_config is not None
+    assert preview.custom_selector_config.item_selector == "css:div.posting"
+
+    spec = parse_selector_yaml(preview.custom_selector_yaml)
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=lever_url,
+        preset=ExtractionPreset.JOB,
+    )
+    parsed = StaticHtmlParser().parse(_doc(lever_url, lever_html), source, spec)
+    assert len(parsed) == 9
+    assert [m.title for m in parsed] == expected_titles
+    assert all(m.title not in {"Engineering", "Design", "Security"} for m in parsed)
+    assert all(m.extra_fields["company"] == "Palantir Technologies" for m in parsed)
+
+
+def test_r33_python_org_jobs_primary_link_title_company_alignment_and_salary_guard() -> None:
+    py_url = "https://www.python.org/jobs/"
+    jobs = (
+        ("8239", "Backend Engineer", "Adanos Software GmbH", "Berlin, Germany"),
+        ("8240", "Senior Python Developer", "Cinder Systems Inc", "Remote, US"),
+        ("8241", "Data Platform Architect", "Nordic Analytics AB", "Stockholm, Sweden"),
+        ("8242", "Machine Learning Engineer", "Helios AI Labs", "London, UK"),
+        ("8243", "Distributed Systems Engineer", "Stratos Cloud Ltd", "Toronto, Canada"),
+    )
+    items_html = "".join(
+        f"<li>"
+        f'  <h2 class="listing-company">'
+        f'    <span class="listing-company-name">'
+        f'      <span class="listing-new">New</span>'
+        f'      <a href="/jobs/{jid}/">{title}</a><br/>{company}'
+        f"    </span>"
+        f'    <span class="listing-location"><a href="/jobs/loc/">{loc}</a></span>'
+        f"  </h2>"
+        f'  <span class="listing-company-category">'
+        f'    <a href="/jobs/type/dev/">Developer / Engineer</a>'
+        f"  </span>"
+        f"</li>"
+        for jid, title, company, loc in jobs
+    )
+    py_html = (
+        "<!doctype html><html><head><title>Python Job Board</title></head><body>"
+        f'<main><ol class="list-recent-jobs list-row-container menu">{items_html}</ol></main>'
+        "</body></html>"
+    )
+
+    service, _ = _make_zero_llm_service({py_url: _doc(py_url, py_html)})
+    preview = service.discover(py_url, preset=ExtractionPreset.JOB)
+
+    assert preview.contract_passed is True
+    assert preview.needs_manual_selectors is False
+    assert preview.custom_selector_yaml is not None
+    assert preview.custom_selector_config is not None
+    assert "salary" not in preview.custom_selector_config.extra_fields
+
+    spec = parse_selector_yaml(preview.custom_selector_yaml)
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=py_url,
+        preset=ExtractionPreset.JOB,
+    )
+    parsed = StaticHtmlParser().parse(_doc(py_url, py_html), source, spec)
+    assert len(parsed) == 5
+    assert parsed[0].title == "Backend Engineer"
+    assert parsed[0].extra_fields["company"] == "Adanos Software GmbH"
+    assert "salary" not in parsed[0].extra_fields
+    assert [m.title for m in parsed] == [title for _, title, _, _ in jobs]
+    assert [m.extra_fields["company"] for m in parsed] == [company for _, _, company, _ in jobs]
+
+
+def test_r33_framework_tailwind_utility_grid_and_prose_dual_price_parsing() -> None:
+    from faramir.connectors.transforms import parse_price
+
+    # 1. Unit assertions for prose-prefixed, dual sale, and tech-spec price parsing
+    assert parse_price("Starting at\n\n $799") == pytest.approx(799.0)
+    assert parse_price("From €499.00") == pytest.approx(499.0)
+    assert parse_price("$95 $76") == pytest.approx(76.0)
+    assert parse_price("Was $549 Now $499") == pytest.approx(499.0)
+    assert parse_price("USB 3.0") is None
+    assert parse_price("DDR 5") is None
+    assert parse_price("RTX 4090") is None
+    assert parse_price("Starting in 2026") is None
+
+    # 2. Tailwind utility-only card grid discovery at $0 LLM with prose-prefixed prices
+    fw_url = "https://frame.work/marketplace"
+    products = (
+        ("laptop-13", "Framework Laptop 13", "Starting at\n\n          $799"),
+        ("laptop-16", "Framework Laptop 16", "Starting at\n\n          $1,399"),
+        ("laptop-12", "Framework Laptop 12", "Starting at\n\n          $549"),
+        ("desktop", "Framework Desktop", "Starting at\n\n          $1,099"),
+        ("expansion-bay", "Graphics Module", "Was $549 Now $499"),
+    )
+    cards_html = "".join(
+        f'<div class="flex flex-col pt-4 relative">'
+        f'  <a class="block relative" href="/products/{slug}">'
+        f'    <h3 class="text-lg font-semibold">{title}</h3>'
+        f"  </a>"
+        f'  <span class="text-sm text-gray-600">{price}</span>'
+        f"</div>"
+        for slug, title, price in products
+    )
+    fw_html = (
+        "<!doctype html><html><head><title>Framework Marketplace</title></head><body>"
+        '<header><div class="flex flex-col pt-4 relative"><a href="/about">About</a></div></header>'
+        "<main>"
+        '<div class="flex flex-col pt-4 relative"><h1>Modular Hardware</h1></div>'
+        f'<div class="grid gap-4">{cards_html}</div>'
+        "</main></body></html>"
+    )
+
+    service, _ = _make_zero_llm_service({fw_url: _doc(fw_url, fw_html)})
+    preview = service.discover(fw_url, preset=ExtractionPreset.PRODUCT)
+
+    assert preview.contract_passed is True
+    assert preview.needs_manual_selectors is False
+    assert preview.custom_selector_yaml is not None
+    assert preview.custom_selector_config is not None
+    assert score_selector_config_hygiene(preview.custom_selector_config)[0] == 0.0
+    assert preview.custom_selector_config.item_selector != "css:div.flex-col"
+
+    spec = parse_selector_yaml(preview.custom_selector_yaml)
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=fw_url,
+        preset=ExtractionPreset.PRODUCT,
+    )
+    parsed = StaticHtmlParser().parse(_doc(fw_url, fw_html), source, spec)
+    assert len(parsed) == 5
+    assert [m.title for m in parsed] == [title for _, title, _ in products]
+    assert [m.extra_fields["price"] for m in parsed] == pytest.approx(
+        [799.0, 1399.0, 549.0, 1099.0, 499.0]
+    )
+
+
+def test_r5_body_falls_back_to_title_and_rejects_negative_scored_filter_menu() -> None:
+    """Items missing optional descriptions fall back to title; filter menus never win."""
+    url = "https://repos.example.com/trending"
+    filter_links = "".join(
+        f'<a class="select-menu-item" href="/trending?lang=l{i}">'
+        f'<span class="select-menu-item-text">Language {i}</span></a>'
+        for i in range(40)
+    )
+    cards = (
+        '<article class="repo-card"><h2><a href="/org/alpha">Alpha Engine</a></h2>'
+        '<p class="repo-desc">Fast Rust query runtime.</p></article>'
+        '<article class="repo-card"><h2><a href="/org/beta">Beta Runtime</a></h2>'
+        '<p class="repo-desc">Zero-copy stream parser.</p></article>'
+        '<article class="repo-card"><h2><a href="/org/gamma">Gamma Toolkit</a></h2>'
+        "</article>"
+        '<article class="repo-card"><h2><a href="/org/delta">Delta CLI</a></h2>'
+        '<p class="repo-desc">Compact terminal profiler.</p></article>'
+    )
+    html = (
+        "<!doctype html><html><head><title>Trending Repos</title></head><body><main>"
+        f'<div class="filters">{filter_links}</div>'
+        f'<div class="repo-list">{cards}</div>'
+        "</main></body></html>"
+    )
+    service, _ = _make_zero_llm_service({url: _doc(url, html)})
+    preview = service.discover(url, preset=ExtractionPreset.MENTION)
+
+    assert preview.contract_passed is True
+    assert preview.custom_selector_config is not None
+    assert preview.custom_selector_config.item_selector == "css:article.repo-card"
+    assert preview.custom_selector_yaml is not None
+
+    spec = parse_selector_yaml(preview.custom_selector_yaml)
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=url,
+        preset=ExtractionPreset.MENTION,
+    )
+    parsed = StaticHtmlParser().parse(_doc(url, html), source, spec)
+    assert len(parsed) == 4
+    assert [m.title for m in parsed] == [
+        "Alpha Engine",
+        "Beta Runtime",
+        "Gamma Toolkit",
+        "Delta CLI",
+    ]
+    assert all(isinstance(m.body, str) and m.body.strip() for m in parsed)
+    assert parsed[2].body == "Gamma Toolkit"
+
+
+def test_r5_bdi_price_inside_data_testid_price_container() -> None:
+    """Standard HTML5 <bdi> prices inside data-testid='price' resolve cleanly at $0 LLM."""
+    url = "https://parts.example.com/catalog/trackpads"
+    items = (
+        ("air-2020", "Laptop 13 Trackpad (2020)", "$65.99"),
+        ("air-2022", "Laptop 13 Trackpad (2022)", "$89.99"),
+        ("pro-2021", "Laptop 14 Trackpad (2021)", "$49.99"),
+        ("pro-2023", "Laptop 16 Trackpad (2023)", "$74.50"),
+    )
+    cards = "".join(
+        '<article class="group relative" data-testid="list-view-product">'
+        f'  <a href="/products/{slug}"><h3 class="text-base font-medium" '
+        f'data-testid="heading-product-title">{title}</h3></a>'
+        '  <div data-slot="price" data-testid="price" class="font-semibold inline-flex">'
+        f"    <bdi>{price}</bdi>"
+        "  </div>"
+        "</article>"
+        for slug, title, price in items
+    )
+    html = (
+        "<!doctype html><html><head><title>Trackpads</title></head>"
+        f"<body><main>{cards}</main></body></html>"
+    )
+    service, _ = _make_zero_llm_service({url: _doc(url, html)})
+    preview = service.discover(url, preset=ExtractionPreset.PRODUCT)
+
+    assert preview.contract_passed is True
+    assert preview.custom_selector_yaml is not None
+    assert preview.custom_selector_config is not None
+    assert preview.custom_selector_config.item_selector == (
+        'css:article[data-testid="list-view-product"]'
+    )
+
+    spec = parse_selector_yaml(preview.custom_selector_yaml)
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=url,
+        preset=ExtractionPreset.PRODUCT,
+    )
+    parsed = StaticHtmlParser().parse(_doc(url, html), source, spec)
+    assert len(parsed) == 4
+    assert [m.title for m in parsed] == [title for _, title, _ in items]
+    assert [m.extra_fields["price"] for m in parsed] == pytest.approx([65.99, 89.99, 49.99, 74.5])
+
+
+def test_r5_split_text_node_sale_price_extracts_sale_amount_not_lead_in() -> None:
+    """Multi-text-node price paragraphs split by a strikethrough span parse exact sale prices."""
+    url = "https://hardware.example.com/laptops"
+    cards = (
+        '<article class="product-tile">'
+        '  <a class="block" href="/products/lap-a">'
+        '    <h3 class="font-medium">Modular Laptop 12</h3>'
+        '    <p class="text-xs whitespace-nowrap">\n'
+        "          Starting at\n\n          $799\n        </p>"
+        "  </a>"
+        "</article>"
+        '<article class="product-tile">'
+        '  <a class="block" href="/products/lap-b">'
+        '    <h3 class="font-medium">Modular Laptop 13</h3>'
+        '    <p class="text-xs whitespace-nowrap">\n          Starting at\n'
+        '      <span class="sr-only">Original price </span>'
+        '      <span class="line-through">$899</span>\n'
+        '      <span class="sr-only">Sale price</span>\n          $549\n        </p>'
+        "  </a>"
+        "</article>"
+        '<article class="product-tile">'
+        '  <a class="block" href="/products/lap-c">'
+        '    <h3 class="font-medium">Modular Laptop 16</h3>'
+        '    <p class="text-xs whitespace-nowrap">\n          Starting at\n'
+        '      <span class="line-through">$1,699</span>\n          $1,299\n        </p>'
+        "  </a>"
+        "</article>"
+        '<article class="product-tile">'
+        '  <a class="block" href="/products/lap-d">'
+        '    <h3 class="font-medium">Modular Desktop</h3>'
+        '    <p class="text-xs whitespace-nowrap">\n'
+        "          Starting at\n\n          $1,099\n        </p>"
+        "  </a>"
+        "</article>"
+    )
+    html = (
+        "<!doctype html><html><head><title>Laptops</title></head>"
+        f"<body><main>{cards}</main></body></html>"
+    )
+    service, _ = _make_zero_llm_service({url: _doc(url, html)})
+    preview = service.discover(url, preset=ExtractionPreset.PRODUCT)
+
+    assert preview.contract_passed is True
+    assert preview.custom_selector_yaml is not None
+    spec = parse_selector_yaml(preview.custom_selector_yaml)
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=url,
+        preset=ExtractionPreset.PRODUCT,
+    )
+    parsed = StaticHtmlParser().parse(_doc(url, html), source, spec)
+    assert len(parsed) == 4
+    assert [m.extra_fields["price"] for m in parsed] == pytest.approx(
+        [799.0, 549.0, 1299.0, 1099.0]
+    )
+
+
+def test_r5_minority_show_more_stub_nodes_excluded_via_css_not() -> None:
+    """Grouped job lists with trailing 'Show more' stub <li> items exclude stubs via :not()."""
+    url = "https://careers.smartrecruiters.com/acme"
+    html = (
+        "<!doctype html><html><head><title>Careers at Acme</title>"
+        '<meta property="og:site_name" content="Acme"></head><body><main>'
+        '<section class="openings-section">'
+        '  <header><h3 class="opening-title">Singapore</h3></header>'
+        '  <ul class="opening-jobs">'
+        '    <li class="opening-job"><a class="link--block" href="https://jobs.smartrecruiters.com/acme/1">'
+        '      <h4 class="details-title">Staff Systems Engineer</h4></a></li>'
+        '    <li class="opening-job"><a class="link--block" href="https://jobs.smartrecruiters.com/acme/2">'
+        '      <h4 class="details-title">Senior Data Engineer</h4></a></li>'
+        '    <li class="opening-job"><a class="link--block" href="https://jobs.smartrecruiters.com/acme/3">'
+        '      <h4 class="details-title">Lead Security Architect</h4></a></li>'
+        '    <li class="opening-job js-more-container"><ul><li>'
+        '      <a class="js-more" href="?page=2">Show more jobs</a></li></ul></li>'
+        "  </ul>"
+        "</section>"
+        '<section class="openings-section">'
+        '  <header><h3 class="opening-title">Bangalore, India</h3></header>'
+        '  <ul class="opening-jobs">'
+        '    <li class="opening-job"><a class="link--block" href="https://jobs.smartrecruiters.com/acme/4">'
+        '      <h4 class="details-title">Principal ML Engineer</h4></a></li>'
+        '    <li class="opening-job"><a class="link--block" href="https://jobs.smartrecruiters.com/acme/5">'
+        '      <h4 class="details-title">Backend Platform Engineer</h4></a></li>'
+        '    <li class="opening-job"><a class="link--block" href="https://jobs.smartrecruiters.com/acme/6">'
+        '      <h4 class="details-title">Product Analytics Manager</h4></a></li>'
+        "  </ul>"
+        "</section>"
+        "</main></body></html>"
+    )
+    service, _ = _make_zero_llm_service({url: _doc(url, html)})
+    preview = service.discover(url, preset=ExtractionPreset.JOB)
+
+    assert preview.contract_passed is True
+    assert preview.custom_selector_yaml is not None
+    assert preview.custom_selector_config is not None
+    assert preview.custom_selector_config.item_selector == (
+        "css:li.opening-job:not(.js-more-container)"
+    )
+
+    spec = parse_selector_yaml(preview.custom_selector_yaml)
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=url,
+        preset=ExtractionPreset.JOB,
+    )
+    parsed = StaticHtmlParser().parse(_doc(url, html), source, spec)
+    assert len(parsed) == 6
+    assert "Singapore" not in [m.title for m in parsed]
+    assert "Bangalore, India" not in [m.title for m in parsed]
+    assert parsed[0].title == "Staff Systems Engineer"
+    assert all(m.extra_fields["company"] == "Acme" for m in parsed)
+
+
+def test_r5_generic_application_json_script_id_discovery_with_handle_and_relative_image() -> None:
+    """Non-__NEXT_DATA__ <script id='...' type='application/json'> catalogs work at Tier 0."""
+    url = "https://shop.example.com/collections/all-products"
+    js_noise = "".join(
+        f'<script id="js-init-{i}" type="text/javascript">window.x{i}=1;</script>'
+        for i in range(30)
+    )
+    cfg_json = json.dumps({"shopId": 123, "currencyCode": "USD", "features": [{"k": "a"}]})
+    catalog_json = json.dumps(
+        {
+            "currencyCode": "USD",
+            "items": [
+                {
+                    "id": "SKU-001",
+                    "name": "Titanium Wallet - Gunmetal",
+                    "brand": "Example Gear",
+                    "price": "76.0",
+                    "compareAtPrice": "95.0",
+                    "handle": "titanium-wallet-gunmetal",
+                    "image": "//shop.example.com/cdn/files/gunmetal.jpg",
+                },
+                {
+                    "id": "SKU-002",
+                    "name": "Carbon KeyCase - Matte Black",
+                    "brand": "Example Gear",
+                    "price": "45.0",
+                    "compareAtPrice": "55.0",
+                    "handle": "carbon-keycase-matte-black",
+                    "image": "//shop.example.com/cdn/files/keycase.jpg",
+                },
+                {
+                    "id": "SKU-003",
+                    "name": "Magnetic Power Bank - Olive",
+                    "brand": "Example Gear",
+                    "price": "89.0",
+                    "compareAtPrice": "99.0",
+                    "handle": "magnetic-power-bank-olive",
+                    "image": "//shop.example.com/cdn/files/powerbank.jpg",
+                },
+            ],
+        }
+    )
+    html = (
+        f"<!doctype html><html><head><title>All Products</title>{js_noise}"
+        f'<script id="store-settings" type="application/json">{cfg_json}</script>'
+        f'<script id="catalog-collection-view" type="application/json">{catalog_json}</script>'
+        "</head><body><main><div class='shopify-section'></div></main></body></html>"
+    )
+    service, _ = _make_zero_llm_service({url: _doc(url, html)})
+    preview = service.discover(url, preset=ExtractionPreset.PRODUCT)
+
+    assert preview.contract_passed is True
+    assert preview.custom_selector_yaml is not None
+    assert preview.custom_selector_config is not None
+    assert preview.custom_selector_config.embedded_state is not None
+    assert preview.custom_selector_config.embedded_state.script_id == "catalog-collection-view"
+
+    spec = parse_selector_yaml(preview.custom_selector_yaml)
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=url,
+        preset=ExtractionPreset.PRODUCT,
+    )
+    parsed = StaticHtmlParser().parse(_doc(url, html), source, spec)
+    assert len(parsed) == 3
+    assert parsed[0].title == "Titanium Wallet - Gunmetal"
+    assert parsed[0].canonical_url == "https://shop.example.com/products/titanium-wallet-gunmetal"
+    assert parsed[0].extra_fields["price"] == pytest.approx(76.0)
+    assert parsed[0].extra_fields["image"] == "https://shop.example.com/cdn/files/gunmetal.jpg"
+
+
+def test_r5_single_company_ats_company_selector_survives_title_variation() -> None:
+    """Single-company ATS document-level company selector handles both 'Jobs at X' and bare 'X'."""
+    url = "https://job-boards.greenhouse.io/acme"
+    rows = "".join(
+        f'<tr class="job-post"><td class="cell">'
+        f'<a href="/acme/jobs/{i}"><p class="body">Engineer Role {i}</p></a></td></tr>'
+        for i in range(1, 5)
+    )
+    html_jobs_at = (
+        "<!doctype html><html><head><title>Jobs at Acme Labs</title>"
+        '<meta property="og:title" content="Acme Labs"></head>'
+        f"<body><main><table>{rows}</table></main></body></html>"
+    )
+    html_bare_title = (
+        "<!doctype html><html><head><title>Acme Labs</title>"
+        '<meta property="og:title" content="Acme Labs"></head>'
+        f"<body><main><table>{rows}</table></main></body></html>"
+    )
+    html_og_only = (
+        "<!doctype html><html><head><title></title>"
+        '<meta property="og:title" content="Acme Labs"></head>'
+        f"<body><main><table>{rows}</table></main></body></html>"
+    )
+
+    service, _ = _make_zero_llm_service({url: _doc(url, html_jobs_at)})
+    preview = service.discover(url, preset=ExtractionPreset.JOB)
+    assert preview.contract_passed is True
+    assert preview.custom_selector_yaml is not None
+
+    spec = parse_selector_yaml(preview.custom_selector_yaml)
+    source = SourceConfig(
+        source_id=preview.source_id,
+        connector_type=ConnectorType.STATIC_HTML,
+        base_url=url,
+        preset=ExtractionPreset.JOB,
+    )
+    for variant_html in (html_jobs_at, html_bare_title, html_og_only):
+        parsed = StaticHtmlParser().parse(_doc(url, variant_html), source, spec)
+        assert len(parsed) == 4
+        assert all(m.extra_fields["company"] == "Acme Labs" for m in parsed)

@@ -2157,7 +2157,9 @@ class SourceDiscoveryService:
         min_items = 3 if (preset == ExtractionPreset.MENTION and not fields) else 2
         doc_clean = strip_fragment(doc.url)
 
-        for _, _, cand_spec in candidates:
+        for cand_score, _, cand_spec in candidates:
+            if cand_score <= 0.0:
+                continue
             if score_selector_config_hygiene(cand_spec)[0] > 0.0:
                 continue
             parsed = tuple(parser.parse(doc, source_cfg, cand_spec))

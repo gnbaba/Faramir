@@ -80,6 +80,56 @@ def extract_values(node: Selector, expr: str) -> list[str]:
         return []
 
 
+def _extract_price_value(
+    raw_values: Sequence[str],
+    field_selector: FieldSelector,
+    *,
+    expr: str,
+    base_url: str | None = None,
+    clean_html: bool = False,
+) -> float | None:
+    """Extract a numeric price from single or split text nodes (e.g. 'Starting at', '$499')."""
+    parts: list[str] = []
+    for raw in raw_values:
+        if not raw.strip():
+            continue
+        cleaned = (
+            _clean_html_candidate(expr, raw, field_selector.transform)
+            if clean_html
+            else raw.strip()
+        )
+        if cleaned and cleaned.strip():
+            parts.append(cleaned.strip())
+    if not parts:
+        return None
+
+    joined = " ".join(parts)
+    out = apply_transform(
+        joined,
+        field_selector.transform,
+        pattern=field_selector.pattern,
+        base_url=base_url,
+    )
+    coerced = coerce_extracted_field(out, ExtractionFieldType.PRICE, base_url=base_url)
+    if isinstance(coerced, (int, float)) and not isinstance(coerced, bool):
+        return float(coerced)
+
+    # Fall back to individual chunks (last-to-first prefers sale price over original price)
+    for part in reversed(parts):
+        part_out = apply_transform(
+            part,
+            field_selector.transform,
+            pattern=field_selector.pattern,
+            base_url=base_url,
+        )
+        part_coerced = coerce_extracted_field(
+            part_out, ExtractionFieldType.PRICE, base_url=base_url
+        )
+        if isinstance(part_coerced, (int, float)) and not isinstance(part_coerced, bool):
+            return float(part_coerced)
+    return None
+
+
 def extract_field_from_node(
     node: Selector,
     field_selector: FieldSelector,
@@ -90,6 +140,17 @@ def extract_field_from_node(
     for expr in field_selector.expr:
         raw_values = extract_values(node, expr)
         if not raw_values:
+            continue
+        if field_selector.transform == "parse_price":
+            price_val = _extract_price_value(
+                raw_values,
+                field_selector,
+                expr=expr,
+                base_url=base_url,
+                clean_html=False,
+            )
+            if price_val is not None:
+                return price_val
             continue
         if field_selector.transform == "join_whitespace":
             candidate: str | None = " ".join(v for v in raw_values if v.strip()) or None
@@ -284,6 +345,21 @@ def extract_extra_field_from_node(
             coerced = coerce_extracted_field(raw_input, field_type, base_url=base_url)
             if coerced is not None:
                 return coerced
+            continue
+
+        if (
+            field_selector.transform == "parse_price"
+            or field_type == ExtractionFieldType.PRICE
+        ):
+            price_val = _extract_price_value(
+                raw_values,
+                field_selector,
+                expr=expr,
+                base_url=base_url,
+                clean_html=True,
+            )
+            if price_val is not None:
+                return price_val
             continue
 
         if field_selector.transform == "join_whitespace":

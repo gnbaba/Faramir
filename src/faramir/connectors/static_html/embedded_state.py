@@ -56,6 +56,7 @@ _CDATA_OPEN_RE = re.compile(r"^\s*(?://\s*)?<!\[CDATA\[\s*")
 _CDATA_CLOSE_RE = re.compile(r"\s*(?://\s*)?\]\]>\s*$")
 _VALID_FIELD_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _SAFE_JSON_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SAFE_SCRIPT_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,120}$")
 
 _METADATA_BLOCKLIST: frozenset[str] = frozenset(
     {
@@ -115,7 +116,7 @@ class _ScriptCollector(HTMLParser):
     def __init__(
         self,
         *,
-        mode: Literal["all", "json_ld", "script_id", "window_var"] = "all",
+        mode: Literal["all", "json_ld", "script_id", "json_script_id", "window_var"] = "all",
         target_script_id: str | None = None,
         target_var_name: str | None = None,
     ) -> None:
@@ -152,6 +153,16 @@ class _ScriptCollector(HTMLParser):
             if not script_id or self._id_collected >= _MAX_ID_SCRIPT_BLOCKS:
                 return None
             if self._target_script_id is not None and script_id != self._target_script_id:
+                return None
+            return "script_id"
+
+        if self._mode == "json_script_id":
+            if (
+                not script_id
+                or script_id == "__NEXT_DATA__"
+                or script_type != "application/json"
+                or self._id_collected >= _MAX_ID_SCRIPT_BLOCKS
+            ):
                 return None
             return "script_id"
 
@@ -233,7 +244,7 @@ class _ScriptCollector(HTMLParser):
 def _collect_inline_scripts(
     html: str,
     *,
-    mode: Literal["all", "json_ld", "script_id", "window_var"] = "all",
+    mode: Literal["all", "json_ld", "script_id", "json_script_id", "window_var"] = "all",
     target_script_id: str | None = None,
     target_var_name: str | None = None,
 ) -> list[tuple[dict[str, str], str]]:
@@ -1303,6 +1314,56 @@ def discover_embedded_state_with_schema(
         )
         if result is not None:
             return result
+
+    # 2b. Generic <script id="..." type="application/json"> catalog/state blocks
+    ranked_json_scripts: list[tuple[float, str, str, tuple[dict[str, Any], ...]]] = []
+    for attrs, raw_text in _collect_inline_scripts(html, mode="json_script_id"):
+        sid = attrs.get("id", "").strip()
+        if not sid or _SAFE_SCRIPT_ID_RE.fullmatch(sid) is None:
+            continue
+        try:
+            payload: Any = json.loads(raw_text)
+        except (json.JSONDecodeError, RecursionError, ValueError):
+            continue
+        if not isinstance(payload, (dict, list)) or _is_nuxt_devalue_array(payload):
+            continue
+        arrays = _find_object_arrays(payload)
+        for item_selector, dict_items in arrays:
+            if len(dict_items) < 2:
+                continue
+            arr_score = _score_candidate_array(
+                response_url=base_url,
+                page_url=base_url,
+                items=dict_items,
+            )
+            if arr_score > 0.0:
+                ranked_json_scripts.append((arr_score, sid, item_selector, dict_items))
+
+    ranked_json_scripts.sort(key=lambda entry: (-entry[0], entry[1], entry[2]))
+    for _, sid, item_selector, dict_items in ranked_json_scripts[:6]:
+        embedded_cfg = EmbeddedStateConfig(
+            kind=EmbeddedStateKind.SCRIPT_ID,
+            script_id=sid,
+        )
+        spec, eff_preset, eff_fields = _draft_hydration_selector(
+            item_selector=item_selector,
+            items=dict_items,
+            base_url=base_url,
+            embedded_state=embedded_cfg,
+            preset=preset,
+            fields_spec=fields,
+        )
+        if _verify_embedded_candidate(
+            html=html,
+            source_id=source_id,
+            base_url=base_url,
+            spec=spec,
+            effective_preset=eff_preset,
+            effective_fields=eff_fields,
+            allow_single_entity=False,
+        ):
+            spec_yaml = serialize_embedded_state_selector_yaml(spec)
+            return spec, spec_yaml, f"script_id:{sid}", eff_preset, eff_fields
 
     # 3. window.__INITIAL_STATE__ / __PRELOADED_STATE__ / __APOLLO_STATE__
     for var_name in _WINDOW_STATE_VARS:
