@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,13 +21,20 @@ from faramir.domain.llm_catalog import (
     ModelRecommendation,
     ModelTier,
     classify_llm_model,
+    detect_key_provider_mismatch,
     detect_provider_preset,
     get_provider_preset,
+    mask_api_key,
+    normalize_provider_base_url,
     rank_llm_models,
+    scrub_secrets,
 )
+from faramir.infrastructure.config import detect_llm_env_shadowing
 from faramir.infrastructure.llm import (
+    LlmBudgetAndCircuitGuard,
     LlmModelListResult,
     list_llm_models,
+    llm_usage_path_for_workspace,
     probe_llm_endpoint,
 )
 from faramir.interfaces.bootstrap import save_llm_env_settings
@@ -199,6 +206,7 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
         current_max_tokens: int | None = None,
         current_disable_thinking: bool = False,
         list_models_fn: LlmListModelsFn | None = None,
+        inherited_os_env: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__()
         self._env_path = env_path
@@ -212,7 +220,11 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
         self._current_max_tokens = current_max_tokens
         self._current_disable_thinking = bool(current_disable_thinking)
         self._list_models_fn: LlmListModelsFn = list_models_fn or list_llm_models
+        self._inherited_os_env = inherited_os_env
+        self._initial_preset = detect_provider_preset(self._current_base_url)
         self._syncing_provider = False
+        self._pending_save_signature: tuple[str, str, str, str, bool] | None = None
+        self._pending_clear_confirm = False
 
     def compose(self) -> ComposeResult:
         card = Vertical(id="llm-modal-card", classes="modal-card llm-modal-card")
@@ -223,15 +235,30 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
             else "API Key (sk-... or leave blank for local Ollama)"
         )
         preset_options = tuple((preset.label, preset.key) for preset in LLM_PROVIDER_PRESETS)
-        initial_preset = detect_provider_preset(self._current_base_url)
+        initial_preset = self._initial_preset
+        saved_key = self._resolve_saved_api_key() if self._has_api_key else None
+        masked_preview = mask_api_key(saved_key)
+        shadowed_vars = detect_llm_env_shadowing(
+            self._env_path,
+            inherited_os_env=self._inherited_os_env,
+        )
 
         with card:
             with VerticalScroll(id="llm-settings-scroll"):
                 yield Static(
-                    f"Saved privately to {self._env_path} (gitignored, never in config.yaml).",
+                    f"Saved to {self._env_path.name} (gitignored) | Current key: {masked_preview}",
+                    id="llm-key-preview",
                     classes="modal-subtitle",
                     markup=False,
                 )
+                if shadowed_vars:
+                    yield Static(
+                        "Warning: OS environment shadows .env for: "
+                        + ", ".join(shadowed_vars),
+                        id="llm-shadow-warning",
+                        classes="status-err",
+                        markup=False,
+                    )
                 provider_select: Select[str] = Select(
                     preset_options,
                     value=initial_preset,
@@ -297,11 +324,28 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
     def on_mount(self) -> None:
         self.query_one("#llm-base-url-input", Input).focus()
 
+    def _reset_confirmations(self) -> None:
+        self._pending_save_signature = None
+        self._pending_clear_confirm = False
+
+    def _active_secrets(self, extra: str | None = None) -> tuple[str, ...]:
+        secrets: list[str] = []
+        if extra and extra.strip():
+            secrets.append(extra.strip())
+        if self._existing_api_key:
+            secrets.append(self._existing_api_key)
+        typed = self.query_one("#llm-api-key-input", Input).value.strip()
+        if typed:
+            secrets.append(typed)
+        return tuple(dict.fromkeys(secrets))
+
     def action_cancel(self) -> None:
+        self._reset_confirmations()
         self.dismiss(None)
 
     @on(Button.Pressed, "#btn-llm-cancel")
     def _on_cancel_pressed(self) -> None:
+        self._reset_confirmations()
         self.dismiss(None)
 
     @on(Button.Pressed, "#btn-llm-save")
@@ -314,14 +358,27 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
 
     @on(Button.Pressed, "#btn-byok-test")
     def _on_test_pressed(self) -> None:
+        self._reset_confirmations()
         self._start_probe()
 
     @on(Button.Pressed, "#btn-llm-browse")
     def _on_browse_pressed(self) -> None:
+        self._reset_confirmations()
         self._start_browse()
 
     @on(Button.Pressed, "#btn-llm-clear")
     def _on_clear_pressed(self) -> None:
+        if self._has_api_key and not self._pending_clear_confirm:
+            self._pending_clear_confirm = True
+            self._pending_save_signature = None
+            masked = mask_api_key(self._resolve_saved_api_key())
+            self._apply_probe_result(
+                False,
+                f"Confirm: click Clear again to remove saved LLM key ({masked}) "
+                f"from {self._env_path.name}",
+            )
+            return
+        self._reset_confirmations()
         self._set_busy(True, "Clearing BYOK LLM settings...")
         self._clear_worker()
 
@@ -329,14 +386,22 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
     def _on_provider_changed(self, event: Select.Changed) -> None:
         if self._syncing_provider or not isinstance(event.value, str):
             return
+        self._reset_confirmations()
         preset = get_provider_preset(event.value)
         if preset is None or preset.key == "custom":
             return
         url_input = self.query_one("#llm-base-url-input", Input)
+        model_input = self.query_one("#llm-model-input", Input)
         self._syncing_provider = True
         try:
             with url_input.prevent(Input.Changed):
                 url_input.value = preset.base_url
+            if preset.default_model:
+                with model_input.prevent(Input.Changed):
+                    model_input.value = preset.default_model
+                self.query_one("#llm-model-hint", Static).update(
+                    self._format_model_hint(preset.default_model)
+                )
         finally:
             self._syncing_provider = False
 
@@ -344,6 +409,7 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
     def _on_base_url_changed(self, event: Input.Changed) -> None:
         if self._syncing_provider:
             return
+        self._reset_confirmations()
         detected = detect_provider_preset(event.value)
         provider_select: Select[str] = self.query_one("#llm-provider-select", Select)
         if provider_select.value == detected:
@@ -355,8 +421,17 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
         finally:
             self._syncing_provider = False
 
+    @on(Input.Changed, "#llm-api-key-input")
+    def _on_api_key_changed(self, _event: Input.Changed) -> None:
+        self._reset_confirmations()
+
+    @on(Input.Changed, "#llm-max-tokens-input")
+    def _on_max_tokens_changed(self, _event: Input.Changed) -> None:
+        self._reset_confirmations()
+
     @on(Input.Changed, "#llm-model-input")
     def _on_model_changed(self, event: Input.Changed) -> None:
+        self._reset_confirmations()
         self.query_one("#llm-model-hint", Static).update(self._format_model_hint(event.value))
 
     @staticmethod
@@ -408,6 +483,7 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
 
     @work(thread=True, exclusive=True, group="modal-llm-probe")
     def _probe_worker(self, base_url: str, model: str, api_key: str | None) -> None:
+        secrets = (api_key,) if api_key else ()
         try:
             result = self._probe_fn(base_url, model, api_key)
         except Exception as exc:
@@ -417,7 +493,13 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
                 f"Connection test failed ({type(exc).__name__}).",
             )
             return
-        safe_message = result.message.replace(api_key, "[redacted]") if api_key else result.message
+        if result.ok:
+            usage_path = llm_usage_path_for_workspace(config_dir=self._env_path.resolve().parent)
+            if usage_path is not None:
+                LlmBudgetAndCircuitGuard(usage_path).reset_circuit_breaker()
+        safe_message = scrub_secrets(result.message, secrets)
+        if result.warning:
+            safe_message = f"{safe_message} — {scrub_secrets(result.warning, secrets)}"
         self.app.call_from_thread(self._apply_probe_result, result.ok, safe_message)
 
     def _start_browse(self) -> None:
@@ -431,14 +513,15 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
 
     @work(thread=True, exclusive=True, group="modal-llm-browse")
     def _browse_worker(self, base_url: str, api_key: str | None) -> None:
+        secrets = (api_key,) if api_key else ()
         try:
             result = self._list_models_fn(base_url, api_key)
         except Exception as exc:
             msg = f"Model discovery failed ({type(exc).__name__})."
-            safe_msg = msg.replace(api_key, "[redacted]") if api_key else msg
+            safe_msg = scrub_secrets(msg, secrets)
             self.app.call_from_thread(self._apply_probe_result, False, safe_msg)
             return
-        safe_message = result.message.replace(api_key, "[redacted]") if api_key else result.message
+        safe_message = scrub_secrets(result.message, secrets)
         self.app.call_from_thread(self._on_models_loaded, result.ok, result.models, safe_message)
 
     def _on_models_loaded(self, ok: bool, models: tuple[str, ...], message: str) -> None:
@@ -495,6 +578,45 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
                 return
 
         keep_existing = bool(self._has_api_key and not raw_key)
+        saved_key = self._resolve_saved_api_key() if self._has_api_key else None
+        masked_saved = mask_api_key(saved_key)
+        current_preset = detect_provider_preset(base_url)
+        provider_switched = (
+            self._initial_preset != "custom" and current_preset != self._initial_preset
+        ) or (
+            bool(self._current_base_url.strip())
+            and normalize_provider_base_url(base_url)
+            != normalize_provider_base_url(self._current_base_url)
+        )
+        effective_key_for_check = raw_key or (saved_key if keep_existing else "") or ""
+        mismatch_warning = detect_key_provider_mismatch(effective_key_for_check, base_url)
+
+        confirm_warnings: list[str] = []
+        if self._has_api_key and not raw_key and provider_switched:
+            old_preset = get_provider_preset(self._initial_preset)
+            new_preset = get_provider_preset(current_preset)
+            old_label = old_preset.label if old_preset else self._initial_preset
+            new_label = new_preset.label if new_preset else current_preset
+            confirm_warnings.append(
+                f"Provider switched ({old_label} -> {new_label}) with blank API key — "
+                f"enter a new key or click Save again to confirm keeping {masked_saved}"
+            )
+        elif self._has_api_key and raw_key:
+            confirm_warnings.append(
+                f"Existing key ({masked_saved}) will be overwritten — click Save again to confirm"
+            )
+
+        if mismatch_warning:
+            confirm_warnings.append(f"{mismatch_warning} Click Save again to confirm")
+
+        save_signature = (base_url, model, raw_key, raw_max_tokens, disable_thinking)
+        if confirm_warnings and self._pending_save_signature != save_signature:
+            self._pending_save_signature = save_signature
+            self._pending_clear_confirm = False
+            self._apply_probe_result(False, "; ".join(confirm_warnings))
+            return
+
+        self._reset_confirmations()
         self._set_busy(True, f"Saving settings to {self._env_path.name}...")
         self._save_worker(
             base_url,
@@ -564,5 +686,6 @@ class LlmSettingsModal(ModalScreen[LlmSettingsResult | None]):
             self.dismiss(event.worker.result)
 
     def _apply_error(self, error_text: str) -> None:
-        self._set_busy(False, f"Error: {error_text}")
-        self.app.notify(error_text, severity="error", markup=False)
+        safe_error = scrub_secrets(error_text, self._active_secrets())
+        self._set_busy(False, f"Error: {safe_error}")
+        self.app.notify(safe_error, severity="error", markup=False)

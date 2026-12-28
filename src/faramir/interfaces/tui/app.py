@@ -30,6 +30,7 @@ from faramir.domain.compile import CompileFormat, CompileResult
 from faramir.domain.enums import AutoHealMode, QuarantineStatus
 from faramir.domain.exceptions import JobCancelledError
 from faramir.domain.healing import QuarantinedBatch
+from faramir.domain.llm_catalog import mask_api_key, scrub_secrets
 from faramir.domain.models import Mention, ScrapeRun, SourceConfig
 from faramir.infrastructure.config import (
     AppConfig,
@@ -38,6 +39,11 @@ from faramir.infrastructure.config import (
     parse_selector_yaml,
 )
 from faramir.infrastructure.db.sqlite.database import SqliteDatabase
+from faramir.infrastructure.llm import (
+    LlmBudgetAndCircuitGuard,
+    LlmGuardSnapshot,
+    llm_usage_path_for_workspace,
+)
 from faramir.interfaces.bootstrap import (
     AppContainer,
     DbReadContainer,
@@ -341,9 +347,16 @@ def _build_status_overview(
     quarantine_count: int,
     llm_model: str | None,
     has_llm_key: bool,
+    llm_key_preview: str | None = None,
+    llm_guard_snapshot: LlmGuardSnapshot | None = None,
 ) -> Content:
+    key_desc = (
+        llm_key_preview
+        if (has_llm_key and llm_key_preview)
+        else ("key set" if has_llm_key else "no key")
+    )
     llm_label = (
-        f"{llm_model} ({'key set' if has_llm_key else 'no key'})"
+        f"{llm_model} ({key_desc})"
         if llm_model
         else "not configured (press 'k' for BYOK)"
     )
@@ -359,37 +372,79 @@ def _build_status_overview(
         ("BYOK LLM:    ", "#6c7086"),
         (llm_label, "#a6e3a1" if llm_model else "#a6adc8"),
         "\n",
-        ("Sources:     ", "#6c7086"),
-        (str(source_count), "bold #cdd6f4"),
-        ("   Mentions: ", "#6c7086"),
-        (str(mention_count), "bold #a6e3a1"),
-        ("   Quarantine: ", "#6c7086"),
-        (
-            str(quarantine_count),
-            "bold #f9e2af" if quarantine_count > 0 else "bold #a6e3a1",
-        ),
-        "\n",
-        ("─" * 52, "#45475a"),
-        "\n\n",
-        ("Quick Navigation", "bold #89b4fa"),
-        "\n",
-        ("  1 - 4       ", "bold #a6e3a1"),
-        ("Jump between Status, Sources, Mentions, and Quarantine\n", "#cdd6f4"),
-        ("  a           ", "bold #a6e3a1"),
-        ("Auto-detect and add a new public site URL\n", "#cdd6f4"),
-        ("  r / R       ", "bold #a6e3a1"),
-        ("Scrape highlighted source or all configured sources\n", "#cdd6f4"),
-        ("  d           ", "bold #a6e3a1"),
-        ("Remove highlighted source from config.yaml\n", "#cdd6f4"),
-        ("  /  and  c   ", "bold #a6e3a1"),
-        ("Search mentions inline or clear active filters\n", "#cdd6f4"),
-        ("  x           ", "bold #a6e3a1"),
-        ("Export currently filtered mentions to JSONL or CSV\n", "#cdd6f4"),
-        ("  h  and  k   ", "bold #a6e3a1"),
-        ("Heal quarantined batch or configure BYOK LLM API key\n", "#cdd6f4"),
-        ("  Ctrl+P / ?  ", "bold #a6e3a1"),
-        ("Open floating Command Palette\n", "#cdd6f4"),
     ]
+    if llm_guard_snapshot is not None:
+        if llm_guard_snapshot.breaker_tripped:
+            cat = (
+                llm_guard_snapshot.breaker_category.value
+                if llm_guard_snapshot.breaker_category
+                else "open"
+            )
+            parts.extend(
+                [
+                    ("LLM Guard:   ", "#6c7086"),
+                    (
+                        f"OPEN ({cat}: {llm_guard_snapshot.breaker_reason})",
+                        "bold #f38ba8",
+                    ),
+                    "\n",
+                ]
+            )
+        elif llm_guard_snapshot.last_warning or llm_guard_snapshot.calls > 0:
+            calls_cap = (
+                str(llm_guard_snapshot.max_daily_calls)
+                if llm_guard_snapshot.max_daily_calls > 0
+                else "unlimited"
+            )
+            guard_line = f"{llm_guard_snapshot.calls}/{calls_cap} calls today" + (
+                f" — {llm_guard_snapshot.last_warning}"
+                if llm_guard_snapshot.last_warning
+                else ""
+            )
+            parts.extend(
+                [
+                    ("LLM Guard:   ", "#6c7086"),
+                    (
+                        guard_line,
+                        "#f9e2af" if llm_guard_snapshot.last_warning else "#a6adc8",
+                    ),
+                    "\n",
+                ]
+            )
+    parts.extend(
+        [
+            ("Sources:     ", "#6c7086"),
+            (str(source_count), "bold #cdd6f4"),
+            ("   Mentions: ", "#6c7086"),
+            (str(mention_count), "bold #a6e3a1"),
+            ("   Quarantine: ", "#6c7086"),
+            (
+                str(quarantine_count),
+                "bold #f9e2af" if quarantine_count > 0 else "bold #a6e3a1",
+            ),
+            "\n",
+            ("─" * 52, "#45475a"),
+            "\n\n",
+            ("Quick Navigation", "bold #89b4fa"),
+            "\n",
+            ("  1 - 4       ", "bold #a6e3a1"),
+            ("Jump between Status, Sources, Mentions, and Quarantine\n", "#cdd6f4"),
+            ("  a           ", "bold #a6e3a1"),
+            ("Auto-detect and add a new public site URL\n", "#cdd6f4"),
+            ("  r / R       ", "bold #a6e3a1"),
+            ("Scrape highlighted source or all configured sources\n", "#cdd6f4"),
+            ("  d           ", "bold #a6e3a1"),
+            ("Remove highlighted source from config.yaml\n", "#cdd6f4"),
+            ("  /  and  c   ", "bold #a6e3a1"),
+            ("Search mentions inline or clear active filters\n", "#cdd6f4"),
+            ("  x           ", "bold #a6e3a1"),
+            ("Export currently filtered mentions to JSONL or CSV\n", "#cdd6f4"),
+            ("  h  and  k   ", "bold #a6e3a1"),
+            ("Heal quarantined batch or configure BYOK LLM API key\n", "#cdd6f4"),
+            ("  Ctrl+P / ?  ", "bold #a6e3a1"),
+            ("Open floating Command Palette\n", "#cdd6f4"),
+        ]
+    )
     return Content.assemble(*parts)
 
 
@@ -660,6 +715,7 @@ class FaramirTuiApp(App[None]):
         clipboard_reader: ClipboardReader | None = None,
         probe_fn: LlmProbeFn | None = None,
         list_models_fn: LlmListModelsFn | None = None,
+        inherited_os_env: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__()
         self._config_path = config_path
@@ -672,6 +728,7 @@ class FaramirTuiApp(App[None]):
         self._clipboard_reader: ClipboardReader = clipboard_reader or _read_system_clipboard
         self._probe_fn: LlmProbeFn | None = probe_fn
         self._list_models_fn: LlmListModelsFn | None = list_models_fn
+        self._inherited_os_env: Mapping[str, str] | None = inherited_os_env
 
         self._db: DbReadContainer | None = None
         self._active_pane: PaneName = "sources"
@@ -888,9 +945,20 @@ class FaramirTuiApp(App[None]):
     def _backend_label(self) -> str:
         return "sqlite" if is_sqlite_url(self._config.database_url) else "postgres"
 
+    def _scrub_tui_text(self, message: str) -> str:
+        secrets: list[str] = []
+        env_key = self._environ.get("FARAMIR_LLM_API_KEY", "").strip()
+        if env_key:
+            secrets.append(env_key)
+        os_key = os.environ.get("FARAMIR_LLM_API_KEY", "").strip()
+        if os_key:
+            secrets.append(os_key)
+        return scrub_secrets(message, secrets)
+
     def _append_activity(self, level: LogLevel, message: str) -> None:
+        safe_message = self._scrub_tui_text(message)
         stamp = datetime.now().strftime("%H:%M:%S")
-        self._activity_entries.append((stamp, level, message))
+        self._activity_entries.append((stamp, level, safe_message))
         if not self.is_running:
             return
         parts: list[str | tuple[str, str]] = []
@@ -917,14 +985,15 @@ class FaramirTuiApp(App[None]):
         title: str = "",
         severity: SeverityLevel = "information",
     ) -> None:
-        self.recent_notifications.append(message)
+        safe_message = self._scrub_tui_text(message)
+        self.recent_notifications.append(safe_message)
         level: LogLevel = (
             "err"
             if severity == "error"
             else ("warn" if severity == "warning" else "info")
         )
-        self._append_activity(level, message)
-        self.notify(_truncate_toast(message), title=title, severity=severity, markup=False)
+        self._append_activity(level, safe_message)
+        self.notify(_truncate_toast(safe_message), title=title, severity=severity, markup=False)
 
     def _forward_log_notification(self, message: str, severity: SeverityLevel) -> None:
         if not self.is_running:
@@ -1240,6 +1309,13 @@ class FaramirTuiApp(App[None]):
         return model if (url and model) else None
 
     def _render_status_inspector(self) -> None:
+        api_key = self._environ.get("FARAMIR_LLM_API_KEY", "").strip() or None
+        usage_path = llm_usage_path_for_workspace(config_path=self._config_path)
+        guard_snap = (
+            LlmBudgetAndCircuitGuard(usage_path, environ=self._environ).snapshot()
+            if usage_path is not None
+            else None
+        )
         self._set_inspector(
             "Overview",
             _build_status_overview(
@@ -1249,7 +1325,9 @@ class FaramirTuiApp(App[None]):
                 mention_count=sum(self._mention_counts.values()),
                 quarantine_count=sum(self._pending_counts.values()),
                 llm_model=self._configured_llm_model(),
-                has_llm_key=bool(self._environ.get("FARAMIR_LLM_API_KEY", "").strip()),
+                has_llm_key=bool(api_key),
+                llm_key_preview=mask_api_key(api_key) if api_key else None,
+                llm_guard_snapshot=guard_snap,
             ),
         )
 
@@ -1643,6 +1721,7 @@ class FaramirTuiApp(App[None]):
             current_max_tokens=current_max_tokens,
             current_disable_thinking=current_disable_thinking,
             list_models_fn=self._list_models_fn,
+            inherited_os_env=self._inherited_os_env,
         )
         self.push_screen(modal, callback=self._on_llm_settings_dismissed)
 

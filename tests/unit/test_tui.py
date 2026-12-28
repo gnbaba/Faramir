@@ -789,10 +789,16 @@ def test_tui_llm_settings_modal_saves_masks_secret_and_clears(tmp_path: Path) ->
             assert env_path.is_file()
             assert dotenv_values(env_path)["FARAMIR_LLM_API_KEY"] == secret_key
 
-            # Re-open modal and clear settings
+            # Re-open modal and clear settings (requires 2nd-click confirmation when key exists)
             await pilot.press("k")
             await pilot.pause()
             assert isinstance(app.screen, LlmSettingsModal)
+            await pilot.click("#btn-llm-clear")
+            await pilot.pause(0.25)
+            assert isinstance(app.screen, LlmSettingsModal)
+            confirm_status = str(app.screen.query_one("#llm-status", Static).content)
+            assert "Confirm: click Clear again" in confirm_status
+            assert secret_key not in confirm_status
             await pilot.click("#btn-llm-clear")
             await _settle_workers(pilot, app)
 
@@ -1844,21 +1850,21 @@ def test_tui_llm_presets_model_picker_tuning_and_validation(tmp_path: Path) -> N
             max_tokens_input = app.screen.query_one("#llm-max-tokens-input", Input)
             disable_thinking_cb = app.screen.query_one("#llm-disable-thinking", Checkbox)
 
-            # 1. Choosing OpenRouter sets URL without wiping key or model
+            # 1. Choosing OpenRouter sets URL and default model without wiping key
             key_input.value = "sk-openrouter-test"
             model_input.value = "existing-model"
             provider_select.value = "openrouter"
             await pilot.pause()
             assert url_input.value == "https://openrouter.ai/api/v1"
             assert key_input.value == "sk-openrouter-test"
-            assert model_input.value == "existing-model"
+            assert model_input.value == "openai/gpt-4o-mini"
 
             # 2. Editing URL to custom flips Select to "custom" without wiping key/model
             url_input.value = "https://custom-gateway.example/v1"
             await pilot.pause()
             assert provider_select.value == "custom"
             assert key_input.value == "sk-openrouter-test"
-            assert model_input.value == "existing-model"
+            assert model_input.value == "openai/gpt-4o-mini"
 
             # 3. Switch back to OpenRouter and open stacked ModelPickerModal via Browse
             provider_select.value = "openrouter"

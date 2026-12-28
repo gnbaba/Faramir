@@ -508,6 +508,13 @@ def test_trust_snapshots_status_rich_plain_and_mcp_health_9_tools(
 
     # Plain `faramir status` renders all trust signals cleanly
     monkeypatch.setenv("FARAMIR_NO_DOTENV", "1")
+    monkeypatch.setattr(
+        cli_mod,
+        "collect_source_trust_snapshots",
+        lambda db, targets, source_id=None: collect_source_trust_snapshots(
+            db, targets, source_id=source_id, now=_NOW
+        ),
+    )
     res_plain = _RUNNER.invoke(cli_mod.app, ["--plain", "status", "--config", str(cfg_path)])
     assert res_plain.exit_code == 0, res_plain.output
     assert "shop-watch" in res_plain.output
