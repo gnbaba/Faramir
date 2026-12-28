@@ -28,6 +28,7 @@ _REQUIRED_SQLITE_MIGRATIONS: tuple[str, ...] = (
     "src/faramir/migrations/sqlite/002_extraction_schemas.sql",
     "src/faramir/migrations/sqlite/003_change_events.sql",
     "src/faramir/migrations/sqlite/004_healing_structural_and_quarantine_context.sql",
+    "src/faramir/migrations/sqlite/005_scale_indexes.sql",
 )
 
 _MANIFEST_TOOLS: tuple[dict[str, str], ...] = (
