@@ -191,6 +191,42 @@ class PostgresChangeEventRepository:
             row = cur.fetchone()
         return int(row[0]) if row is not None else 0
 
+    def count_changes_by_sources(
+        self,
+        source_ids: Sequence[str] | None = None,
+        *,
+        since: datetime | None = None,
+    ) -> dict[str, int]:
+        """Return change event counts grouped by source_id in one query."""
+        counts: dict[str, int] = {}
+        since_utc = ensure_utc(since) if since is not None else None
+        cleaned: list[str] | None = None
+        if source_ids is not None:
+            cleaned = list(dict.fromkeys(s.strip() for s in source_ids if s.strip()))
+            if not cleaned:
+                return {}
+            for sid in cleaned:
+                counts[sid] = 0
+
+        conditions: list[str] = []
+        params: list[Any] = []
+        if since_utc is not None:
+            conditions.append("detected_at >= %s")
+            params.append(since_utc)
+        if cleaned is not None:
+            conditions.append("source_id = ANY(%s)")
+            params.append(cleaned)
+        where_clause = f"WHERE {' AND '.join(conditions)} " if conditions else ""
+        sql = (
+            f"SELECT source_id, COUNT(*)::INTEGER FROM change_events "
+            f"{where_clause}GROUP BY source_id"
+        )
+        with self._pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            for sid_raw, cnt in cur.fetchall():
+                counts[str(sid_raw)] = int(cnt)
+        return counts
+
     def record_presence_and_find_removals(
         self,
         *,

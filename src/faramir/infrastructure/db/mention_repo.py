@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -81,6 +81,123 @@ _SELECT_MENTION_COLS = (
     "published_at, fetched_at, title, body, rating, tags, content_hash, "
     "simhash, near_dup_cluster_id, selector_version, raw_meta, schema_preset, extra_fields"
 )
+
+_ALLOWED_COMPILE_CORE_COLS: frozenset[str] = frozenset(
+    {
+        "source_id",
+        "external_id",
+        "canonical_url",
+        "thread_id",
+        "author_handle",
+        "published_at",
+        "fetched_at",
+        "title",
+        "body",
+        "rating",
+        "tags",
+        "content_hash",
+        "simhash",
+        "near_dup_cluster_id",
+        "selector_version",
+        "schema_preset",
+    }
+)
+
+_COMPILE_ORDER_SQL: dict[str, str] = {
+    "published_desc": "ORDER BY published_at DESC NULLS LAST, id DESC",
+    "fetched_desc": "ORDER BY fetched_at DESC, id DESC",
+    "source_asc": "ORDER BY source_id ASC, fetched_at ASC, external_id ASC",
+}
+
+
+def _build_pg_filter_clause(
+    *,
+    source_id: str | None = None,
+    source_ids: Sequence[str] | None = None,
+    presets: Sequence[str] | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    tag: str | None = None,
+    tags: Sequence[str] | None = None,
+    search: str | None = None,
+) -> tuple[bool, str, list[Any]]:
+    since_utc = ensure_utc(since) if since is not None else None
+    until_utc = ensure_utc(until) if until is not None else None
+
+    cleaned_source_ids: list[str] | None = None
+    if source_ids is not None:
+        cleaned_source_ids = list(dict.fromkeys(s.strip() for s in source_ids if s.strip()))
+        if not cleaned_source_ids:
+            return True, "", []
+
+    cleaned_presets: list[str] | None = None
+    if presets is not None:
+        cleaned_presets = list(dict.fromkeys(p.strip() for p in presets if p.strip()))
+        if not cleaned_presets:
+            return True, "", []
+
+    cleaned_tags: list[str] | None = None
+    if tags is not None:
+        cleaned_tags = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
+        if not cleaned_tags:
+            return True, "", []
+
+    conditions: list[str] = []
+    params: list[Any] = []
+    if source_id is not None:
+        conditions.append("source_id = %s")
+        params.append(source_id)
+    if cleaned_source_ids is not None:
+        conditions.append("source_id = ANY(%s)")
+        params.append(cleaned_source_ids)
+    if cleaned_presets is not None:
+        conditions.append("schema_preset = ANY(%s)")
+        params.append(cleaned_presets)
+    if since_utc is not None:
+        conditions.append("fetched_at >= %s")
+        params.append(since_utc)
+    if until_utc is not None:
+        conditions.append("fetched_at <= %s")
+        params.append(until_utc)
+    if tag is not None and tag.strip():
+        conditions.append("tags @> ARRAY[%s]::text[]")
+        params.append(tag.strip())
+    if cleaned_tags is not None:
+        conditions.append("tags && %s::text[]")
+        params.append(cleaned_tags)
+    if search is not None and search.strip():
+        pattern = f"%{_escape_like(search.strip())}%"
+        conditions.append(
+            "(COALESCE(title, '') ILIKE %s ESCAPE '\\' OR body ILIKE %s ESCAPE '\\')"
+        )
+        params.extend((pattern, pattern))
+
+    where_clause = f"WHERE {' AND '.join(conditions)} " if conditions else ""
+    return False, where_clause, params
+
+
+def _convert_pg_compile_value(col_name: str, raw: Any) -> Any:
+    if raw is None:
+        if col_name == "tags":
+            return ()
+        if col_name == "extra_fields":
+            return {}
+        if col_name == "schema_preset":
+            return "mention"
+        return None
+    if col_name in {"published_at", "fetched_at"}:
+        return raw
+    if col_name == "rating":
+        return float(raw)
+    if col_name == "simhash":
+        return from_pg_bigint(int(raw))
+    if col_name == "content_hash":
+        return str(raw).strip()
+    if col_name == "tags":
+        return tuple(str(tag) for tag in raw)
+    if col_name == "extra_fields":
+        return dict(raw) if isinstance(raw, Mapping) else {}
+    return str(raw)
 
 
 def _escape_like(value: str) -> str:
@@ -218,59 +335,20 @@ class PostgresMentionRepository:
         if isinstance(offset, bool) or offset < 0:
             raise ValueError("offset must be >= 0")
 
-        since_utc = ensure_utc(since) if since is not None else None
-        until_utc = ensure_utc(until) if until is not None else None
-
-        cleaned_source_ids: list[str] | None = None
-        if source_ids is not None:
-            cleaned_source_ids = list(dict.fromkeys(s.strip() for s in source_ids if s.strip()))
-            if not cleaned_source_ids:
-                return ()
-
-        cleaned_presets: list[str] | None = None
-        if presets is not None:
-            cleaned_presets = list(dict.fromkeys(p.strip() for p in presets if p.strip()))
-            if not cleaned_presets:
-                return ()
-
-        cleaned_tags: list[str] | None = None
-        if tags is not None:
-            cleaned_tags = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
-            if not cleaned_tags:
-                return ()
-
-        conditions: list[str] = []
-        params: list[Any] = []
-        if source_id is not None:
-            conditions.append("source_id = %s")
-            params.append(source_id)
-        if cleaned_source_ids is not None:
-            conditions.append("source_id = ANY(%s)")
-            params.append(cleaned_source_ids)
-        if cleaned_presets is not None:
-            conditions.append("schema_preset = ANY(%s)")
-            params.append(cleaned_presets)
-        if since_utc is not None:
-            conditions.append("fetched_at >= %s")
-            params.append(since_utc)
-        if until_utc is not None:
-            conditions.append("fetched_at <= %s")
-            params.append(until_utc)
-        if tag is not None and tag.strip():
-            conditions.append("tags @> ARRAY[%s]::text[]")
-            params.append(tag.strip())
-        if cleaned_tags is not None:
-            conditions.append("tags && %s::text[]")
-            params.append(cleaned_tags)
-        if search is not None and search.strip():
-            pattern = f"%{_escape_like(search.strip())}%"
-            conditions.append(
-                "(COALESCE(title, '') ILIKE %s ESCAPE '\\' OR body ILIKE %s ESCAPE '\\')"
-            )
-            params.extend((pattern, pattern))
+        empty_result, where_clause, params = _build_pg_filter_clause(
+            source_id=source_id,
+            source_ids=source_ids,
+            presets=presets,
+            since=since,
+            until=until,
+            tag=tag,
+            tags=tags,
+            search=search,
+        )
+        if empty_result:
+            return ()
         params.extend((limit, offset))
 
-        where_clause = f"WHERE {' AND '.join(conditions)} " if conditions else ""
         sql = (
             f"SELECT {_SELECT_MENTION_COLS} FROM mentions "
             f"{where_clause}"
@@ -280,6 +358,108 @@ class PostgresMentionRepository:
             cur.execute(sql, tuple(params))
             rows = cur.fetchall()
         return tuple(_row_to_mention(row) for row in rows)
+
+    def list_extra_field_keys_for_query(
+        self,
+        *,
+        source_ids: Sequence[str] | None = None,
+        presets: Sequence[str] | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        tags: Sequence[str] | None = None,
+        search: str | None = None,
+        limit: int = 1000,
+        sort_order: str = "fetched_desc",
+    ) -> tuple[str, ...]:
+        """Discover distinct extra_fields keys strictly within the filtered/limited slice."""
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        empty_result, where_clause, params = _build_pg_filter_clause(
+            source_ids=source_ids,
+            presets=presets,
+            since=since,
+            until=until,
+            tags=tags,
+            search=search,
+        )
+        if empty_result:
+            return ()
+        order_sql = _COMPILE_ORDER_SQL.get(sort_order, _COMPILE_ORDER_SQL["fetched_desc"])
+        params.append(limit)
+        sql = (
+            "SELECT DISTINCT k FROM ("
+            f"SELECT extra_fields FROM mentions {where_clause}{order_sql} LIMIT %s"
+            ") AS sub, LATERAL jsonb_object_keys(sub.extra_fields) AS k "
+            "WHERE sub.extra_fields IS NOT NULL AND sub.extra_fields <> '{}'::jsonb "
+            "ORDER BY k ASC"
+        )
+        with self._pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            rows = cur.fetchall()
+        return tuple(str(row[0]) for row in rows if row[0] is not None)
+
+    def iter_compile_rows(
+        self,
+        *,
+        core_columns: Sequence[str],
+        include_extra_fields: bool = False,
+        source_ids: Sequence[str] | None = None,
+        presets: Sequence[str] | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        tags: Sequence[str] | None = None,
+        search: str | None = None,
+        sort_order: str = "fetched_desc",
+        limit: int | None = None,
+        batch_size: int = 2000,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream lightweight projected row dicts via fetchmany without constructing Mentions."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+        if limit is not None and (isinstance(limit, bool) or limit < 1):
+            raise ValueError("limit must be >= 1")
+
+        empty_result, where_clause, params = _build_pg_filter_clause(
+            source_ids=source_ids,
+            presets=presets,
+            since=since,
+            until=until,
+            tags=tags,
+            search=search,
+        )
+        if empty_result:
+            return
+
+        select_cols: list[str] = ["source_id", "canonical_url", "near_dup_cluster_id"]
+        for col in core_columns:
+            if col not in _ALLOWED_COMPILE_CORE_COLS:
+                raise ValueError(f"Invalid core column: {col!r}")
+            if col not in select_cols:
+                select_cols.append(col)
+        if include_extra_fields:
+            select_cols.append("extra_fields")
+
+        order_sql = _COMPILE_ORDER_SQL.get(sort_order, _COMPILE_ORDER_SQL["fetched_desc"])
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = " LIMIT %s"
+            params.append(limit)
+
+        sql = (
+            f"SELECT {', '.join(select_cols)} FROM mentions "
+            f"{where_clause}{order_sql}{limit_sql}"
+        )
+        with self._pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            while True:
+                batch = cur.fetchmany(batch_size)
+                if not batch:
+                    break
+                for raw_row in batch:
+                    yield {
+                        col_name: _convert_pg_compile_value(col_name, raw_row[idx])
+                        for idx, col_name in enumerate(select_cols)
+                    }
 
     def list_extra_field_keys(
         self,

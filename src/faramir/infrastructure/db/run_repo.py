@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from psycopg.types.json import Jsonb
@@ -165,6 +165,66 @@ class PostgresRunRepository:
             run_count=int(row[0]),
             median_items=float(row[1]),
         )
+
+    def get_volume_baselines_by_sources(
+        self,
+        source_ids: Sequence[str] | None = None,
+        days: int = 7,
+    ) -> dict[str, VolumeBaseline]:
+        """Compute historical healthy volume baselines for multiple sources in one query."""
+        if isinstance(days, bool) or days < 1:
+            raise ValueError("days must be >= 1")
+
+        cleaned: list[str] | None = None
+        if source_ids is not None:
+            cleaned = list(dict.fromkeys(s.strip() for s in source_ids if s.strip()))
+            if not cleaned:
+                return {}
+
+        with self._pool.connection() as conn, conn.cursor() as cur:
+            if cleaned is None:
+                cur.execute(
+                    "SELECT source_id, COUNT(*)::INTEGER, "
+                    "COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY items_fetched), 0.0)"
+                    "::DOUBLE PRECISION "
+                    "FROM scrape_runs "
+                    "WHERE status = 'succeeded' "
+                    "AND started_at >= NOW() - make_interval(days => %s) "
+                    "GROUP BY source_id",
+                    (days,),
+                )
+            else:
+                cur.execute(
+                    "SELECT source_id, COUNT(*)::INTEGER, "
+                    "COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY items_fetched), 0.0)"
+                    "::DOUBLE PRECISION "
+                    "FROM scrape_runs "
+                    "WHERE status = 'succeeded' "
+                    "AND started_at >= NOW() - make_interval(days => %s) "
+                    "AND source_id = ANY(%s) "
+                    "GROUP BY source_id",
+                    (days, cleaned),
+                )
+            rows = cur.fetchall()
+
+        results: dict[str, VolumeBaseline] = {}
+        if cleaned is not None:
+            for sid in cleaned:
+                results[sid] = VolumeBaseline(
+                    source_id=sid,
+                    window_days=days,
+                    run_count=0,
+                    median_items=0.0,
+                )
+        for sid_raw, run_count, median_items in rows:
+            sid = str(sid_raw)
+            results[sid] = VolumeBaseline(
+                source_id=sid,
+                window_days=days,
+                run_count=int(run_count),
+                median_items=float(median_items),
+            )
+        return results
 
     def get_latest_runs_by_source(self, source_id: str | None = None) -> Mapping[str, ScrapeRun]:
         """Return the most recent ScrapeRun per source_id."""
