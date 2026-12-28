@@ -17,7 +17,11 @@ from faramir.domain.memory import (
     record_strategy_drift,
     supersede_and_merge_verified,
 )
-from faramir.infrastructure.exports.file_exporter import atomic_write_file
+from faramir.infrastructure.file_lock import (
+    atomic_write_text_safe,
+    cross_process_file_lock,
+    read_text_with_retry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +154,7 @@ class FileSiteMemoryStore:
         if not target.is_file():
             return True, None, {}, ""
         try:
-            raw_text = target.read_bytes().decode("utf-8")
+            raw_text = read_text_with_retry(target, encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             logger.warning("Failed to read playbook %s before update: %s", target, exc)
             return False, None, {}, ""
@@ -182,7 +186,7 @@ class FileSiteMemoryStore:
             return None
 
         try:
-            raw_text = target.read_bytes().decode("utf-8")
+            raw_text = read_text_with_retry(target, encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             logger.warning("Failed to read playbook %s: %s", target, exc)
             return None
@@ -223,32 +227,33 @@ class FileSiteMemoryStore:
         if resolved is None:
             return None
         domain_key, target = resolved
-        ok, existing_pb, existing_fm, body = self._read_existing(domain_key, target)
-        if not ok:
-            return None
+        with cross_process_file_lock(target):
+            ok, existing_pb, existing_fm, body = self._read_existing(domain_key, target)
+            if not ok:
+                return None
 
-        try:
-            playbook = supersede_and_merge_verified(
-                existing_pb,
-                domain_key,
-                requires_js=requires_js,
-                verified_preset=verified_preset,
-                verified_item_selector=verified_item_selector,
-                verified_detail_link_selector=verified_detail_link_selector,
-                verified_pagination_mode=verified_pagination_mode,
-                verified_extra_fields=verified_extra_fields,
-                last_verified_at=last_verified_at,
-                last_status=last_status,
-            )
-        except ValidationError as exc:
-            logger.warning("Refusing to write invalid playbook %s: %s", target, exc)
-            return None
+            try:
+                playbook = supersede_and_merge_verified(
+                    existing_pb,
+                    domain_key,
+                    requires_js=requires_js,
+                    verified_preset=verified_preset,
+                    verified_item_selector=verified_item_selector,
+                    verified_detail_link_selector=verified_detail_link_selector,
+                    verified_pagination_mode=verified_pagination_mode,
+                    verified_extra_fields=verified_extra_fields,
+                    last_verified_at=last_verified_at,
+                    last_status=last_status,
+                )
+            except ValidationError as exc:
+                logger.warning("Refusing to write invalid playbook %s: %s", target, exc)
+                return None
 
-        frontmatter = _build_frontmatter(existing_fm, playbook)
-        dumped = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True)
-        content = f"---\n{dumped}---\n{body}"
-        atomic_write_file(target, content)
-        return playbook
+            frontmatter = _build_frontmatter(existing_fm, playbook)
+            dumped = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True)
+            content = f"---\n{dumped}---\n{body}"
+            atomic_write_text_safe(target, content, newline="")
+            return playbook
 
     def record_drift(
         self,
@@ -267,32 +272,33 @@ class FileSiteMemoryStore:
         if resolved is None:
             return None
         domain_key, target = resolved
-        ok, existing_pb, existing_fm, body = self._read_existing(domain_key, target)
-        if not ok:
-            return None
+        with cross_process_file_lock(target):
+            ok, existing_pb, existing_fm, body = self._read_existing(domain_key, target)
+            if not ok:
+                return None
 
-        try:
-            playbook = record_strategy_drift(
-                existing_pb,
-                domain_key,
-                failed_item_selector=failed_item_selector,
-                failed_detail_link_selector=failed_detail_link_selector,
-                pagination_mode=pagination_mode,
-                preset=preset,
-                failure_reason=failure_reason,
-                observed_at=observed_at,
-                requires_js=requires_js,
-                last_status=last_status,
-            )
-        except ValidationError as exc:
-            logger.warning("Refusing to write invalid drift playbook %s: %s", target, exc)
-            return None
+            try:
+                playbook = record_strategy_drift(
+                    existing_pb,
+                    domain_key,
+                    failed_item_selector=failed_item_selector,
+                    failed_detail_link_selector=failed_detail_link_selector,
+                    pagination_mode=pagination_mode,
+                    preset=preset,
+                    failure_reason=failure_reason,
+                    observed_at=observed_at,
+                    requires_js=requires_js,
+                    last_status=last_status,
+                )
+            except ValidationError as exc:
+                logger.warning("Refusing to write invalid drift playbook %s: %s", target, exc)
+                return None
 
-        frontmatter = _build_frontmatter(existing_fm, playbook)
-        dumped = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True)
-        content = f"---\n{dumped}---\n{body}"
-        atomic_write_file(target, content)
-        return playbook
+            frontmatter = _build_frontmatter(existing_fm, playbook)
+            dumped = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True)
+            content = f"---\n{dumped}---\n{body}"
+            atomic_write_text_safe(target, content, newline="")
+            return playbook
 
     def list_domains(self) -> tuple[str, ...]:
         if not self._memory_dir.is_dir():
