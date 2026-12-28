@@ -397,9 +397,12 @@ def test_migration_004_upgrade_from_003_preserves_rows_and_protects_structural_o
                 ),
             )
 
-        # Apply 004 on top of 003
+        # Apply 004+ on top of 003
         applied = run_sqlite_migrations(db, sqlite_mig_dir)
-        assert applied == ("004_healing_structural_and_quarantine_context.sql",)
+        assert applied == (
+            "004_healing_structural_and_quarantine_context.sql",
+            "005_scale_indexes.sql",
+        )
 
         # Prior selector_versions rows preserved verbatim
         history = selector_repo.list_history("upg-src", limit=10)
