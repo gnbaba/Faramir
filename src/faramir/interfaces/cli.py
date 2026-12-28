@@ -950,7 +950,7 @@ def grab(
             )
         else:
             rendered_text = render_compiled_text(dataset, grab_recipe)
-            typer.echo(rendered_text, nl=False)
+            safe_echo(rendered_text, nl=False)
             footer = (
                 f"Grabbed {len(dataset.rows)} item(s) via {preview.connector_type.value} "
                 f"(preset={temp_source.preset.value}, format={effective_format.value})"
@@ -959,7 +959,7 @@ def grab(
         typer.echo(f"Grab export failed: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
 
-    typer.echo(footer, err=summary_stream_err)
+    safe_echo(footer, err=summary_stream_err)
     if not save:
         typer.echo("Tip: add --save to track changes on a schedule", err=summary_stream_err)
         return

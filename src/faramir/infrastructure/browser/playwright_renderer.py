@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import re
@@ -304,6 +305,39 @@ def _drain_captured_json_responses(
     return tuple(captured)
 
 
+class _PlaywrightCancelHandle:
+    """Thread-safe cancellation hook closing Playwright's browser on its event loop."""
+
+    def __init__(self, browser: Any) -> None:
+        self._browser = browser
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        loop = getattr(self._browser, "_loop", None)
+        impl = getattr(self._browser, "_impl_obj", None)
+        close_coro = getattr(impl, "close", None)
+        if loop is None or not callable(close_coro):
+            return
+
+        def _schedule_close() -> None:
+            with contextlib.suppress(Exception):
+                coro = (
+                    close_coro(reason="Cancelled by operator")
+                    if _supports_kwarg(close_coro, "reason")
+                    else close_coro()
+                )
+                asyncio.ensure_future(coro)
+
+        with contextlib.suppress(Exception):
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(_schedule_close)
+
+
 class PlaywrightBrowserRenderer:
     """Lazy, SSRF-guarded synchronous Playwright Chromium renderer."""
 
@@ -379,7 +413,11 @@ class PlaywrightBrowserRenderer:
         extra_headers = _filter_extra_headers(headers)
         initial_origin = _origin(url)
 
-        self._semaphore.acquire()
+        if cancel_token is None:
+            self._semaphore.acquire()
+        else:
+            while not self._semaphore.acquire(timeout=0.1):
+                cancel_token.raise_if_cancelled()
         try:
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
@@ -552,6 +590,7 @@ class PlaywrightBrowserRenderer:
             browser: Any = None
             context: Any = None
             page: Any = None
+            cancel_handle: _PlaywrightCancelHandle | None = None
             try:
                 launch_kwargs: dict[str, Any] = {"headless": True}
                 if _supports_kwarg(pw.chromium.launch, "args"):
@@ -569,6 +608,11 @@ class PlaywrightBrowserRenderer:
                     raise FetchError(
                         url, f"Failed to launch Chromium: {safe_msg}", retryable=False
                     ) from exc
+
+                if cancel_token is not None:
+                    cancel_handle = _PlaywrightCancelHandle(browser)
+                    cancel_token.register(cancel_handle)
+                    cancel_token.raise_if_cancelled()
 
                 context_kwargs: dict[str, Any] = {
                     "user_agent": effective_ua,
@@ -772,7 +816,15 @@ class PlaywrightBrowserRenderer:
                     crawl_capped=crawl_capped,
                     captured_json_responses=captured_json,
                 )
+            except JobCancelledError:
+                raise
+            except Exception as exc:
+                if cancel_token is not None and cancel_token.is_cancelled:
+                    raise JobCancelledError("Cancelled by operator") from exc
+                raise
             finally:
+                if cancel_token is not None and cancel_handle is not None:
+                    cancel_token.unregister(cancel_handle)
                 if page is not None:
                     with contextlib.suppress(Exception):
                         page.close()

@@ -326,6 +326,9 @@ def resolve_default_fixtures_dir(
     packaged_path = resource if isinstance(resource, Path) else Path(str(resource))
     if packaged_path.is_dir():
         return packaged_path
+    repo_root_path = Path(__file__).resolve().parents[3] / "tests" / "fixtures"
+    if repo_root_path.is_dir():
+        return repo_root_path
     return local_path
 
 

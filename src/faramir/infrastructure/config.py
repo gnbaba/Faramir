@@ -202,7 +202,10 @@ class AppConfig(BaseModel):
 def load_app_config(path: Path, *, environ: Mapping[str, str] | None = None) -> AppConfig:
     """Load, env-expand, and validate an AppConfig YAML file."""
     raw_text = path.read_text(encoding="utf-8")
-    raw = yaml.safe_load(raw_text)
+    try:
+        raw = yaml.safe_load(raw_text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Malformed YAML in {path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ValueError(f"App config YAML must be a mapping: {path}")
     active_environ = os.environ if environ is None else environ
@@ -247,7 +250,10 @@ def load_selector_config(path: Path) -> tuple[SelectorConfig, str]:
 def load_data_contract(path: Path, *, source_id: str | None = None) -> DataContract:
     """Load and validate a DataContract YAML file with optional source_id override."""
     raw_text = path.read_text(encoding="utf-8")
-    raw = yaml.safe_load(raw_text)
+    try:
+        raw = yaml.safe_load(raw_text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Malformed YAML in {path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ValueError(f"Data contract YAML must be a mapping: {path}")
     payload = {**raw, "source_id": source_id} if source_id is not None else raw

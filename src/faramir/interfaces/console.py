@@ -169,11 +169,11 @@ def _print(out: Console, *objects: object, **kwargs: Any) -> None:
     out.print(*objects, **kwargs)
 
 
-def safe_echo(message: str, *, err: bool = False) -> None:
+def safe_echo(message: str, *, err: bool = False, nl: bool = True) -> None:
     """Thread-safe, CP1252-safe console echo helper for concurrent workers."""
     stream = sys.stderr if err else sys.stdout
     with _CONSOLE_LOCK:
-        typer.echo(_sanitize_for_stream(message, stream), err=err)
+        typer.echo(_sanitize_for_stream(message, stream), err=err, nl=nl)
 
 
 def render_runs_summary(
