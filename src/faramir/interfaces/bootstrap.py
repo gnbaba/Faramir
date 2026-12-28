@@ -6,6 +6,7 @@ import functools
 import importlib.resources
 import importlib.util
 import inspect
+import io
 import json
 import logging
 import math
@@ -28,6 +29,7 @@ from uuid import uuid4
 
 import httpx
 import yaml
+from dotenv import dotenv_values
 
 from faramir.connectors.discovery import (
     DiscoveryPreview,
@@ -135,7 +137,11 @@ from faramir.infrastructure.http.curl_cffi_fetcher import (
     CurlCffiHttpFetcher,
     is_curl_cffi_available,
 )
-from faramir.infrastructure.llm import OpenAICompatibleRepairer
+from faramir.infrastructure.llm import (
+    LlmBudgetAndCircuitGuard,
+    OpenAICompatibleRepairer,
+    llm_usage_path_for_workspace,
+)
 from faramir.infrastructure.memory_store import FileSiteMemoryStore, split_markdown_frontmatter
 from faramir.infrastructure.recipes import (
     load_recipe,
@@ -1393,6 +1399,15 @@ def save_llm_env_settings(
             ]
         )
 
+        if not clear and keep_existing_key:
+            parsed_existing = dotenv_values(stream=io.StringIO("".join(existing_lines)))
+            preserved_key = str(parsed_existing.get("FARAMIR_LLM_API_KEY") or "").strip()
+            if preserved_key:
+                _reject_control_chars(preserved_key, "FARAMIR_LLM_API_KEY")
+                updates["FARAMIR_LLM_API_KEY"] = preserved_key
+            else:
+                updates["FARAMIR_LLM_API_KEY"] = None
+
         seen_keys: set[str] = set()
         output_lines: list[str] = []
         for line in existing_lines:
@@ -1431,6 +1446,10 @@ def save_llm_env_settings(
                     output_lines.append(_format_dotenv_assignment(key, new_value))
 
         _atomic_write_secret_text(env_path, "".join(output_lines))
+
+    usage_path = llm_usage_path_for_workspace(config_dir=env_path.resolve().parent)
+    if usage_path is not None:
+        LlmBudgetAndCircuitGuard(usage_path).reset_circuit_breaker()
     return env_path
 
 
@@ -1780,6 +1799,7 @@ def build_discovery_service(
     http_profile: HttpProfile = HttpProfile.POLITE,
     proxy_url: str | None = None,
     browser_semaphore: threading.Semaphore | None = None,
+    llm_guard: LlmBudgetAndCircuitGuard | None = None,
 ) -> DiscoveryContainer:
     """Wire an HTTP-only SourceDiscoveryService with optional boundary-guarded LLM drafting."""
     http_client: httpx.Client | None = None
@@ -1906,6 +1926,10 @@ def build_discovery_service(
                 llm_client = httpx.Client(timeout=llm_timeout_seconds)
                 if cancel_token is not None:
                     cancel_token.register(llm_client)
+                effective_guard = llm_guard or LlmBudgetAndCircuitGuard(
+                    llm_usage_path_for_workspace(memory_dir=memory_dir),
+                    environ=env,
+                )
                 repairer = OpenAICompatibleRepairer(
                     base_url=llm_base_url,
                     model=llm_model,
@@ -1916,6 +1940,7 @@ def build_discovery_service(
                     reasoning_effort=llm_reasoning_effort,
                     disable_thinking=llm_disable_thinking,
                     cancel_token=cancel_token,
+                    guard=effective_guard,
                 )
 
                 def _guarded_drafter(
@@ -2023,6 +2048,7 @@ class AppContainer:
     change_repo: ChangeEventRepository | None = None
     allow_private_hosts: bool = False
     url_validator: Callable[[str], str] | None = None
+    llm_guard: LlmBudgetAndCircuitGuard | None = None
     _closed: bool = field(default=False, init=False, repr=False)
 
     def __enter__(self) -> AppContainer:
@@ -2064,6 +2090,7 @@ def build_container(
     config_dir: Path | None = None,
     browser_semaphore: threading.Semaphore | None = None,
     rate_limiter: RateLimiter | None = None,
+    llm_guard: LlmBudgetAndCircuitGuard | None = None,
 ) -> AppContainer:
     """Wire all synchronous ports and adapters with cleanup on partial-init error."""
     pool: ClosablePool | None = None
@@ -2194,6 +2221,10 @@ def build_container(
         healing_engine: SelfHealingEngine | None = None
         replayer: QuarantineReplayer | None = None
         llm_enabled = False
+        effective_llm_guard = llm_guard or LlmBudgetAndCircuitGuard(
+            llm_usage_path_for_workspace(memory_dir=memory_dir, config_dir=config_dir),
+            environ=active_env,
+        )
 
         if include_healing:
             repairer: OpenAICompatibleRepairer | None = None
@@ -2228,6 +2259,7 @@ def build_container(
                         reasoning_effort=llm_reasoning_effort,
                         disable_thinking=llm_disable_thinking,
                         cancel_token=cancel_token,
+                        guard=effective_llm_guard,
                     )
                     llm_enabled = True
 
@@ -2294,6 +2326,7 @@ def build_container(
             change_repo=change_repo,
             allow_private_hosts=allow_private_hosts,
             url_validator=url_validator,
+            llm_guard=effective_llm_guard,
         )
     except Exception:
         if cancel_token is not None:
@@ -2570,6 +2603,7 @@ def _build_inline_llm_repairer(
     *,
     cancel_token: CancellationToken | None,
     deadline_monotonic: float | None,
+    llm_guard: LlmBudgetAndCircuitGuard | None = None,
 ) -> tuple[SelectorRepairer | None, httpx.Client | None, str | None]:
     byok_ok, byok_reason = is_byok_llm_configured(environ)
     if not byok_ok:
@@ -2608,6 +2642,7 @@ def _build_inline_llm_repairer(
             disable_thinking=llm_disable_thinking,
             cancel_token=cancel_token,
             deadline_monotonic=deadline_monotonic,
+            guard=llm_guard,
         )
     except Exception:
         if cancel_token is not None:
@@ -2811,6 +2846,7 @@ def _run_inline_auto_heal(
             environ,
             cancel_token=cancel_token,
             deadline_monotonic=deadline_monotonic,
+            llm_guard=container.llm_guard,
         )
 
     try:
@@ -3624,6 +3660,8 @@ def _invoke_worker_container_factory(
         kwargs["browser_semaphore"] = browser_semaphore
     if has_varkw or "rate_limiter" in params:
         kwargs["rate_limiter"] = parent.rate_limiter
+    if has_varkw or "llm_guard" in params:
+        kwargs["llm_guard"] = parent.llm_guard
     return factory(parent.config, **kwargs)
 
 

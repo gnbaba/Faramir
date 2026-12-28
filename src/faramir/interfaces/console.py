@@ -21,6 +21,7 @@ from faramir.domain.compile import CompiledDataset
 from faramir.domain.memory import SitePlaybook
 from faramir.domain.models import Mention, ScrapeRun
 from faramir.harness.fixture_runner import FixtureCaseResult
+from faramir.infrastructure.llm.llm_guard import LlmGuardSnapshot
 from faramir.interfaces.doctor import DoctorReport
 from faramir.interfaces.self_manage import (
     CommandExecutionPlan,
@@ -1124,4 +1125,151 @@ def render_self_manage_plan(
                 title=f"{title_prefix}Faramir {action_title}",
                 box=box.ROUNDED,
             ),
+        )
+
+
+@dataclass(frozen=True)
+class LlmStatusView:
+    """Presentation model for `faramir llm status` (strictly masked, zero raw secrets)."""
+
+    provider_label: str
+    base_url: str
+    model: str
+    model_tier: str
+    model_advisory: str
+    masked_key: str
+    key_source: str
+    env_path: str
+    shadowed_vars: tuple[str, ...]
+    mismatch_warning: str | None
+    guard: LlmGuardSnapshot
+
+
+def render_status_llm_guard_notice(
+    guard: LlmGuardSnapshot,
+    *,
+    rich_enabled: bool = False,
+    console: Console | None = None,
+) -> None:
+    """Surface active LLM circuit-breaker or budget/rate-limit notices on `faramir status`."""
+    if not guard.breaker_tripped and not guard.last_warning:
+        return
+    if guard.breaker_tripped:
+        cat = guard.breaker_category.value if guard.breaker_category else "open"
+        line = (
+            f"LLM Circuit Breaker OPEN ({cat}): {guard.breaker_reason} "
+            "— run 'faramir llm set' or 'faramir llm test'."
+        )
+    else:
+        line = f"LLM Guard Warning: {guard.last_warning}"
+
+    if not rich_enabled:
+        safe_echo(line)
+        return
+    out = _resolve_rich_console(console)
+    target_stream = getattr(out, "file", sys.stdout)
+    safe_line = escape(_sanitize_for_stream(line, target_stream))
+    style = "bold red" if guard.breaker_tripped else "bold yellow"
+    _print(out, f"[{style}]{safe_line}[/{style}]")
+
+
+def render_llm_status(
+    view: LlmStatusView,
+    *,
+    rich_enabled: bool = False,
+    console: Console | None = None,
+) -> None:
+    """Render `faramir llm status` in CP1252-safe plain text or Rich panel."""
+    guard = view.guard
+    if guard.max_daily_calls > 0:
+        calls_pct = guard.calls_pct or 0.0
+        calls_line = f"{guard.calls} / {guard.max_daily_calls} ({calls_pct:.0f}%)"
+    else:
+        calls_line = f"{guard.calls} / unlimited"
+    if guard.max_daily_tokens > 0:
+        tokens_pct = guard.tokens_pct or 0.0
+        tokens_line = f"{guard.total_tokens} / {guard.max_daily_tokens} ({tokens_pct:.0f}%)"
+    else:
+        tokens_line = f"{guard.total_tokens} / unlimited"
+
+    if guard.breaker_tripped:
+        cat = guard.breaker_category.value if guard.breaker_category else "unknown"
+        breaker_line = f"OPEN ({cat}): {guard.breaker_reason}"
+    else:
+        breaker_line = "HEALTHY"
+
+    model_desc = (
+        f"{view.model} [{view.model_tier}]"
+        + (f" — {view.model_advisory}" if view.model_advisory else "")
+        if view.model
+        else "(not set)"
+    )
+
+    if not rich_enabled:
+        safe_echo("Faramir BYOK LLM Status")
+        safe_echo(f"  Provider:        {view.provider_label}")
+        safe_echo(f"  Base URL:        {view.base_url or '(not set)'}")
+        safe_echo(f"  Model:           {model_desc}")
+        safe_echo(f"  API Key:         {view.masked_key} (source={view.key_source})")
+        safe_echo(f"  Env File:        {view.env_path}")
+        if view.shadowed_vars:
+            safe_echo(
+                "  OS Shadowing:    WARNING — OS environment shadows .env for: "
+                + ", ".join(view.shadowed_vars)
+            )
+        if view.mismatch_warning:
+            safe_echo(f"  Key Mismatch:    WARNING — {view.mismatch_warning}")
+        safe_echo(f"  Daily Calls:     {calls_line} ({guard.date_utc} UTC)")
+        safe_echo(f"  Daily Tokens:    {tokens_line}")
+        if guard.last_rate_limit_warning:
+            safe_echo(f"  Rate Limit:      {guard.last_rate_limit_warning}")
+        if guard.last_warning and not guard.breaker_tripped:
+            safe_echo(f"  Last Warning:    {guard.last_warning}")
+        safe_echo(f"  Circuit Breaker: {breaker_line}")
+        return
+
+    out = _resolve_rich_console(console)
+    target_stream = getattr(out, "file", sys.stdout)
+
+    def _safe(text: str) -> str:
+        return escape(_sanitize_for_stream(text, target_stream))
+
+    breaker_badge = (
+        f"[bold red]{_safe(breaker_line)}[/bold red]"
+        if guard.breaker_tripped
+        else "[bold green]HEALTHY[/bold green]"
+    )
+    rows = [
+        f"[bold]Provider:[/bold]        {_safe(view.provider_label)}",
+        f"[bold]Base URL:[/bold]        {_safe(view.base_url or '(not set)')}",
+        f"[bold]Model:[/bold]           {_safe(model_desc)}",
+        f"[bold]API Key:[/bold]         {_safe(view.masked_key)} "
+        f"[dim](source={_safe(view.key_source)})[/dim]",
+        f"[bold]Env File:[/bold]        {_safe(view.env_path)}",
+    ]
+    if view.shadowed_vars:
+        rows.append(
+            "[bold yellow]OS Shadowing:[/bold yellow]    "
+            + _safe(f"OS environment shadows .env for: {', '.join(view.shadowed_vars)}")
+        )
+    if view.mismatch_warning:
+        rows.append(f"[bold yellow]Key Mismatch:[/bold yellow]    {_safe(view.mismatch_warning)}")
+    rows.extend(
+        [
+            f"[bold]Daily Calls:[/bold]     {_safe(calls_line)} "
+            f"[dim]({_safe(guard.date_utc)} UTC)[/dim]",
+            f"[bold]Daily Tokens:[/bold]    {_safe(tokens_line)}",
+        ]
+    )
+    if guard.last_rate_limit_warning:
+        rows.append(
+            f"[bold yellow]Rate Limit:[/bold yellow]      {_safe(guard.last_rate_limit_warning)}"
+        )
+    if guard.last_warning and not guard.breaker_tripped:
+        rows.append(f"[bold yellow]Last Warning:[/bold yellow]    {_safe(guard.last_warning)}")
+    rows.append(f"[bold]Circuit Breaker:[/bold] {breaker_badge}")
+    with _CONSOLE_LOCK:
+        _print(
+            out,
+            Panel("\n".join(rows), title="Faramir BYOK LLM Status", box=box.ROUNDED),
         )

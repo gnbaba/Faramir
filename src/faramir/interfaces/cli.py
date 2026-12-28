@@ -17,6 +17,7 @@ from uuid import UUID
 
 import typer
 import yaml
+from dotenv import dotenv_values
 from pydantic import ValidationError
 
 from faramir import __version__
@@ -46,6 +47,15 @@ from faramir.domain.exceptions import (
     RecipeError,
     SelectorConfigError,
 )
+from faramir.domain.llm_catalog import (
+    LLM_PROVIDER_PRESETS,
+    classify_llm_model,
+    detect_key_provider_mismatch,
+    detect_provider_preset,
+    get_provider_preset,
+    mask_api_key,
+    scrub_secrets,
+)
 from faramir.domain.models import (
     RawDocument,
     SourceConfig,
@@ -70,12 +80,15 @@ from faramir.harness.fixture_runner import (
 from faramir.infrastructure.config import (
     AppConfig,
     default_global_config_path,
+    detect_active_os_llm_overrides,
+    detect_llm_env_shadowing,
     load_app_config,
     load_data_contract,
     load_dotenv_if_present,
     load_selector_config,
     parse_selector_yaml,
     resolve_config_path,
+    resolve_llm_key_source,
 )
 from faramir.infrastructure.db import create_pool, run_migrations
 from faramir.infrastructure.db.sqlite import SqliteDatabase, run_sqlite_migrations
@@ -86,6 +99,12 @@ from faramir.infrastructure.exports.compile_writers import (
     write_compiled_stream,
 )
 from faramir.infrastructure.http.curl_cffi_fetcher import is_curl_cffi_available
+from faramir.infrastructure.llm import (
+    LlmBudgetAndCircuitGuard,
+    llm_usage_path_for_workspace,
+    probe_llm_endpoint,
+)
+from faramir.infrastructure.llm.openai_repairer import probe_llm_completion
 from faramir.infrastructure.memory_store import FileSiteMemoryStore
 from faramir.infrastructure.presets import (
     load_preset_template,
@@ -128,12 +147,14 @@ from faramir.interfaces.bootstrap import (
     resolve_source_contract,
     rollback_source_selector,
     run_configured_sources,
+    save_llm_env_settings,
     seed_source_selectors,
     update_source_auto_heal_in_config,
     write_config_safely,
 )
 from faramir.interfaces.console import (
     BulkAddRow,
+    LlmStatusView,
     SourceStatusRow,
     is_rich_enabled,
     render_bulk_add_summary,
@@ -141,12 +162,14 @@ from faramir.interfaces.console import (
     render_compiled_dataset_table,
     render_discovery_preview,
     render_doctor_report,
+    render_llm_status,
     render_memory_list,
     render_memory_show,
     render_mentions_table,
     render_runs_summary,
     render_self_manage_plan,
     render_status_dashboard,
+    render_status_llm_guard_notice,
     render_update_check,
     render_verify_results,
     render_windows_self_lock_handoff,
@@ -173,6 +196,11 @@ memory_app = typer.Typer(
     help="Inspect offline per-domain scraping memory playbooks.",
 )
 app.add_typer(memory_app, name="memory")
+llm_app = typer.Typer(
+    name="llm",
+    help="Manage BYOK LLM credentials, health probes, and daily budget guard.",
+)
+app.add_typer(llm_app, name="llm")
 
 _ALL_CONNECTOR_TYPES: tuple[ConnectorType, ...] = (
     ConnectorType.DISCOURSE,
@@ -215,7 +243,9 @@ def _sanitize_error(exc: Exception) -> str:
     text = str(exc).strip() or type(exc).__name__
     text = _SECRET_URL_RE.sub(r"\1***@", text)
     text = _BEARER_RE.sub(r"\1***", text)
-    return text
+    active_key = os.environ.get("FARAMIR_LLM_API_KEY", "").strip()
+    secrets = (active_key,) if active_key else ()
+    return scrub_secrets(text, secrets)
 
 
 _CONFIG_OPTION_HELP = (
@@ -1630,6 +1660,10 @@ def status(
         raise typer.Exit(code=1) from exc
 
     render_status_dashboard(rows, rich_enabled=rich_enabled)
+    usage_path = llm_usage_path_for_workspace(config_path=resolved_config)
+    if usage_path is not None:
+        guard_snap = LlmBudgetAndCircuitGuard(usage_path).snapshot()
+        render_status_llm_guard_notice(guard_snap, rich_enabled=rich_enabled)
 
 
 @app.command()
@@ -3228,6 +3262,379 @@ def uninstall(
     exit_code = execute_subprocess_plan(plan)
     if exit_code != 0:
         raise typer.Exit(code=exit_code)
+
+
+def _resolve_llm_env_and_guard(
+    config: Path | None,
+) -> tuple[Path, Path, LlmBudgetAndCircuitGuard]:
+    resolved_config = resolve_config_path(config)
+    load_dotenv_if_present(resolved_config)
+    env_path = resolved_config.resolve().parent / ".env"
+    usage_path = llm_usage_path_for_workspace(config_path=resolved_config)
+    guard = LlmBudgetAndCircuitGuard(usage_path)
+    return resolved_config, env_path, guard
+
+
+@llm_app.command("status")
+def llm_status(
+    ctx: typer.Context,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
+    plain: Annotated[
+        bool,
+        typer.Option("--plain", help="Disable Rich formatting."),
+    ] = False,
+) -> None:
+    """Show BYOK LLM provider, masked key, OS shadowing, daily budget, and circuit breaker."""
+    _, env_path, guard = _resolve_llm_env_and_guard(config)
+    base_url = os.environ.get("FARAMIR_LLM_BASE_URL", "").strip()
+    model = os.environ.get("FARAMIR_LLM_MODEL", "").strip()
+    api_key = os.environ.get("FARAMIR_LLM_API_KEY", "").strip() or None
+
+    preset_key = detect_provider_preset(base_url)
+    preset = get_provider_preset(preset_key)
+    provider_label = preset.label if preset is not None and base_url else "(not configured)"
+    rec = classify_llm_model(model) if model else None
+    shadowed = tuple(detect_llm_env_shadowing(env_path))
+    mismatch = detect_key_provider_mismatch(api_key, base_url) if (api_key and base_url) else None
+    key_source = resolve_llm_key_source(env_path)
+    view = LlmStatusView(
+        provider_label=provider_label,
+        base_url=base_url,
+        model=model,
+        model_tier=rec.tier.value if rec is not None else "",
+        model_advisory=rec.reason if rec is not None else "",
+        masked_key=mask_api_key(api_key),
+        key_source=key_source,
+        env_path=str(env_path),
+        shadowed_vars=shadowed,
+        mismatch_warning=mismatch,
+        guard=guard.snapshot(),
+    )
+    render_llm_status(view, rich_enabled=_use_rich(ctx) and not plain)
+
+
+@llm_app.command("set")
+def llm_set(
+    provider: Annotated[
+        str | None,
+        typer.Option(
+            "--provider",
+            help=(
+                "Built-in provider preset (nvidia, openrouter, openai, "
+                "groq, deepseek, gemini, ollama, custom)."
+            ),
+        ),
+    ] = None,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="OpenAI-compatible API base URL."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Model identifier."),
+    ] = None,
+    api_key: Annotated[
+        str | None,
+        typer.Option(
+            "--api-key",
+            help="API key value (prefer --api-key-stdin or interactive prompt).",
+        ),
+    ] = None,
+    api_key_stdin: Annotated[
+        bool,
+        typer.Option("--api-key-stdin", help="Read API key securely from stdin."),
+    ] = False,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
+    test: Annotated[
+        bool,
+        typer.Option("--test", help="Run a live /models endpoint probe after saving."),
+    ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "-y",
+            help="Skip overwrite and provider-mismatch confirmation prompts.",
+        ),
+    ] = False,
+    plain: Annotated[
+        bool,
+        typer.Option("--plain", help="Disable Rich formatting."),
+    ] = False,
+) -> None:
+    """Save BYOK LLM settings to sibling .env with validation, masking, and breaker reset."""
+    _ = plain
+    if api_key is not None and api_key_stdin:
+        safe_echo("Specify either --api-key or --api-key-stdin, not both.", err=True)
+        raise typer.Exit(code=2)
+
+    _, env_path, guard = _resolve_llm_env_and_guard(config)
+    existing_dotenv = dotenv_values(env_path) if env_path.is_file() else {}
+    existing_url = str(
+        existing_dotenv.get("FARAMIR_LLM_BASE_URL")
+        or os.environ.get("FARAMIR_LLM_BASE_URL")
+        or ""
+    ).strip()
+    existing_model = str(
+        existing_dotenv.get("FARAMIR_LLM_MODEL")
+        or os.environ.get("FARAMIR_LLM_MODEL")
+        or ""
+    ).strip()
+    existing_key = str(existing_dotenv.get("FARAMIR_LLM_API_KEY") or "").strip() or None
+
+    chosen_preset = None
+    if provider is not None:
+        chosen_preset = get_provider_preset(provider.strip().lower())
+        if chosen_preset is None:
+            valid = ", ".join(p.key for p in LLM_PROVIDER_PRESETS)
+            safe_echo(f"Unknown --provider {provider!r}. Valid presets: {valid}.", err=True)
+            raise typer.Exit(code=2)
+
+    effective_url = (
+        base_url.strip()
+        if base_url is not None
+        else (
+            chosen_preset.base_url
+            if (chosen_preset is not None and chosen_preset.base_url)
+            else existing_url
+        )
+    )
+    effective_model = (
+        model.strip()
+        if model is not None
+        else (
+            chosen_preset.default_model
+            if (chosen_preset is not None and chosen_preset.default_model)
+            else existing_model
+        )
+    )
+    if not effective_url:
+        safe_echo(
+            "Base URL is required. Pass --provider or --base-url.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if not effective_model:
+        safe_echo(
+            "Model is required. Pass --model or choose a --provider preset.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    new_key: str | None = None
+    key_supplied = False
+    if api_key_stdin:
+        new_key = sys.stdin.read().strip() or None
+        key_supplied = True
+    elif api_key is not None:
+        new_key = api_key.strip() or None
+        key_supplied = True
+    elif (
+        not yes
+        and sys.stdin.isatty()
+        and (chosen_preset is None or chosen_preset.requires_api_key)
+    ):
+        prompt_label = (
+            f"API Key (leave blank to keep {mask_api_key(existing_key)})"
+            if existing_key
+            else "API Key (leave blank for local no-key endpoint)"
+        )
+        entered = typer.prompt(
+            prompt_label,
+            default="",
+            show_default=False,
+            hide_input=True,
+        )
+        if entered.strip():
+            new_key = entered.strip()
+            key_supplied = True
+
+    keep_existing_key = bool(existing_key and not key_supplied)
+    effective_key = new_key if key_supplied else existing_key
+    mismatch = (
+        detect_key_provider_mismatch(effective_key, effective_url)
+        if effective_key
+        else None
+    )
+
+    confirm_reasons: list[str] = []
+    if existing_key and key_supplied and new_key != existing_key:
+        confirm_reasons.append(
+            f"Existing key ({mask_api_key(existing_key)}) will be overwritten"
+        )
+    if mismatch:
+        safe_echo(f"Warning: {mismatch}", err=True)
+        confirm_reasons.append("API key prefix conflicts with provider host")
+
+    if confirm_reasons and not yes:
+        summary_prompt = "; ".join(confirm_reasons) + ". Continue?"
+        try:
+            confirmed = typer.confirm(summary_prompt, default=False)
+        except typer.Abort:
+            confirmed = False
+        if not confirmed:
+            safe_echo("Cancelled; .env was not modified.")
+            raise typer.Exit(code=1)
+
+    try:
+        save_llm_env_settings(
+            env_path=env_path,
+            base_url=effective_url,
+            model=effective_model,
+            api_key=new_key,
+            keep_existing_key=keep_existing_key,
+        )
+    except ValueError as exc:
+        safe_echo(f"Invalid LLM settings: {_sanitize_error(exc)}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    os.environ["FARAMIR_LLM_BASE_URL"] = effective_url
+    os.environ["FARAMIR_LLM_MODEL"] = effective_model
+    if effective_key:
+        os.environ["FARAMIR_LLM_API_KEY"] = effective_key
+    else:
+        os.environ.pop("FARAMIR_LLM_API_KEY", None)
+
+    safe_echo(
+        f"Saved LLM settings to {env_path} "
+        f"(base_url={effective_url}, model={effective_model}, key={mask_api_key(effective_key)})."
+    )
+    shadowed = detect_llm_env_shadowing(env_path)
+    if shadowed:
+        safe_echo(
+            "Warning: OS environment shadows .env for: " + ", ".join(shadowed),
+            err=True,
+        )
+
+    if test:
+        probe = probe_llm_endpoint(effective_url, effective_model, effective_key, guard=guard)
+        secrets = (effective_key,) if effective_key else ()
+        safe_msg = scrub_secrets(probe.message, secrets)
+        if probe.ok and probe.model_found is not False:
+            safe_echo(f"Probe PASS: {safe_msg}")
+            if probe.warning:
+                safe_echo(f"Warning: {scrub_secrets(probe.warning, secrets)}", err=True)
+        else:
+            cat_label = probe.category.value.upper() if probe.category else "FAILED"
+            safe_echo(f"Probe FAIL [{cat_label}]: {safe_msg}", err=True)
+            raise typer.Exit(code=1)
+
+
+@llm_app.command("test")
+def llm_test(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
+    completion: Annotated[
+        bool,
+        typer.Option("--completion", help="Also send a 1-token chat completion probe."),
+    ] = False,
+    plain: Annotated[
+        bool,
+        typer.Option("--plain", help="Disable Rich formatting."),
+    ] = False,
+) -> None:
+    """Probe the configured BYOK LLM endpoint, rate-limit headers, and OpenRouter credits."""
+    _ = plain
+    _, _, guard = _resolve_llm_env_and_guard(config)
+    base_url = os.environ.get("FARAMIR_LLM_BASE_URL", "").strip()
+    model = os.environ.get("FARAMIR_LLM_MODEL", "").strip()
+    api_key = os.environ.get("FARAMIR_LLM_API_KEY", "").strip() or None
+    secrets = (api_key,) if api_key else ()
+
+    if not base_url or not model:
+        safe_echo(
+            "BYOK LLM is not configured (set FARAMIR_LLM_BASE_URL and FARAMIR_LLM_MODEL "
+            "or run 'faramir llm set').",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    probe = probe_llm_endpoint(base_url, model, api_key, guard=guard)
+    safe_msg = scrub_secrets(probe.message, secrets)
+    if not probe.ok or probe.model_found is False:
+        cat_label = probe.category.value.upper() if probe.category else "FAILED"
+        safe_echo(f"FAIL [{cat_label}]: {safe_msg}", err=True)
+        raise typer.Exit(code=1)
+
+    safe_echo(f"PASS: {safe_msg} (key={mask_api_key(api_key)})")
+    if probe.warning:
+        safe_echo(f"Warning: {scrub_secrets(probe.warning, secrets)}", err=True)
+
+    if completion:
+        comp = probe_llm_completion(base_url, model, api_key)
+        safe_comp_msg = scrub_secrets(comp.message, secrets)
+        if not comp.ok:
+            cat_label = comp.category.value.upper() if comp.category else "FAILED"
+            safe_echo(f"FAIL [{cat_label}]: {safe_comp_msg}", err=True)
+            raise typer.Exit(code=1)
+        safe_echo(f"PASS: {safe_comp_msg}")
+
+
+@llm_app.command("clear")
+def llm_clear(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", help=_CONFIG_OPTION_HELP),
+    ] = None,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Skip confirmation prompt."),
+    ] = False,
+    plain: Annotated[
+        bool,
+        typer.Option("--plain", help="Disable Rich formatting."),
+    ] = False,
+) -> None:
+    """Remove saved BYOK LLM keys from sibling .env and reset circuit breaker."""
+    _ = plain
+    _, env_path, _ = _resolve_llm_env_and_guard(config)
+    existing_dotenv = dotenv_values(env_path) if env_path.is_file() else {}
+    existing_key = str(existing_dotenv.get("FARAMIR_LLM_API_KEY") or "").strip() or None
+    has_saved = any(
+        str(existing_dotenv.get(k) or "").strip()
+        for k in ("FARAMIR_LLM_BASE_URL", "FARAMIR_LLM_MODEL", "FARAMIR_LLM_API_KEY")
+    )
+
+    if has_saved and not yes:
+        masked = mask_api_key(existing_key)
+        try:
+            confirmed = typer.confirm(
+                f"Clear saved LLM settings (key={masked}) from {env_path}?",
+                default=False,
+            )
+        except typer.Abort:
+            confirmed = False
+        if not confirmed:
+            safe_echo("Cancelled; .env was not modified.")
+            raise typer.Exit(code=1)
+
+    save_llm_env_settings(env_path=env_path, clear=True)
+    for key in (
+        "FARAMIR_LLM_BASE_URL",
+        "FARAMIR_LLM_MODEL",
+        "FARAMIR_LLM_API_KEY",
+        "FARAMIR_LLM_MAX_TOKENS",
+        "FARAMIR_LLM_DISABLE_THINKING",
+    ):
+        os.environ.pop(key, None)
+
+    safe_echo(f"Cleared BYOK LLM settings from {env_path} and reset LLM circuit breaker.")
+    os_overrides = detect_active_os_llm_overrides()
+    if os_overrides:
+        safe_echo(
+            "Warning: OS environment still shadows .env for: "
+            + ", ".join(os_overrides)
+            + " (unset in your shell to fully disable).",
+            err=True,
+        )
 
 
 if __name__ == "__main__":

@@ -21,15 +21,26 @@ from faramir import __version__
 from faramir.connectors.registry import ConnectorRegistry, build_default_registry
 from faramir.domain.enums import ConnectorType
 from faramir.domain.exceptions import SelectorConfigError
-from faramir.domain.llm_catalog import ModelTier, classify_llm_model
+from faramir.domain.llm_catalog import (
+    ModelTier,
+    classify_llm_model,
+    detect_key_provider_mismatch,
+    mask_api_key,
+    scrub_secrets,
+)
 from faramir.infrastructure.config import (
     AppConfig,
+    detect_llm_env_shadowing,
     load_app_config,
     load_dotenv_if_present,
     load_selector_config,
     resolve_config_path,
 )
 from faramir.infrastructure.db.sqlite.database import parse_sqlite_url
+from faramir.infrastructure.llm.llm_guard import (
+    LlmBudgetAndCircuitGuard,
+    llm_usage_path_for_workspace,
+)
 from faramir.infrastructure.llm.openai_repairer import (
     probe_llm_completion,
     probe_llm_endpoint,
@@ -114,8 +125,8 @@ def redact_database_url(url: str) -> str:
 def _sanitize_text(text: str, secret: str | None = None) -> str:
     cleaned = _SECRET_URL_RE.sub(r"\1***@", text.strip())
     cleaned = _BEARER_RE.sub(r"\1***", cleaned)
-    if secret:
-        cleaned = cleaned.replace(secret, "[redacted]")
+    secrets = (secret,) if secret else ()
+    cleaned = scrub_secrets(cleaned, secrets)
     return cleaned
 
 
@@ -587,23 +598,58 @@ def _safe_host_label(base_url: str) -> str:
 def _check_llm_byok(
     active_env: Mapping[str, str],
     *,
+    resolved_config: Path,
     offline: bool,
     probe_completion: bool,
+    inherited_os_env: Mapping[str, str] | None = None,
 ) -> DoctorCheck:
     base_url = active_env.get("FARAMIR_LLM_BASE_URL", "").strip()
     model = active_env.get("FARAMIR_LLM_MODEL", "").strip()
     api_key = active_env.get("FARAMIR_LLM_API_KEY", "").strip() or None
     has_key = api_key is not None
+    env_path = resolved_config.resolve().parent / ".env"
+    shadowed = detect_llm_env_shadowing(env_path, inherited_os_env=inherited_os_env)
+    usage_path = llm_usage_path_for_workspace(config_path=resolved_config)
+    guard_snap = LlmBudgetAndCircuitGuard(usage_path, environ=active_env).snapshot()
+
+    notes: list[str] = []
+    remediations: list[str] = []
+    if shadowed:
+        notes.append(f"OS env shadows .env for {', '.join(shadowed)}")
+        remediations.append(
+            f"Unset {', '.join(shadowed)} in your shell or rely on OS env intentionally."
+        )
+    if guard_snap.breaker_tripped:
+        cat = guard_snap.breaker_category.value if guard_snap.breaker_category else "open"
+        notes.append(f"circuit breaker OPEN ({cat}: {guard_snap.breaker_reason})")
+        remediations.append("Rotate or test key with 'faramir llm set' / 'faramir llm test'.")
+    elif guard_snap.last_warning:
+        notes.append(f"guard warning: {guard_snap.last_warning}")
 
     if not base_url or not model:
+        if notes:
+            return DoctorCheck(
+                name="llm_byok",
+                status="warn",
+                summary=f"BYOK LLM not fully configured; {'; '.join(notes)}.",
+                remediation=" ".join(remediations) if remediations else None,
+            )
         return DoctorCheck(
             name="llm_byok",
             status="skip",
             summary=(
                 "BYOK LLM not configured (optional for Tier-1 feeds); "
-                "press 'k' in 'faramir ui' to configure."
+                "run 'faramir llm set' or press 'k' in 'faramir ui' to configure."
             ),
         )
+
+    if api_key:
+        mismatch = detect_key_provider_mismatch(api_key, base_url)
+        if mismatch:
+            notes.append(mismatch)
+            remediations.append(
+                "Verify API key matches the configured provider ('faramir llm set')."
+            )
 
     host_label = _safe_host_label(base_url)
     rec = classify_llm_model(model)
@@ -612,19 +658,25 @@ def _check_llm_byok(
         if rec.reason
         else f"tier={rec.tier.value}"
     )
-    advisory_remediation = (
-        rec.reason if rec.tier in {ModelTier.CAUTION, ModelTier.AVOID} and rec.reason else None
-    )
+    if rec.tier in {ModelTier.CAUTION, ModelTier.AVOID} and rec.reason:
+        remediations.append(rec.reason)
+
+    notes_suffix = f"; {'; '.join(notes)}" if notes else ""
+    combined_remediation = " ".join(remediations) if remediations else None
+    key_label = mask_api_key(api_key) if has_key else "no"
+    has_mismatch = bool(api_key and detect_key_provider_mismatch(api_key, base_url))
+    has_warning_condition = bool(shadowed or guard_snap.breaker_tripped or has_mismatch)
+
     if offline:
         return DoctorCheck(
             name="llm_byok",
-            status="skip",
+            status="warn" if has_warning_condition else "skip",
             summary=(
                 f"Configured ({host_label}, model={model}, "
-                f"api_key={'yes' if has_key else 'no'}, {tier_note}); "
+                f"api_key={key_label}, {tier_note}){notes_suffix}; "
                 "skipped live probe (--offline)."
             ),
-            remediation=advisory_remediation,
+            remediation=combined_remediation,
         )
 
     probe = probe_llm_endpoint(base_url, model, api_key, timeout_seconds=8.0)
@@ -632,12 +684,16 @@ def _check_llm_byok(
         return DoctorCheck(
             name="llm_byok",
             status="fail",
-            summary=f"{_sanitize_text(probe.message, api_key)} [{tier_note}]",
+            summary=f"{_sanitize_text(probe.message, api_key)} [{tier_note}]{notes_suffix}",
             remediation=(
                 "Verify FARAMIR_LLM_BASE_URL, FARAMIR_LLM_MODEL, and FARAMIR_LLM_API_KEY "
-                "(or press 'k' in 'faramir ui')."
+                "(run 'faramir llm set' or press 'k' in 'faramir ui')."
             ),
         )
+
+    if probe.warning:
+        notes.append(probe.warning)
+        notes_suffix = f"; {'; '.join(notes)}"
 
     if not probe_completion:
         detail = (
@@ -647,30 +703,30 @@ def _check_llm_byok(
         )
         return DoctorCheck(
             name="llm_byok",
-            status="pass",
+            status="warn" if (has_warning_condition or probe.warning) else "pass",
             summary=(
-                f"Reachable ({host_label}, {detail}, {tier_note}). "
+                f"Reachable ({host_label}, {detail}, {tier_note}){notes_suffix}. "
                 "Use --probe-completion to test live inference."
             ),
-            remediation=advisory_remediation,
+            remediation=combined_remediation,
         )
 
     completion = probe_llm_completion(base_url, model, api_key, timeout_seconds=15.0)
     if completion.ok:
         return DoctorCheck(
             name="llm_byok",
-            status="pass",
+            status="warn" if (has_warning_condition or probe.warning) else "pass",
             summary=(
                 f"Reachable and live completion succeeded "
-                f"({host_label}, model={model}, {tier_note})."
+                f"({host_label}, model={model}, {tier_note}){notes_suffix}."
             ),
-            remediation=advisory_remediation,
+            remediation=combined_remediation,
         )
     return DoctorCheck(
         name="llm_byok",
         status="fail",
-        summary=f"{_sanitize_text(completion.message, api_key)} [{tier_note}]",
-        remediation="Retry shortly or switch models ('k' in 'faramir ui').",
+        summary=f"{_sanitize_text(completion.message, api_key)} [{tier_note}]{notes_suffix}",
+        remediation="Retry shortly or switch models ('faramir llm set' or 'k' in 'faramir ui').",
     )
 
 
@@ -703,8 +759,10 @@ def run_doctor(
         _check_alerts_apprise(app_config),
         _check_llm_byok(
             active_env,
+            resolved_config=resolved_config,
             offline=offline,
             probe_completion=probe_completion,
+            inherited_os_env=environ,
         ),
     )
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
