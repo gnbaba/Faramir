@@ -156,9 +156,46 @@ def _decompress_gzip_capped(
     return bytes(out)
 
 
-def _read_capped_body(url: str, resp: Any, max_bytes: int) -> str:
+def _check_stream_limits(
+    url: str,
+    status_code: int,
+    *,
+    deadline: float | None,
+    total_timeout_seconds: float | None,
+    cancel_token: CancellationToken | None,
+) -> None:
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
+    if deadline is not None and time.monotonic() > deadline:
+        limit_label = (
+            f"{total_timeout_seconds:.1f}s" if total_timeout_seconds is not None else "deadline"
+        )
+        raise d.FetchError(
+            url,
+            f"Request exceeded total wall-clock deadline ({limit_label})",
+            status_code=status_code,
+            retryable=False,
+        )
+
+
+def _read_capped_body(
+    url: str,
+    resp: Any,
+    max_bytes: int,
+    *,
+    deadline: float | None = None,
+    total_timeout_seconds: float | None = None,
+    cancel_token: CancellationToken | None = None,
+) -> str:
     msg = "Response exceeds max_response_bytes"
     status_code = int(resp.status_code)
+    _check_stream_limits(
+        url,
+        status_code,
+        deadline=deadline,
+        total_timeout_seconds=total_timeout_seconds,
+        cancel_token=cancel_token,
+    )
     resp_headers = getattr(resp, "headers", None)
     raw_len = _headers_get(resp_headers, "content-length")
     len_text = raw_len.strip() if raw_len is not None else ""
@@ -168,11 +205,15 @@ def _read_capped_body(url: str, resp: Any, max_bytes: int) -> str:
     iter_content = getattr(resp, "iter_content", None)
     if callable(iter_content):
         buf = bytearray()
-        try:
-            chunks = iter_content(chunk_size=65_536)
-        except TypeError:
-            chunks = iter_content()
+        chunks = iter_content()
         for chunk in chunks:
+            _check_stream_limits(
+                url,
+                status_code,
+                deadline=deadline,
+                total_timeout_seconds=total_timeout_seconds,
+                cancel_token=cancel_token,
+            )
             if not chunk:
                 continue
             chunk_bytes = (
@@ -238,6 +279,7 @@ class CurlCffiHttpFetcher:
         impersonate: str = "chrome",
         proxy_url: str | None = None,
         timeout: float = 30.0,
+        total_timeout_seconds: float | None = None,
         max_retries: int = 3,
         max_redirects: int = 5,
         base_backoff_seconds: float = 1.0,
@@ -258,6 +300,12 @@ class CurlCffiHttpFetcher:
         self._impersonate = impersonate
         self._proxy_url = d.validate_proxy_url(proxy_url)
         self._timeout = timeout
+        if total_timeout_seconds is not None:
+            if not math.isfinite(total_timeout_seconds) or total_timeout_seconds <= 0.0:
+                raise ValueError("total_timeout_seconds must be a finite number > 0")
+            self._total_timeout_seconds = float(total_timeout_seconds)
+        else:
+            self._total_timeout_seconds = max(timeout * 2.0, timeout + 2.0)
         self._max_retries = max_retries
         self._max_redirects = max_redirects
         self._base_backoff = base_backoff_seconds
@@ -392,13 +440,16 @@ class CurlCffiHttpFetcher:
 
         initial_origin = _origin(url)
         current_url = url
+        deadline: float | None = None
 
         for redirects_followed in range(self._max_redirects + 1):
             self._enforce_compliance(current_url)
+            if deadline is None:
+                deadline = time.monotonic() + self._total_timeout_seconds
             hop_headers = self._build_hop_headers(
                 base_headers, current_url, url, initial_origin
             )
-            outcome = self._request_with_retries(current_url, hop_headers)
+            outcome = self._request_with_retries(current_url, hop_headers, deadline=deadline)
             if isinstance(outcome, d.RawDocument):
                 return outcome
             current_url = self._resolve_redirect(current_url, outcome, redirects_followed)
@@ -463,59 +514,108 @@ class CurlCffiHttpFetcher:
         return next_url
 
     def _request_with_retries(
-        self, url: str, headers: dict[str, str]
+        self,
+        url: str,
+        headers: dict[str, str],
+        *,
+        deadline: float,
     ) -> d.RawDocument | _Redirect:
-        request_kwargs: dict[str, Any] = {
-            "headers": headers,
-            "allow_redirects": False,
-            "timeout": self._timeout,
-            "impersonate": self._impersonate,
-            "stream": True,
-        }
-        if self._proxy_url is not None:
-            request_kwargs["proxies"] = {
-                "http": self._proxy_url,
-                "https": self._proxy_url,
-            }
-
         for attempt in range(self._max_retries + 1):
             self._check_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise d.FetchError(
+                    url,
+                    f"Request exceeded total wall-clock deadline "
+                    f"({self._total_timeout_seconds:.1f}s)",
+                    retryable=False,
+                )
+            hop_timeout = max(0.5, min(self._timeout, remaining))
+            request_kwargs: dict[str, Any] = {
+                "headers": headers,
+                "allow_redirects": False,
+                "timeout": hop_timeout,
+                "impersonate": self._impersonate,
+                "stream": True,
+            }
+            if self._proxy_url is not None:
+                request_kwargs["proxies"] = {
+                    "http": self._proxy_url,
+                    "https": self._proxy_url,
+                }
+
+            resp: Any = None
             try:
                 resp = self._session.get(url, **request_kwargs)
+                outcome = self._handle_response(url, resp, attempt, deadline=deadline)
             except d.FaramirError:
                 raise
             except Exception as exc:
                 if self._is_cancelled():
                     raise JobCancelledError("HTTP request cancelled") from exc
-                if attempt >= self._max_retries:
+                if time.monotonic() >= deadline:
                     raise d.FetchError(
                         url,
-                        _redact_error_text(str(exc), self._proxy_url),
-                        retryable=True,
+                        f"Request exceeded total wall-clock deadline "
+                        f"({self._total_timeout_seconds:.1f}s)",
+                        retryable=False,
                     ) from exc
-                self._sleep_cancellable(self._compute_backoff(attempt, None))
+                err_text = _redact_error_text(str(exc), self._proxy_url)
+                err_lower = err_text.lower()
+                if (
+                    "gzip" in err_lower
+                    or "inflate" in err_lower
+                    or "content encoding" in err_lower
+                ):
+                    raise d.FetchError(
+                        url,
+                        f"Malformed compressed response: {err_text}",
+                        retryable=False,
+                    ) from exc
+                if attempt >= self._max_retries:
+                    raise d.FetchError(url, err_text, retryable=True) from exc
+                delay = self._compute_backoff(attempt, None)
+                if self._sleep is time.sleep and time.monotonic() + delay >= deadline:
+                    raise d.FetchError(
+                        url,
+                        f"Request exceeded total wall-clock deadline "
+                        f"({self._total_timeout_seconds:.1f}s)",
+                        retryable=False,
+                    ) from exc
+                self._sleep_cancellable(delay)
                 continue
-
-            try:
-                outcome = self._handle_response(url, resp, attempt)
             finally:
-                close_resp = getattr(resp, "close", None)
-                if callable(close_resp):
-                    with contextlib.suppress(Exception):
-                        close_resp()
+                if resp is not None:
+                    close_resp = getattr(resp, "close", None)
+                    if callable(close_resp):
+                        with contextlib.suppress(Exception):
+                            close_resp()
+
             if isinstance(outcome, float):
+                if self._sleep is time.sleep and time.monotonic() + outcome >= deadline:
+                    raise d.FetchError(
+                        url,
+                        f"Request exceeded total wall-clock deadline "
+                        f"({self._total_timeout_seconds:.1f}s)",
+                        retryable=False,
+                    )
                 self._sleep_cancellable(outcome)
                 continue
             return outcome
         raise AssertionError("Unreachable retry loop exit")
 
     def _handle_response(
-        self, url: str, resp: Any, attempt: int
+        self,
+        url: str,
+        resp: Any,
+        attempt: int,
+        *,
+        deadline: float,
     ) -> d.RawDocument | _Redirect | float:
         status = int(resp.status_code)
         resp_headers = getattr(resp, "headers", None)
         if 200 <= status < 300:
-            return self._read_success_response(url, resp)
+            return self._read_success_response(url, resp, deadline=deadline)
         if status in _REDIRECT_STATUSES:
             return _Redirect(status, _headers_get(resp_headers, "location"))
         if status == 304:
@@ -543,8 +643,21 @@ class CurlCffiHttpFetcher:
             block_reason=_FETCH_BLOCK_REASON.get(status),
         )
 
-    def _read_success_response(self, url: str, resp: Any) -> d.RawDocument:
-        body = _read_capped_body(url, resp, self._max_response_bytes)
+    def _read_success_response(
+        self,
+        url: str,
+        resp: Any,
+        *,
+        deadline: float,
+    ) -> d.RawDocument:
+        body = _read_capped_body(
+            url,
+            resp,
+            self._max_response_bytes,
+            deadline=deadline,
+            total_timeout_seconds=self._total_timeout_seconds,
+            cancel_token=self._cancel_token,
+        )
         now = self._clock()
         resp_headers = getattr(resp, "headers", None)
         etag = _headers_get(resp_headers, "etag")

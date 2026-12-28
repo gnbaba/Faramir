@@ -10,6 +10,7 @@ import zlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -128,26 +129,289 @@ def _decompress_gzip_capped(
     return bytes(out)
 
 
-def _read_capped_body(url: str, resp: httpx.Response, max_bytes: int) -> str:
+_WIRE_CHUNK_SIZE = 16_384
+_DECOMPRESS_SLICE_SIZE = 65_536
+_GZIP_CODECS = frozenset({"gzip", "x-gzip"})
+_SUPPORTED_STREAM_CODECS = frozenset({"gzip", "x-gzip", "deflate"})
+
+
+def _parse_content_encodings(headers: httpx.Headers) -> list[str]:
+    raw_values = headers.get_list("content-encoding")
+    encodings: list[str] = []
+    for raw in raw_values:
+        for token in raw.split(","):
+            cleaned = token.strip().lower()
+            if cleaned and cleaned != "identity":
+                encodings.append(cleaned)
+    return encodings
+
+
+def _check_stream_limits(
+    url: str,
+    status_code: int,
+    *,
+    deadline: float | None,
+    total_timeout_seconds: float | None,
+    cancel_token: CancellationToken | None,
+) -> None:
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
+    if deadline is not None and time.monotonic() > deadline:
+        limit_label = (
+            f"{total_timeout_seconds:.1f}s" if total_timeout_seconds is not None else "deadline"
+        )
+        raise d.FetchError(
+            url,
+            f"Request exceeded total wall-clock deadline ({limit_label})",
+            status_code=status_code,
+            retryable=False,
+        )
+
+
+def _iter_raw_wire_chunks(resp: httpx.Response) -> Any:
+    if getattr(resp, "is_stream_consumed", False):
+        cached = getattr(resp, "_content", None)
+        if isinstance(cached, (bytes, bytearray)):
+            raw = bytes(cached)
+            return (
+                raw[offset : offset + _WIRE_CHUNK_SIZE]
+                for offset in range(0, len(raw), _WIRE_CHUNK_SIZE)
+            )
+    return resp.iter_raw()
+
+
+def _decompress_raw_stream_capped(
+    url: str,
+    resp: httpx.Response,
+    max_bytes: int,
+    *,
+    codec: str,
+    deadline: float | None,
+    total_timeout_seconds: float | None,
+    cancel_token: CancellationToken | None,
+) -> bytes:
     msg = "Response exceeds max_response_bytes"
+    status_code = resp.status_code
+    buf = bytearray()
+    saw_wire_bytes = False
+    is_gzip = codec in _GZIP_CODECS
+    decompressor: Any = zlib.decompressobj(16 + zlib.MAX_WBITS) if is_gzip else None
+
+    try:
+        for wire_chunk in _iter_raw_wire_chunks(resp):
+            _check_stream_limits(
+                url,
+                status_code,
+                deadline=deadline,
+                total_timeout_seconds=total_timeout_seconds,
+                cancel_token=cancel_token,
+            )
+            if not wire_chunk:
+                continue
+            saw_wire_bytes = True
+            pending = bytes(wire_chunk)
+
+            if decompressor is None:
+                # RFC 1950 zlib-wrapped deflate first; fall back to raw RFC 1951 deflate.
+                first_remaining = max_bytes - len(buf)
+                first_step = min(_DECOMPRESS_SLICE_SIZE, first_remaining + 1)
+                candidate = zlib.decompressobj(zlib.MAX_WBITS)
+                try:
+                    out = candidate.decompress(pending, first_step)
+                except zlib.error:
+                    candidate = zlib.decompressobj(-zlib.MAX_WBITS)
+                    out = candidate.decompress(pending, first_step)
+                decompressor = candidate
+                if out:
+                    buf.extend(out)
+                if len(buf) > max_bytes:
+                    raise d.FetchError(url, msg, status_code=status_code, retryable=False)
+                pending = decompressor.unconsumed_tail
+                if len(buf) == max_bytes and pending:
+                    raise d.FetchError(url, msg, status_code=status_code, retryable=False)
+
+            while pending:
+                _check_stream_limits(
+                    url,
+                    status_code,
+                    deadline=deadline,
+                    total_timeout_seconds=total_timeout_seconds,
+                    cancel_token=cancel_token,
+                )
+                remaining = max_bytes - len(buf)
+                step = min(_DECOMPRESS_SLICE_SIZE, remaining + 1)
+                out = decompressor.decompress(pending, step)
+                if out:
+                    buf.extend(out)
+                if len(buf) > max_bytes:
+                    raise d.FetchError(url, msg, status_code=status_code, retryable=False)
+                pending = decompressor.unconsumed_tail
+                if len(buf) == max_bytes and pending:
+                    raise d.FetchError(url, msg, status_code=status_code, retryable=False)
+                if is_gzip and decompressor.eof and decompressor.unused_data and not pending:
+                    pending = decompressor.unused_data
+                    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    continue
+                if not out and not pending:
+                    break
+
+        if not saw_wire_bytes:
+            return b""
+
+        assert decompressor is not None
+        while True:
+            _check_stream_limits(
+                url,
+                status_code,
+                deadline=deadline,
+                total_timeout_seconds=total_timeout_seconds,
+                cancel_token=cancel_token,
+            )
+            remaining = max_bytes - len(buf)
+            step = min(_DECOMPRESS_SLICE_SIZE, remaining + 1)
+            flushed = decompressor.flush(step)
+            if flushed:
+                buf.extend(flushed)
+            if len(buf) > max_bytes:
+                raise d.FetchError(url, msg, status_code=status_code, retryable=False)
+            if not flushed:
+                break
+
+        if is_gzip and not decompressor.eof:
+            raise d.FetchError(
+                url,
+                "Malformed compressed response: truncated gzip stream",
+                status_code=status_code,
+                retryable=False,
+            )
+    except zlib.error as exc:
+        raise d.FetchError(
+            url,
+            f"Malformed compressed response: {exc}",
+            status_code=status_code,
+            retryable=False,
+        ) from exc
+
+    return bytes(buf)
+
+
+def _read_capped_body(
+    url: str,
+    resp: httpx.Response,
+    max_bytes: int,
+    *,
+    deadline: float | None = None,
+    total_timeout_seconds: float | None = None,
+    cancel_token: CancellationToken | None = None,
+) -> str:
+    msg = "Response exceeds max_response_bytes"
+    status_code = resp.status_code
+    _check_stream_limits(
+        url,
+        status_code,
+        deadline=deadline,
+        total_timeout_seconds=total_timeout_seconds,
+        cancel_token=cancel_token,
+    )
     raw_len = resp.headers.get("content-length")
     len_text = raw_len.strip() if raw_len is not None else ""
     if len_text.isascii() and len_text.isdigit() and int(len_text) > max_bytes:
-        raise d.FetchError(url, msg, status_code=resp.status_code, retryable=False)
-    buf = bytearray()
-    for chunk in resp.iter_bytes():
-        buf.extend(chunk)
-        if len(buf) > max_bytes:
-            raise d.FetchError(url, msg, status_code=resp.status_code, retryable=False)
-    raw_bytes = bytes(buf)
-    content_type = resp.headers.get("content-type", "")
-    if _is_gzip_payload(url, content_type, raw_bytes):
-        decompressed = _decompress_gzip_capped(url, raw_bytes, max_bytes, resp.status_code)
-        return decompressed.decode("utf-8", errors="replace")
+        raise d.FetchError(url, msg, status_code=status_code, retryable=False)
+
+    encodings = _parse_content_encodings(resp.headers)
+    has_iter_raw = callable(getattr(resp, "iter_raw", None))
+
+    if encodings and has_iter_raw:
+        if len(encodings) > 1:
+            raise d.FetchError(
+                url,
+                f"Malformed compressed response: unsupported stacked Content-Encoding "
+                f"({', '.join(encodings)})",
+                status_code=status_code,
+                retryable=False,
+            )
+        codec = encodings[0]
+        if codec in _SUPPORTED_STREAM_CODECS:
+            raw_bytes = _decompress_raw_stream_capped(
+                url,
+                resp,
+                max_bytes,
+                codec=codec,
+                deadline=deadline,
+                total_timeout_seconds=total_timeout_seconds,
+                cancel_token=cancel_token,
+            )
+        else:
+            buf = bytearray()
+            try:
+                for chunk in resp.iter_bytes():
+                    _check_stream_limits(
+                        url,
+                        status_code,
+                        deadline=deadline,
+                        total_timeout_seconds=total_timeout_seconds,
+                        cancel_token=cancel_token,
+                    )
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise d.FetchError(url, msg, status_code=status_code, retryable=False)
+            except (httpx.DecodingError, zlib.error) as exc:
+                raise d.FetchError(
+                    url,
+                    f"Malformed compressed response: {exc}",
+                    status_code=status_code,
+                    retryable=False,
+                ) from exc
+            raw_bytes = bytes(buf)
+    else:
+        buf = bytearray()
+        try:
+            for chunk in resp.iter_bytes():
+                _check_stream_limits(
+                    url,
+                    status_code,
+                    deadline=deadline,
+                    total_timeout_seconds=total_timeout_seconds,
+                    cancel_token=cancel_token,
+                )
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise d.FetchError(url, msg, status_code=status_code, retryable=False)
+        except (httpx.DecodingError, zlib.error) as exc:
+            raise d.FetchError(
+                url,
+                f"Malformed compressed response: {exc}",
+                status_code=status_code,
+                retryable=False,
+            ) from exc
+        raw_bytes = bytes(buf)
+        content_type = resp.headers.get("content-type", "")
+        if not encodings and _is_gzip_payload(url, content_type, raw_bytes):
+            raw_bytes = _decompress_gzip_capped(url, raw_bytes, max_bytes, status_code)
+
     try:
         return raw_bytes.decode(resp.encoding or "utf-8", errors="replace")
     except LookupError:
         return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _derive_total_timeout_seconds(client: httpx.Client, explicit: float | None) -> float:
+    if explicit is not None:
+        if not math.isfinite(explicit) or explicit <= 0.0:
+            raise ValueError("total_timeout_seconds must be a finite number > 0")
+        return float(explicit)
+    client_timeout = getattr(client, "timeout", None)
+    candidates = [
+        float(val)
+        for val in (
+            getattr(client_timeout, "read", None),
+            getattr(client_timeout, "connect", None),
+            getattr(client_timeout, "pool", None),
+        )
+        if isinstance(val, (int, float)) and math.isfinite(val) and val > 0.0
+    ]
+    base = max(candidates) if candidates else 30.0
+    return max(base * 2.0, base + 2.0)
 
 
 def _raise_err(exc: Exception) -> d.RawDocument:
@@ -169,6 +433,7 @@ class CompliantHttpFetcher:
         url_validator: Callable[[str], str] | None = None,
         proxy_url: str | None = None,
         fast_fail_waf_statuses: frozenset[int] = frozenset(),
+        total_timeout_seconds: float | None = None,
     ) -> None:
         self._client, self._robots, self._rate_limiter = client, robots, rate_limiter
         self._http_cache, self._user_agent = http_cache, user_agent
@@ -184,6 +449,9 @@ class CompliantHttpFetcher:
         )
         self._proxy_url = d.validate_proxy_url(proxy_url)
         self._fast_fail_waf_statuses = frozenset(fast_fail_waf_statuses)
+        self._total_timeout_seconds = _derive_total_timeout_seconds(
+            client, total_timeout_seconds
+        )
 
     def _validate_target_url(self, url: str) -> str:
         _validate_url(url)
@@ -255,18 +523,41 @@ class CompliantHttpFetcher:
                 return
             self._sleep(min(0.05, remaining))
 
+    def _build_hop_timeout(self, remaining_seconds: float) -> httpx.Timeout:
+        clamped = max(0.5, remaining_seconds)
+        client_timeout = getattr(self._client, "timeout", None)
+
+        def _cap(attr: str) -> float:
+            raw = getattr(client_timeout, attr, None)
+            if isinstance(raw, (int, float)) and math.isfinite(raw) and raw > 0.0:
+                return max(0.5, min(float(raw), clamped))
+            return clamped
+
+        return httpx.Timeout(
+            timeout=clamped,
+            connect=_cap("connect"),
+            read=_cap("read"),
+            write=_cap("write"),
+            pool=_cap("pool"),
+        )
+
     def fetch(self, url: str, *, headers: Mapping[str, str] | None = None) -> d.RawDocument:
         """Fetch url synchronously with compliance checks, redirects, caching, and retries."""
         self._validate_target_url(url)
         base_headers = httpx.Headers(headers or {})
         if "user-agent" not in base_headers:
             base_headers["User-Agent"] = self._user_agent
+        if "accept-encoding" not in base_headers:
+            base_headers["Accept-Encoding"] = "gzip, deflate"
         effective_ua, initial_origin, current_url = base_headers["user-agent"], _origin(url), url
+        deadline: float | None = None
 
         for redirects_followed in range(self._max_redirects + 1):
             self._enforce_compliance(current_url, effective_ua)
+            if deadline is None:
+                deadline = time.monotonic() + self._total_timeout_seconds
             hop_headers = self._build_hop_headers(base_headers, current_url, url, initial_origin)
-            outcome = self._request_with_retries(current_url, hop_headers)
+            outcome = self._request_with_retries(current_url, hop_headers, deadline=deadline)
             if isinstance(outcome, d.RawDocument):
                 return outcome
             current_url = self._resolve_redirect(current_url, outcome, redirects_followed)
@@ -320,37 +611,102 @@ class CompliantHttpFetcher:
         self._validate_target_url(next_url)
         return next_url
 
-    def _request_with_retries(self, url: str, headers: httpx.Headers) -> d.RawDocument | _Redirect:
+    def _request_with_retries(
+        self,
+        url: str,
+        headers: httpx.Headers,
+        *,
+        deadline: float,
+    ) -> d.RawDocument | _Redirect:
         for attempt in range(self._max_retries + 1):
             self._check_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise d.FetchError(
+                    url,
+                    f"Request exceeded total wall-clock deadline "
+                    f"({self._total_timeout_seconds:.1f}s)",
+                    retryable=False,
+                )
+            hop_timeout = self._build_hop_timeout(remaining)
             try:
-                with self._client.stream("GET", url, headers=headers, follow_redirects=False) as r:
-                    outcome = self._handle_response(url, r, attempt)
-            except (httpx.TransportError, RuntimeError) as exc:
+                with self._client.stream(
+                    "GET",
+                    url,
+                    headers=headers,
+                    follow_redirects=False,
+                    timeout=hop_timeout,
+                ) as r:
+                    outcome = self._handle_response(url, r, attempt, deadline=deadline)
+            except d.FaramirError:
+                raise
+            except (httpx.DecodingError, zlib.error) as exc:
+                detail = _redact_error_text(str(exc), self._proxy_url)
+                raise d.FetchError(
+                    url,
+                    f"Malformed compressed response: {detail}",
+                    retryable=False,
+                ) from exc
+            except httpx.TransportError as exc:
                 if self._is_cancelled():
                     raise JobCancelledError("HTTP request cancelled") from exc
-                if isinstance(exc, RuntimeError):
-                    raise
+                if time.monotonic() >= deadline:
+                    raise d.FetchError(
+                        url,
+                        f"Request exceeded total wall-clock deadline "
+                        f"({self._total_timeout_seconds:.1f}s)",
+                        retryable=False,
+                    ) from exc
                 if attempt >= self._max_retries:
                     raise d.FetchError(
                         url,
                         _redact_error_text(str(exc), self._proxy_url),
                         retryable=True,
                     ) from exc
-                self._sleep_cancellable(self._compute_backoff(attempt, None))
+                delay = self._compute_backoff(attempt, None)
+                if self._sleep is time.sleep and time.monotonic() + delay >= deadline:
+                    raise d.FetchError(
+                        url,
+                        f"Request exceeded total wall-clock deadline "
+                        f"({self._total_timeout_seconds:.1f}s)",
+                        retryable=False,
+                    ) from exc
+                self._sleep_cancellable(delay)
                 continue
+            except httpx.HTTPError as exc:
+                raise d.FetchError(
+                    url,
+                    _redact_error_text(str(exc), self._proxy_url),
+                    retryable=False,
+                ) from exc
+            except RuntimeError as exc:
+                if self._is_cancelled():
+                    raise JobCancelledError("HTTP request cancelled") from exc
+                raise
             if isinstance(outcome, float):
+                if self._sleep is time.sleep and time.monotonic() + outcome >= deadline:
+                    raise d.FetchError(
+                        url,
+                        f"Request exceeded total wall-clock deadline "
+                        f"({self._total_timeout_seconds:.1f}s)",
+                        retryable=False,
+                    )
                 self._sleep_cancellable(outcome)
                 continue
             return outcome
         raise AssertionError("Unreachable retry loop exit")
 
     def _handle_response(
-        self, url: str, resp: httpx.Response, attempt: int
+        self,
+        url: str,
+        resp: httpx.Response,
+        attempt: int,
+        *,
+        deadline: float,
     ) -> d.RawDocument | _Redirect | float:
         status = resp.status_code
         if 200 <= status < 300:
-            return self._read_success_response(url, resp)
+            return self._read_success_response(url, resp, deadline=deadline)
         handler = _STATUS_DISPATCH.get(status)
         if handler is not None:
             return handler(self, url, resp)
@@ -368,8 +724,21 @@ class CompliantHttpFetcher:
             block_reason=_FETCH_BLOCK_REASON.get(status),
         )
 
-    def _read_success_response(self, url: str, resp: httpx.Response) -> d.RawDocument:
-        body = _read_capped_body(url, resp, self._max_response_bytes)
+    def _read_success_response(
+        self,
+        url: str,
+        resp: httpx.Response,
+        *,
+        deadline: float,
+    ) -> d.RawDocument:
+        body = _read_capped_body(
+            url,
+            resp,
+            self._max_response_bytes,
+            deadline=deadline,
+            total_timeout_seconds=self._total_timeout_seconds,
+            cancel_token=self._cancel_token,
+        )
         now = self._clock()
         etag, last_mod = resp.headers.get("etag"), resp.headers.get("last-modified")
         if self._http_cache is not None and (etag or last_mod):
