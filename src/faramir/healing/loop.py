@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -61,6 +62,29 @@ _MAX_PATTERN_LENGTH = 256
 _MAX_FEEDBACK_CHARS = 1200
 _NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*{][^)]*\)[+*?{]")
 _STRUCTURED_TOKENS = ("json", "xml", "rss", "atom")
+_TRANSIENT_BACKOFF_SCHEDULE: tuple[float, ...] = (1.0, 2.0, 4.0)
+_CANCEL_SLEEP_SLICE_SECONDS = 0.1
+
+
+def _sleep_with_cancel(
+    delay_seconds: float,
+    *,
+    cancel_token: CancellationToken | None,
+    sleep_fn: Callable[[float], None],
+) -> None:
+    """Sleep for delay_seconds in 0.1s cancel-aware slices honoring cancel_token."""
+    remaining = max(0.0, float(delay_seconds))
+    if remaining <= 0.0:
+        return
+    if cancel_token is None:
+        sleep_fn(remaining)
+        return
+    while remaining > 1e-9:
+        cancel_token.raise_if_cancelled()
+        step = min(_CANCEL_SLEEP_SLICE_SECONDS, remaining)
+        sleep_fn(step)
+        remaining -= step
+    cancel_token.raise_if_cancelled()
 
 
 @dataclass(frozen=True, slots=True)
@@ -509,6 +533,7 @@ class SelfHealingEngine:
         max_attempts: int = 3,
         clock: Callable[[], datetime] | None = None,
         memory_store: SiteMemoryStore | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         if not (1 <= max_attempts <= 3):
             raise ValueError("max_attempts must be between 1 and 3")
@@ -523,6 +548,7 @@ class SelfHealingEngine:
         self._max_attempts = max_attempts
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
         self._memory_store = memory_store
+        self._sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
 
     def heal_batch(
         self,
@@ -821,6 +847,19 @@ class SelfHealingEngine:
                 prior_feedback.append(
                     _feedback_violation(attempt, f"llm_{exc.category.value}", exc.action_hint)
                 )
+                if attempt < self._max_attempts:
+                    delay = (
+                        max(0.5, min(30.0, float(exc.retry_after_seconds)))
+                        if exc.retry_after_seconds is not None
+                        else _TRANSIENT_BACKOFF_SCHEDULE[
+                            min(attempt - 1, len(_TRANSIENT_BACKOFF_SCHEDULE) - 1)
+                        ]
+                    )
+                    _sleep_with_cancel(
+                        delay,
+                        cancel_token=cancel_token,
+                        sleep_fn=self._sleep_fn,
+                    )
                 continue
 
             if reject is not None:
