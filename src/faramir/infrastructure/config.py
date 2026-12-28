@@ -160,6 +160,8 @@ class AppConfig(BaseModel):
     cycle_digest: bool = False
     user_agent: str = "FaramirBot/0.1"
     default_rate_limit_seconds: float = Field(default=1.0, ge=0.0)
+    max_concurrency: int = Field(default=3, ge=1, le=8)
+    max_browser_concurrency: int = Field(default=1, ge=1, le=2)
     health_host: str = "127.0.0.1"
     health_port: int = Field(default=8080, ge=1, le=65535)
     tag_rules: tuple[TagRuleConfig, ...] = ()

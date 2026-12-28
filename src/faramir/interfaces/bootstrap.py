@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import functools
 import importlib.resources
 import importlib.util
+import inspect
 import json
 import logging
 import math
 import os
 import re
 import shutil
+import ssl
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -20,6 +24,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlparse, urlsplit
+from uuid import uuid4
 
 import httpx
 import yaml
@@ -45,6 +50,7 @@ from faramir.domain.enums import (
 )
 from faramir.domain.exceptions import (
     BrowserUnavailableError,
+    FaramirError,
     JobCancelledError,
     SelectorConfigError,
 )
@@ -57,7 +63,7 @@ from faramir.domain.memory import (
     normalize_domain_key,
     update_auto_heal_attempt,
 )
-from faramir.domain.models import RawDocument, ScrapeRun, SourceConfig
+from faramir.domain.models import RawDocument, ScrapeRun, SourceConfig, validate_http_url
 from faramir.domain.schemas import (
     ExtractionFieldSpec,
     ExtractionFieldType,
@@ -153,6 +159,21 @@ from faramir.ports.repositories import (
 
 logger = logging.getLogger(__name__)
 _WAF_FAST_FAIL_STATUSES: frozenset[int] = frozenset({429, 430, 503})
+
+
+@functools.lru_cache(maxsize=4)
+def _cached_ssl_context(
+    _cert_file: str | None,
+    _cert_dir: str | None,
+) -> ssl.SSLContext:
+    return httpx.create_ssl_context()
+
+
+def _default_ssl_context() -> ssl.SSLContext:
+    return _cached_ssl_context(
+        os.environ.get("SSL_CERT_FILE"),
+        os.environ.get("SSL_CERT_DIR"),
+    )
 
 
 @runtime_checkable
@@ -1561,25 +1582,38 @@ def persist_discovery_playbook(
         if spec.extra_fields:
             verified_extra_fields = tuple(sorted(spec.extra_fields.keys()))
 
-    try:
-        return FileSiteMemoryStore(memory_dir).record_facts(
-            domain,
-            requires_js=requires_js,
-            verified_preset=preview.preset.value,
-            verified_item_selector=verified_item_selector,
-            verified_detail_link_selector=verified_detail_link_selector,
-            verified_pagination_mode=verified_pagination_mode,
-            verified_extra_fields=verified_extra_fields,
-            last_verified_at=datetime.now(UTC),
-            last_status="succeeded",
-        )
-    except Exception as exc:
-        logger.warning(
-            "Failed to persist discovery playbook for %s: %s",
-            domain,
-            type(exc).__name__,
-        )
-        return None
+    store = FileSiteMemoryStore(memory_dir)
+    for attempt in range(3):
+        try:
+            return store.record_facts(
+                domain,
+                requires_js=requires_js,
+                verified_preset=preview.preset.value,
+                verified_item_selector=verified_item_selector,
+                verified_detail_link_selector=verified_detail_link_selector,
+                verified_pagination_mode=verified_pagination_mode,
+                verified_extra_fields=verified_extra_fields,
+                last_verified_at=datetime.now(UTC),
+                last_status="succeeded",
+            )
+        except PermissionError as exc:
+            if attempt < 2:
+                time.sleep(0.025 * (attempt + 1))
+                continue
+            logger.warning(
+                "Failed to persist discovery playbook for %s: %s",
+                domain,
+                type(exc).__name__,
+            )
+            return None
+        except Exception as exc:
+            logger.warning(
+                "Failed to persist discovery playbook for %s: %s",
+                domain,
+                type(exc).__name__,
+            )
+            return None
+    return None
 
 
 _MINIMAL_WORKSPACE_CONFIG_YAML = (
@@ -1750,6 +1784,7 @@ def _build_cookie_free_probe_client(
 
     client_kwargs: dict[str, Any] = {
         "timeout": timeout,
+        "verify": _default_ssl_context(),
         "event_hooks": {
             "request": [_strip_auth_headers],
             "response": [_clear_cookies],
@@ -1772,6 +1807,7 @@ def build_discovery_service(
     allow_browser_fallback: bool = False,
     http_profile: HttpProfile = HttpProfile.POLITE,
     proxy_url: str | None = None,
+    browser_semaphore: threading.Semaphore | None = None,
 ) -> DiscoveryContainer:
     """Wire an HTTP-only SourceDiscoveryService with optional boundary-guarded LLM drafting."""
     http_client: httpx.Client | None = None
@@ -1786,9 +1822,9 @@ def build_discovery_service(
             allow_private_hosts=allow_private_hosts,
         )
         http_client = (
-            httpx.Client(timeout=30.0, proxy=proxy_url)
+            httpx.Client(timeout=30.0, verify=_default_ssl_context(), proxy=proxy_url)
             if proxy_url is not None
-            else httpx.Client(timeout=30.0)
+            else httpx.Client(timeout=30.0, verify=_default_ssl_context())
         )
         if cancel_token is not None:
             cancel_token.register(http_client)
@@ -1842,6 +1878,7 @@ def build_discovery_service(
         )
         browser_renderer: BrowserRenderer | None = (
             PlaywrightBrowserRenderer(
+                browser_semaphore=browser_semaphore,
                 allow_private_hosts=allow_private_hosts,
                 proxy_url=proxy_url,
             )
@@ -2009,6 +2046,7 @@ class AppContainer:
     rate_limiter: RateLimiter | None = None
     memory_store: SiteMemoryStore | None = None
     browser_renderer: BrowserRenderer | None = None
+    browser_semaphore: threading.Semaphore | None = None
     config_dir: Path | None = None
     change_repo: ChangeEventRepository | None = None
     allow_private_hosts: bool = False
@@ -2052,6 +2090,8 @@ def build_container(
     cancel_token: CancellationToken | None = None,
     memory_dir: Path | None = None,
     config_dir: Path | None = None,
+    browser_semaphore: threading.Semaphore | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> AppContainer:
     """Wire all synchronous ports and adapters with cleanup on partial-init error."""
     pool: ClosablePool | None = None
@@ -2095,11 +2135,11 @@ def build_container(
             allow_private_hosts=allow_private_hosts,
         )
 
-        http_client = httpx.Client(timeout=30.0)
+        http_client = httpx.Client(timeout=30.0, verify=_default_ssl_context())
         if cancel_token is not None:
             cancel_token.register(http_client)
         if config.alert_webhook_url is not None:
-            webhook_client = httpx.Client(timeout=10.0)
+            webhook_client = httpx.Client(timeout=10.0, verify=_default_ssl_context())
             if cancel_token is not None:
                 cancel_token.register(webhook_client)
 
@@ -2108,13 +2148,15 @@ def build_container(
         robots = ProtegoRobotsPolicy(
             http_client, user_agent=config.user_agent, url_validator=url_validator
         )
-        rate_limiter = DomainRateLimiter(
-            default_interval_seconds=config.default_rate_limit_seconds
+        effective_rate_limiter: RateLimiter = (
+            rate_limiter
+            if rate_limiter is not None
+            else DomainRateLimiter(default_interval_seconds=config.default_rate_limit_seconds)
         )
         fetcher = CompliantHttpFetcher(
             http_client,
             robots,
-            rate_limiter,
+            effective_rate_limiter,
             http_cache=http_cache,
             user_agent=config.user_agent,
             url_validator=url_validator,
@@ -2269,9 +2311,13 @@ def build_container(
             llm_enabled=llm_enabled,
             cancel_token=cancel_token,
             robots=robots,
-            rate_limiter=rate_limiter,
+            rate_limiter=effective_rate_limiter,
             memory_store=memory_store,
-            browser_renderer=PlaywrightBrowserRenderer(allow_private_hosts=allow_private_hosts),
+            browser_renderer=PlaywrightBrowserRenderer(
+                browser_semaphore=browser_semaphore,
+                allow_private_hosts=allow_private_hosts,
+            ),
+            browser_semaphore=browser_semaphore,
             config_dir=config_dir,
             change_repo=change_repo,
             allow_private_hosts=allow_private_hosts,
@@ -2979,6 +3025,7 @@ def _build_source_fetcher(
     effective_renderer: BrowserRenderer | None
     if source.proxy_url is not None or resolved_storage_state is not None:
         effective_renderer = PlaywrightBrowserRenderer(
+            browser_semaphore=container.browser_semaphore,
             allow_private_hosts=container.allow_private_hosts,
             proxy_url=source.proxy_url,
             storage_state_path=resolved_storage_state,
@@ -3468,44 +3515,381 @@ def run_single_source(
             _close_quietly(resource, type(resource).__name__)
 
 
+def domain_lock_key(url: str) -> str:
+    """Return a normalized lowercase host key for per-domain serialization locks."""
+    parsed = urlsplit(url)
+    return (parsed.netloc or parsed.path or url).strip().lower()
+
+
+def can_spawn_isolated_container(container: AppContainer) -> bool:
+    """Return True when concurrent worker threads can safely open isolated DB containers."""
+    if isinstance(container.pool, SqliteDatabase):
+        return container.pool.target != ":memory:"
+    return type(container.pool).__module__.startswith("psycopg_pool")
+
+
+def _build_failed_scrape_run(source: SourceConfig, error_message: str) -> ScrapeRun:
+    now = datetime.now(UTC)
+    return ScrapeRun(
+        run_id=uuid4(),
+        source_id=source.source_id,
+        connector_type=source.connector_type,
+        selector_version="unknown",
+        status=RunStatus.FAILED,
+        started_at=now,
+        finished_at=now,
+        contract_passed=False,
+        error_message=redact_webhook_text(error_message),
+    )
+
+
+def _select_run_targets(
+    container: AppContainer,
+    *,
+    source_id: str | None,
+    source_ids: Sequence[str] | None,
+) -> tuple[tuple[SourceConfig, ...], set[str] | None]:
+    requested: list[str] = []
+    if source_id is not None:
+        requested.append(source_id)
+    if source_ids is not None:
+        for sid in source_ids:
+            if sid not in requested:
+                requested.append(sid)
+
+    if requested:
+        by_id = {src.source_id: src for src in container.config.sources}
+        selected: list[SourceConfig] = []
+        for sid in requested:
+            matched = by_id.get(sid)
+            if matched is None:
+                raise ValueError(f"Unknown source_id: {sid}")
+            selected.append(matched)
+        return tuple(selected), set(requested)
+
+    enabled = tuple(
+        src for src in container.config.sources if bool(getattr(src, "enabled", True))
+    )
+    return enabled, None
+
+
+def _group_by_domain_preserving_order(
+    items: Sequence[tuple[int, str]],
+) -> dict[str, list[int]]:
+    grouped: dict[str, list[int]] = {}
+    for idx, url in items:
+        host = domain_lock_key(url)
+        grouped.setdefault(host, []).append(idx)
+    return grouped
+
+
+def _invoke_worker_container_factory(
+    factory: Callable[..., AppContainer],
+    parent: AppContainer,
+    *,
+    environ: Mapping[str, str] | None,
+    cancel_token: CancellationToken | None,
+    browser_semaphore: threading.Semaphore,
+) -> AppContainer:
+    kwargs: dict[str, Any] = {
+        "include_healing": parent.healing_engine is not None,
+        "enable_llm": parent.llm_enabled,
+        "environ": environ,
+        "cancel_token": cancel_token,
+        "memory_dir": _resolve_memory_dir_for_container(parent),
+        "config_dir": parent.config_dir,
+    }
+    params = inspect.signature(factory).parameters
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_varkw or "browser_semaphore" in params:
+        kwargs["browser_semaphore"] = browser_semaphore
+    if has_varkw or "rate_limiter" in params:
+        kwargs["rate_limiter"] = parent.rate_limiter
+    return factory(parent.config, **kwargs)
+
+
 def run_configured_sources(
     container: AppContainer,
     *,
     source_id: str | None = None,
+    source_ids: Sequence[str] | None = None,
+    concurrency: int | None = None,
+    browser_concurrency: int | None = None,
     cancel_token: CancellationToken | None = None,
     deadline_monotonic: float | None = None,
     environ: Mapping[str, str] | None = None,
+    on_source_complete: Callable[[ScrapeRun], None] | None = None,
+    worker_container_factory: Callable[..., AppContainer] | None = None,
 ) -> tuple[ScrapeRun, ...]:
-    """Seed selectors once and execute all enabled configured sources (or one source_id)."""
+    """Seed selectors once and execute selected configured sources sequentially or concurrently."""
     effective_token = cancel_token or container.cancel_token
     if effective_token is not None:
         effective_token.raise_if_cancelled()
-    if source_id is not None:
-        matched = next(
-            (src for src in container.config.sources if src.source_id == source_id),
-            None,
-        )
-        if matched is None:
-            raise ValueError(f"Unknown source_id: {source_id}")
-        targets: tuple[SourceConfig, ...] = (matched,)
-        seed_source_selectors(container, source_ids={source_id})
+
+    targets, explicit_ids = _select_run_targets(
+        container,
+        source_id=source_id,
+        source_ids=source_ids,
+    )
+    if explicit_ids is not None:
+        seed_source_selectors(container, source_ids=explicit_ids)
     else:
-        targets = tuple(
-            src for src in container.config.sources if bool(getattr(src, "enabled", True))
-        )
         seed_source_selectors(container)
 
-    runs: list[ScrapeRun] = []
-    for source in targets:
-        if effective_token is not None:
-            effective_token.raise_if_cancelled()
-        runs.append(
-            run_single_source(
+    if not targets:
+        return ()
+
+    effective_concurrency = (
+        container.config.max_concurrency if concurrency is None else concurrency
+    )
+    if not (1 <= effective_concurrency <= 8):
+        raise ValueError("concurrency must be between 1 and 8")
+
+    effective_browser_concurrency = (
+        container.config.max_browser_concurrency
+        if browser_concurrency is None
+        else browser_concurrency
+    )
+    if not (1 <= effective_browser_concurrency <= 2):
+        raise ValueError("browser_concurrency must be between 1 and 2")
+
+    # Zero-overhead sequential fast path
+    if effective_concurrency == 1 or len(targets) <= 1:
+        runs: list[ScrapeRun] = []
+        for source in targets:
+            if effective_token is not None:
+                effective_token.raise_if_cancelled()
+            run = run_single_source(
                 container,
                 source,
                 cancel_token=effective_token,
                 deadline_monotonic=deadline_monotonic,
                 environ=environ,
             )
+            runs.append(run)
+            if on_source_complete is not None:
+                on_source_complete(run)
+        return tuple(runs)
+
+    # Bounded concurrent path with per-domain serialization, isolated DB containers,
+    # shared Playwright semaphore, per-source fault isolation, and deterministic ordering.
+    domain_groups = _group_by_domain_preserving_order(
+        [(idx, src.base_url) for idx, src in enumerate(targets)]
+    )
+    domain_locks: dict[str, threading.Lock] = {
+        host: threading.Lock() for host in domain_groups
+    }
+    browser_semaphore = threading.Semaphore(effective_browser_concurrency)
+    callback_lock = threading.Lock()
+    cancelled_event = threading.Event()
+    results_by_index: dict[int, ScrapeRun] = {}
+    use_isolated_worker = worker_container_factory is not None or can_spawn_isolated_container(
+        container
+    )
+    factory_fn: Callable[..., AppContainer] = worker_container_factory or build_container
+
+    def _run_domain_group(host: str, indices: list[int]) -> None:
+        lock = domain_locks[host]
+        for idx in indices:
+            if effective_token is not None and effective_token.is_cancelled:
+                cancelled_event.set()
+                return
+            source = targets[idx]
+            with lock:
+                if effective_token is not None and effective_token.is_cancelled:
+                    cancelled_event.set()
+                    return
+                worker_container: AppContainer | None = None
+                try:
+                    active_container = container
+                    if use_isolated_worker:
+                        worker_container = _invoke_worker_container_factory(
+                            factory_fn,
+                            container,
+                            environ=environ,
+                            cancel_token=effective_token,
+                            browser_semaphore=browser_semaphore,
+                        )
+                        active_container = worker_container
+                    run = run_single_source(
+                        active_container,
+                        source,
+                        cancel_token=effective_token,
+                        deadline_monotonic=deadline_monotonic,
+                        environ=environ,
+                    )
+                except JobCancelledError:
+                    cancelled_event.set()
+                    return
+                except Exception as exc:
+                    logger.warning(
+                        "Concurrent run failed for source=%s (%s: %s)",
+                        source.source_id,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    run = _build_failed_scrape_run(
+                        source,
+                        f"{type(exc).__name__}: {exc}",
+                    )
+                finally:
+                    if worker_container is not None:
+                        worker_container.close()
+
+            results_by_index[idx] = run
+            if on_source_complete is not None:
+                with callback_lock:
+                    on_source_complete(run)
+
+    max_workers = min(effective_concurrency, len(domain_groups), 8)
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max_workers,
+        thread_name_prefix="faramir-run",
+    ) as executor:
+        futures = [
+            executor.submit(_run_domain_group, host, indices)
+            for host, indices in domain_groups.items()
+        ]
+        for future in futures:
+            future.result()
+
+    if cancelled_event.is_set() or (
+        effective_token is not None and effective_token.is_cancelled
+    ):
+        raise JobCancelledError("Cancelled by operator")
+
+    return tuple(results_by_index[idx] for idx in range(len(targets)))
+
+
+@dataclass(frozen=True, slots=True)
+class BulkDiscoveryItemResult:
+    """Per-URL outcome produced by `discover_url_batch` in original file order."""
+
+    index: int
+    url: str
+    preview: DiscoveryPreview | None = None
+    error: str | None = None
+
+
+def discover_url_batch(
+    urls: Sequence[str],
+    *,
+    existing_source_ids: Sequence[str] = (),
+    keywords: Sequence[str] = (),
+    preset: ExtractionPreset = ExtractionPreset.MENTION,
+    fields: Sequence[ExtractionFieldSpec] = (),
+    allow_browser_fallback: bool = False,
+    crawl_details: bool = False,
+    http_profile: HttpProfile = HttpProfile.POLITE,
+    proxy_url: str | None = None,
+    enable_llm: bool = True,
+    memory_dir: Path | None = None,
+    concurrency: int = 3,
+    browser_concurrency: int = 1,
+    discovery_factory: Callable[..., Any] = build_discovery_service,
+    cancel_token: CancellationToken | None = None,
+) -> tuple[BulkDiscoveryItemResult, ...]:
+    """Discover a URL batch concurrently across domains while serializing same-domain URLs."""
+    if not (1 <= concurrency <= 8):
+        raise ValueError("concurrency must be between 1 and 8")
+    if not (1 <= browser_concurrency <= 2):
+        raise ValueError("browser_concurrency must be between 1 and 2")
+    if not urls:
+        return ()
+
+    results_by_index: dict[int, BulkDiscoveryItemResult] = {}
+    valid_items: list[tuple[int, str]] = []
+    for idx, candidate_url in enumerate(urls):
+        try:
+            validate_http_url(candidate_url)
+        except ValueError as exc:
+            results_by_index[idx] = BulkDiscoveryItemResult(
+                index=idx,
+                url=candidate_url,
+                error=f"Invalid URL: {redact_webhook_text(str(exc))}",
+            )
+            continue
+        valid_items.append((idx, candidate_url))
+
+    if not valid_items:
+        return tuple(results_by_index[i] for i in range(len(urls)))
+
+    domain_groups = _group_by_domain_preserving_order(valid_items)
+    domain_locks: dict[str, threading.Lock] = {
+        host: threading.Lock() for host in domain_groups
+    }
+    browser_semaphore = threading.Semaphore(browser_concurrency)
+
+    base_discovery_kwargs: dict[str, Any] = {
+        "enable_llm": enable_llm,
+        "memory_dir": memory_dir,
+        "allow_browser_fallback": allow_browser_fallback,
+    }
+    if http_profile != HttpProfile.POLITE:
+        base_discovery_kwargs["http_profile"] = http_profile
+    if proxy_url is not None:
+        base_discovery_kwargs["proxy_url"] = proxy_url
+
+    factory_params = inspect.signature(discovery_factory).parameters
+    factory_has_varkw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in factory_params.values()
+    )
+    if cancel_token is not None and (factory_has_varkw or "cancel_token" in factory_params):
+        base_discovery_kwargs["cancel_token"] = cancel_token
+    if "browser_semaphore" in factory_params:
+        base_discovery_kwargs["browser_semaphore"] = browser_semaphore
+
+    def _discover_single(discovery: Any, idx: int, candidate_url: str) -> None:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        try:
+            preview = discovery.service.discover(
+                candidate_url,
+                existing_source_ids=tuple(existing_source_ids),
+                keywords=keywords,
+                preset=preset,
+                fields=fields,
+                allow_browser_fallback=allow_browser_fallback,
+                crawl_details=crawl_details,
+            )
+        except (FaramirError, ValueError, RuntimeError) as exc:
+            results_by_index[idx] = BulkDiscoveryItemResult(
+                index=idx,
+                url=candidate_url,
+                error=redact_webhook_text(str(exc).strip() or type(exc).__name__),
+            )
+            return
+
+        if preview.contract_passed and not preview.needs_manual_selectors:
+            persist_discovery_playbook(preview, memory_dir=memory_dir)
+
+        results_by_index[idx] = BulkDiscoveryItemResult(
+            index=idx,
+            url=candidate_url,
+            preview=preview,
         )
-    return tuple(runs)
+
+    if concurrency == 1 or len(domain_groups) <= 1:
+        with discovery_factory(**base_discovery_kwargs) as discovery:
+            for idx, candidate_url in valid_items:
+                _discover_single(discovery, idx, candidate_url)
+        return tuple(results_by_index[i] for i in range(len(urls)))
+
+    def _discover_domain_group(host: str, indices: list[int]) -> None:
+        with domain_locks[host], discovery_factory(**base_discovery_kwargs) as discovery:
+            for idx in indices:
+                _discover_single(discovery, idx, urls[idx])
+
+    max_workers = min(concurrency, len(domain_groups), 8)
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max_workers,
+        thread_name_prefix="faramir-discover",
+    ) as executor:
+        futures = [
+            executor.submit(_discover_domain_group, host, indices)
+            for host, indices in domain_groups.items()
+        ]
+        for future in futures:
+            future.result()
+
+    return tuple(results_by_index[i] for i in range(len(urls)))

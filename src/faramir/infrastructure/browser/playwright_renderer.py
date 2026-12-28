@@ -311,6 +311,7 @@ class PlaywrightBrowserRenderer:
         self,
         *,
         max_concurrent_browsers: int = 1,
+        browser_semaphore: threading.Semaphore | None = None,
         nav_timeout_ms: int = 15_000,
         settle_timeout_ms: int = 5_000,
         max_response_bytes: int = 5 * 1024 * 1024,
@@ -327,7 +328,11 @@ class PlaywrightBrowserRenderer:
             raise ValueError("settle_timeout_ms must be >= 0")
         if max_response_bytes < 1:
             raise ValueError("max_response_bytes must be >= 1")
-        self._semaphore = threading.Semaphore(max_concurrent_browsers)
+        self._semaphore = (
+            browser_semaphore
+            if browser_semaphore is not None
+            else threading.Semaphore(max_concurrent_browsers)
+        )
         self._nav_timeout_ms = nav_timeout_ms
         self._settle_timeout_ms = settle_timeout_ms
         self._max_response_bytes = max_response_bytes

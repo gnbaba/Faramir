@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import signal
 import threading
@@ -9,6 +10,7 @@ from datetime import UTC, datetime
 from types import FrameType
 from typing import Any
 
+from apscheduler.executors.pool import ThreadPoolExecutor as APSThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from faramir.domain.contracts import HealthAlert
@@ -20,8 +22,12 @@ from faramir.infrastructure.config import parse_selector_yaml
 from faramir.interfaces.bootstrap import (
     AppContainer,
     _emit_deferred_quarantine_or_recovery_alert,
+    _resolve_memory_dir_for_container,
+    build_container,
     build_healing_verification_inputs,
+    can_spawn_isolated_container,
     dispatch_post_run_deliveries,
+    domain_lock_key,
     format_selector_version,
     promote_replayed_scrape_run,
     resolve_default_fixtures_dir,
@@ -170,6 +176,8 @@ class SourceScheduler:
         source_runner: Callable[[AppContainer, SourceConfig], ScrapeRun] | None = None,
         auto_heal: bool = False,
         heal_runner: Callable[[AppContainer, SourceConfig], HealOutcome | None] | None = None,
+        max_concurrency: int | None = None,
+        max_browser_concurrency: int | None = None,
     ) -> None:
         self._container = container
         self._health_host = (
@@ -186,6 +194,28 @@ class SourceScheduler:
         self._heal_runner: Callable[[AppContainer, SourceConfig], HealOutcome | None] = (
             heal_runner if heal_runner is not None else _default_auto_heal_source
         )
+        if max_concurrency is not None:
+            if not (1 <= max_concurrency <= 8):
+                raise ValueError("max_concurrency must be between 1 and 8")
+            self._max_concurrency = max_concurrency
+        elif source_runner is None:
+            self._max_concurrency = container.config.max_concurrency
+        else:
+            # Preserve deterministic sequential semantics for custom injected test runners
+            # unless max_concurrency is explicitly requested.
+            self._max_concurrency = 1
+
+        effective_browser_concurrency = (
+            container.config.max_browser_concurrency
+            if max_browser_concurrency is None
+            else max_browser_concurrency
+        )
+        if not (1 <= effective_browser_concurrency <= 2):
+            raise ValueError("max_browser_concurrency must be between 1 and 2")
+        self._max_browser_concurrency = effective_browser_concurrency
+        self._browser_semaphore = threading.Semaphore(effective_browser_concurrency)
+        self._domain_locks_guard = threading.Lock()
+        self._domain_locks: dict[str, threading.Lock] = {}
         self._attempted_heal_fingerprints: dict[str, str] = {}
         self._heal_guard_lock = threading.Lock()
         self._cycle_lock = threading.Lock()
@@ -193,6 +223,26 @@ class SourceScheduler:
         self._stop_event = threading.Event()
         self._health_server: HealthServer | None = None
         self._scheduler: BackgroundScheduler | None = None
+
+    def _get_domain_lock(self, source: SourceConfig) -> threading.Lock:
+        host = domain_lock_key(source.base_url)
+        with self._domain_locks_guard:
+            lock = self._domain_locks.get(host)
+            if lock is None:
+                lock = threading.Lock()
+                self._domain_locks[host] = lock
+            return lock
+
+    def _open_worker_container(self) -> AppContainer:
+        return build_container(
+            self._container.config,
+            include_healing=self._container.healing_engine is not None,
+            enable_llm=self._container.llm_enabled,
+            memory_dir=_resolve_memory_dir_for_container(self._container),
+            config_dir=self._container.config_dir,
+            browser_semaphore=self._browser_semaphore,
+            rate_limiter=self._container.rate_limiter,
+        )
 
     @property
     def health_address(self) -> tuple[str, int] | None:
@@ -222,7 +272,9 @@ class SourceScheduler:
         source: SourceConfig,
         *,
         run: ScrapeRun | None = None,
+        container: AppContainer | None = None,
     ) -> ScrapeRun | None:
+        active_container = self._container if container is None else container
         if run is not None and run.run_meta.get("auto_heal_mode"):
             logger.info(
                 "Skipping scheduled auto-heal for %s: inline auto_heal (%s) already ran",
@@ -233,7 +285,7 @@ class SourceScheduler:
         spec_hash: str | None = None
         updated_run = run
         try:
-            active_record = self._container.selector_repo.get_active(source.source_id)
+            active_record = active_container.selector_repo.get_active(source.source_id)
             spec_hash = active_record.spec_hash if active_record is not None else None
             if spec_hash is not None:
                 with self._heal_guard_lock:
@@ -256,12 +308,12 @@ class SourceScheduler:
 
             if self._heal_runner is _default_auto_heal_source:
                 outcome, updated_run = _auto_heal_source_and_promote(
-                    self._container,
+                    active_container,
                     source,
                     run=run,
                 )
             else:
-                outcome = self._heal_runner(self._container, source)
+                outcome = self._heal_runner(active_container, source)
             healed = outcome is not None and outcome.status in _HEALED_STATUSES
             transient_skip = (
                 outcome is not None and outcome.status in _NON_POISONING_STATUSES
@@ -431,90 +483,159 @@ class SourceScheduler:
     ) -> tuple[ScrapeRun | None, ...]:
         """Run one full cycle across sources and emit one aggregated cycle digest if enabled."""
         targets = tuple(self._scheduled_sources() if sources is None else sources)
-        runs: list[ScrapeRun | None] = []
-        outcomes: list[_CycleSourceOutcome] = []
-        for source in targets:
-            if self._stop_event.is_set():
-                break
-            run, outcome = self._execute_job(source, record_interval_cycle=False)
-            runs.append(run)
-            outcomes.append(outcome)
-        if outcomes:
-            self._emit_cycle_digest(outcomes)
-        return tuple(runs)
+        if not targets:
+            return ()
+
+        if self._max_concurrency == 1 or len(targets) <= 1:
+            runs: list[ScrapeRun | None] = []
+            outcomes: list[_CycleSourceOutcome] = []
+            for source in targets:
+                if self._stop_event.is_set():
+                    break
+                run, outcome = self._execute_job(source, record_interval_cycle=False)
+                runs.append(run)
+                outcomes.append(outcome)
+            if outcomes:
+                self._emit_cycle_digest(outcomes)
+            return tuple(runs)
+
+        domain_groups: dict[str, list[int]] = {}
+        for idx, source in enumerate(targets):
+            domain_groups.setdefault(domain_lock_key(source.base_url), []).append(idx)
+
+        runs_by_idx: dict[int, ScrapeRun | None] = {}
+        outcomes_by_idx: dict[int, _CycleSourceOutcome] = {}
+
+        def _run_domain_group(indices: list[int]) -> None:
+            for idx in indices:
+                if self._stop_event.is_set():
+                    break
+                run, outcome = self._execute_job(
+                    targets[idx],
+                    record_interval_cycle=False,
+                    isolate_container=True,
+                )
+                runs_by_idx[idx] = run
+                outcomes_by_idx[idx] = outcome
+
+        max_workers = min(self._max_concurrency, len(domain_groups), 8)
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="faramir-sched",
+        ) as executor:
+            futures = [
+                executor.submit(_run_domain_group, indices)
+                for indices in domain_groups.values()
+            ]
+            for future in futures:
+                future.result()
+
+        ordered_runs = [runs_by_idx[i] for i in range(len(targets)) if i in runs_by_idx]
+        ordered_outcomes = [
+            outcomes_by_idx[i] for i in range(len(targets)) if i in outcomes_by_idx
+        ]
+        if ordered_outcomes:
+            self._emit_cycle_digest(ordered_outcomes)
+        return tuple(ordered_runs)
 
     def _execute_job(
         self,
         source: SourceConfig,
         *,
         record_interval_cycle: bool = True,
+        isolate_container: bool = False,
     ) -> tuple[ScrapeRun | None, _CycleSourceOutcome]:
-        try:
-            defer_in_scheduler = (
-                self._source_runner is run_single_source
-                and self._auto_heal
-                and source.auto_heal == AutoHealMode.OFF
-            )
-            if defer_in_scheduler:
-                run = run_single_source(
-                    self._container,
-                    source,
-                    defer_quarantine_alert=True,
+        domain_lock = self._get_domain_lock(source)
+        with domain_lock:
+            worker_container: AppContainer | None = None
+            active_container = self._container
+            try:
+                if (
+                    isolate_container
+                    and self._source_runner is run_single_source
+                    and can_spawn_isolated_container(self._container)
+                ):
+                    worker_container = self._open_worker_container()
+                    active_container = worker_container
+
+                defer_in_scheduler = (
+                    self._source_runner is run_single_source
+                    and self._auto_heal
+                    and source.auto_heal == AutoHealMode.OFF
                 )
-            else:
-                run = self._source_runner(self._container, source)
-            logger.info(
-                "Scheduled run finished source=%s status=%s fetched=%d upserted=%d",
-                source.source_id,
-                run.status.value,
-                run.items_fetched,
-                run.items_upserted,
-            )
-            promoted_in_scheduler = False
-            if (
-                self._auto_heal
-                and run.status == RunStatus.QUARANTINED
-                and not run.run_meta.get("auto_heal_mode")
-            ):
-                updated_run = self._maybe_auto_heal(source, run=run)
-                if updated_run is not None:
-                    promoted_in_scheduler = updated_run.status == RunStatus.SUCCEEDED
-                    run = updated_run
-            if defer_in_scheduler and run.run_meta.get("quarantine_alert_deferred"):
-                _emit_deferred_quarantine_or_recovery_alert(
-                    self._container,
-                    source,
-                    run,
-                    fallback_status="skipped",
+                if defer_in_scheduler:
+                    run = run_single_source(
+                        active_container,
+                        source,
+                        defer_quarantine_alert=True,
+                    )
+                else:
+                    run = self._source_runner(active_container, source)
+                logger.info(
+                    "Scheduled run finished source=%s status=%s fetched=%d upserted=%d",
+                    source.source_id,
+                    run.status.value,
+                    run.items_fetched,
+                    run.items_upserted,
                 )
-            if (
-                (self._source_runner is not run_single_source or promoted_in_scheduler)
-                and (source.post_run_recipes or source.post_run_webhooks)
-            ):
-                dispatch_post_run_deliveries(
-                    config_path=None,
-                    config=self._container.config,
-                    source=source,
-                    run=run,
-                    container=self._container,
+                promoted_in_scheduler = False
+                if (
+                    self._auto_heal
+                    and run.status == RunStatus.QUARANTINED
+                    and not run.run_meta.get("auto_heal_mode")
+                ):
+                    updated_run = self._maybe_auto_heal(
+                        source,
+                        run=run,
+                        container=active_container,
+                    )
+                    if updated_run is not None:
+                        promoted_in_scheduler = updated_run.status == RunStatus.SUCCEEDED
+                        run = updated_run
+                if defer_in_scheduler and run.run_meta.get("quarantine_alert_deferred"):
+                    _emit_deferred_quarantine_or_recovery_alert(
+                        active_container,
+                        source,
+                        run,
+                        fallback_status="skipped",
+                    )
+                if (
+                    (self._source_runner is not run_single_source or promoted_in_scheduler)
+                    and (source.post_run_recipes or source.post_run_webhooks)
+                ):
+                    dispatch_post_run_deliveries(
+                        config_path=None,
+                        config=active_container.config,
+                        source=source,
+                        run=run,
+                        container=active_container,
+                    )
+                outcome = self._build_cycle_outcome(source, run)
+                if record_interval_cycle:
+                    self._record_interval_cycle_outcome(outcome)
+                return run, outcome
+            except Exception as exc:
+                logger.exception(
+                    "Scheduled run raised unhandled error for source=%s (%s)",
+                    source.source_id,
+                    type(exc).__name__,
                 )
-            outcome = self._build_cycle_outcome(source, run)
-            if record_interval_cycle:
-                self._record_interval_cycle_outcome(outcome)
-            return run, outcome
-        except Exception as exc:
-            logger.exception(
-                "Scheduled run raised unhandled error for source=%s (%s)",
-                source.source_id,
-                type(exc).__name__,
-            )
-            outcome = self._build_cycle_outcome(source, None, errored=True)
-            if record_interval_cycle:
-                self._record_interval_cycle_outcome(outcome)
-            return None, outcome
+                outcome = self._build_cycle_outcome(source, None, errored=True)
+                if record_interval_cycle:
+                    self._record_interval_cycle_outcome(outcome)
+                return None, outcome
+            finally:
+                if worker_container is not None:
+                    worker_container.close()
 
     def _run_job(self, source: SourceConfig) -> None:
-        self._execute_job(source, record_interval_cycle=True)
+        self._execute_job(
+            source,
+            record_interval_cycle=True,
+            isolate_container=(
+                self._max_concurrency > 1 and len(self._scheduled_sources()) > 1
+            ),
+        )
 
     def _install_signal_handlers(self) -> list[tuple[int, Any]]:
         if threading.current_thread() is not threading.main_thread():
@@ -537,7 +658,9 @@ class SourceScheduler:
     def start(self) -> None:
         """Seed selectors, start /health, optionally run immediately, and schedule jobs."""
         previous_handlers = self._install_signal_handlers()
-        scheduler = BackgroundScheduler()
+        scheduler = BackgroundScheduler(
+            executors={"default": APSThreadPoolExecutor(max_workers=self._max_concurrency)}
+        )
         self._scheduler = scheduler
         health_server = HealthServer(
             self._health_host,

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import contextlib
+import inspect as py_inspect
 import json
 import os
 import re
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -47,7 +49,6 @@ from faramir.domain.exceptions import (
 from faramir.domain.models import (
     RawDocument,
     SourceConfig,
-    validate_http_url,
     validate_proxy_url,
 )
 from faramir.domain.schemas import (
@@ -108,6 +109,7 @@ from faramir.interfaces.bootstrap import (
     collect_source_trust_snapshots,
     derive_fixture_base_url,
     discover_fixture_cases,
+    discover_url_batch,
     ensure_mcp_workspace_initialized,
     ensure_migrations_applied,
     ensure_minimal_workspace_config,
@@ -139,12 +141,25 @@ from faramir.interfaces.console import (
     render_memory_show,
     render_mentions_table,
     render_runs_summary,
+    render_self_manage_plan,
     render_status_dashboard,
+    render_update_check,
     render_verify_results,
+    render_windows_self_lock_handoff,
+    safe_echo,
     status_spinner,
 )
 from faramir.interfaces.doctor import run_doctor
 from faramir.interfaces.scheduler import SourceScheduler
+from faramir.interfaces.self_manage import (
+    build_uninstall_plan,
+    build_update_plan,
+    check_latest_version,
+    detect_install_info,
+    execute_subprocess_plan,
+    plan_workspace_purge,
+    purge_workspace_files,
+)
 from faramir.pipeline.compiler import MentionCompiler, compile_mentions_in_memory
 from faramir.pipeline.normalizer import MentionNormalizer
 
@@ -1084,6 +1099,16 @@ def add(
             help="Optional HTTP/HTTPS/SOCKS5 proxy URL for this source.",
         ),
     ] = None,
+    concurrency: Annotated[
+        int,
+        typer.Option(
+            "--concurrency",
+            "-j",
+            min=1,
+            max=8,
+            help="Max concurrent domains during --from-file onboarding (1-8).",
+        ),
+    ] = 3,
 ) -> None:
     """Auto-detect one URL or a --from-file URL batch and append verified sources atomically."""
     if url is not None and from_file is not None:
@@ -1198,127 +1223,110 @@ def add(
         pending_entries: list[tuple[SourceConfig, str | None, bool]] = []
         summary_rows: list[BulkAddRow] = []
 
-        with (
-            status_spinner(
-                f"Discovering {len(batch_urls)} source(s) from {from_file.name}...",
-                enabled=rich_enabled,
-            ),
-            build_discovery_service(**discovery_kwargs) as discovery,
+        with status_spinner(
+            f"Discovering {len(batch_urls)} source(s) from {from_file.name}...",
+            enabled=rich_enabled,
         ):
-            for candidate_url in batch_urls:
-                try:
-                    validate_http_url(candidate_url)
-                except ValueError as exc:
-                    summary_rows.append(
-                        BulkAddRow(
-                            url=candidate_url,
-                            source_id="-",
-                            connector="-",
-                            items=0,
-                            status="failed",
-                            notes=f"Invalid URL: {_sanitize_error(exc)}",
-                        )
-                    )
-                    continue
+            batch_results = discover_url_batch(
+                batch_urls,
+                existing_source_ids=tuple(running_ids),
+                keywords=parsed_keywords,
+                preset=parsed_preset,
+                fields=parsed_fields,
+                allow_browser_fallback=allow_browser,
+                crawl_details=crawl_details,
+                http_profile=parsed_http_profile,
+                proxy_url=parsed_proxy,
+                enable_llm=not no_llm,
+                memory_dir=memory_dir,
+                concurrency=concurrency,
+                browser_concurrency=1,
+                discovery_factory=build_discovery_service,
+            )
 
-                try:
-                    preview = discovery.service.discover(
-                        candidate_url,
-                        existing_source_ids=tuple(running_ids),
-                        keywords=parsed_keywords,
-                        preset=parsed_preset,
-                        fields=parsed_fields,
-                        allow_browser_fallback=allow_browser,
-                        crawl_details=crawl_details,
-                    )
-                except (
-                    FaramirError,
-                    PolicyBlockedError,
-                    NeedsPaidApiError,
-                    FetchError,
-                    ValueError,
-                    RuntimeError,
-                ) as exc:
-                    summary_rows.append(
-                        BulkAddRow(
-                            url=candidate_url,
-                            source_id="-",
-                            connector="-",
-                            items=0,
-                            status="failed",
-                            notes=_sanitize_error(exc),
-                        )
-                    )
-                    continue
-
-                if not preview.contract_passed or preview.needs_manual_selectors:
-                    reason = (
-                        "; ".join(preview.contract_violations[:2])
-                        or "; ".join(preview.notes[:2])
-                        or "contract validation failed"
-                    )
-                    summary_rows.append(
-                        BulkAddRow(
-                            url=candidate_url,
-                            source_id=preview.source_id,
-                            connector=preview.connector_type.value,
-                            items=len(preview.sample_mentions),
-                            status="failed",
-                            notes=reason,
-                        )
-                    )
-                    continue
-
-                assigned_id = (
-                    preview.source_id
-                    if preview.source_id not in running_ids
-                    else slugify_source_id(candidate_url, existing_ids=running_ids)
-                )
-                effective_preview = (
-                    replace(preview, source_id=assigned_id)
-                    if assigned_id != preview.source_id
-                    else preview
-                )
-                try:
-                    new_source, effective_selector_yaml = build_source_config_from_preview(
-                        effective_preview,
-                        keywords=parsed_keywords,
-                        preset=parsed_preset,
-                        fields=parsed_fields,
-                        allow_browser_fallback=allow_browser,
-                        http_profile=parsed_http_profile,
-                        proxy_url=parsed_proxy,
-                        auto_heal=parsed_auto_heal,
-                    )
-                except (ValueError, ValidationError) as exc:
-                    summary_rows.append(
-                        BulkAddRow(
-                            url=candidate_url,
-                            source_id=assigned_id,
-                            connector=preview.connector_type.value,
-                            items=len(preview.sample_mentions),
-                            status="failed",
-                            notes=_sanitize_error(exc),
-                        )
-                    )
-                    continue
-
-                running_ids.append(new_source.source_id)
-                pending_entries.append(
-                    (new_source, effective_selector_yaml, preview.rendered_by_browser)
-                )
-                persist_discovery_playbook(effective_preview, memory_dir=memory_dir)
-                note_text = effective_preview.notes[0] if effective_preview.notes else "ok"
+        for item in batch_results:
+            candidate_url = item.url
+            if item.error is not None or item.preview is None:
                 summary_rows.append(
                     BulkAddRow(
                         url=candidate_url,
-                        source_id=new_source.source_id,
-                        connector=new_source.connector_type.value,
-                        items=len(preview.sample_mentions),
-                        status="ready" if not yes else "added",
-                        notes=note_text,
+                        source_id="-",
+                        connector="-",
+                        items=0,
+                        status="failed",
+                        notes=item.error or "discovery failed",
                     )
                 )
+                continue
+
+            preview = item.preview
+            if not preview.contract_passed or preview.needs_manual_selectors:
+                reason = (
+                    "; ".join(preview.contract_violations[:2])
+                    or "; ".join(preview.notes[:2])
+                    or "contract validation failed"
+                )
+                summary_rows.append(
+                    BulkAddRow(
+                        url=candidate_url,
+                        source_id=preview.source_id,
+                        connector=preview.connector_type.value,
+                        items=len(preview.sample_mentions),
+                        status="failed",
+                        notes=reason,
+                    )
+                )
+                continue
+
+            assigned_id = (
+                preview.source_id
+                if preview.source_id not in running_ids
+                else slugify_source_id(candidate_url, existing_ids=running_ids)
+            )
+            effective_preview = (
+                replace(preview, source_id=assigned_id)
+                if assigned_id != preview.source_id
+                else preview
+            )
+            try:
+                new_source, effective_selector_yaml = build_source_config_from_preview(
+                    effective_preview,
+                    keywords=parsed_keywords,
+                    preset=parsed_preset,
+                    fields=parsed_fields,
+                    allow_browser_fallback=allow_browser,
+                    http_profile=parsed_http_profile,
+                    proxy_url=parsed_proxy,
+                    auto_heal=parsed_auto_heal,
+                )
+            except (ValueError, ValidationError) as exc:
+                summary_rows.append(
+                    BulkAddRow(
+                        url=candidate_url,
+                        source_id=assigned_id,
+                        connector=preview.connector_type.value,
+                        items=len(preview.sample_mentions),
+                        status="failed",
+                        notes=_sanitize_error(exc),
+                    )
+                )
+                continue
+
+            running_ids.append(new_source.source_id)
+            pending_entries.append(
+                (new_source, effective_selector_yaml, preview.rendered_by_browser)
+            )
+            note_text = effective_preview.notes[0] if effective_preview.notes else "ok"
+            summary_rows.append(
+                BulkAddRow(
+                    url=candidate_url,
+                    source_id=new_source.source_id,
+                    connector=new_source.connector_type.value,
+                    items=len(preview.sample_mentions),
+                    status="ready" if not yes else "added",
+                    notes=note_text,
+                )
+            )
 
         if not pending_entries:
             render_bulk_add_summary(
@@ -1867,8 +1875,37 @@ def run(
         typer.Option("--config", help=_CONFIG_OPTION_HELP),
     ] = None,
     source: Annotated[
-        str | None,
-        typer.Option("--source", help="Run only the specified source_id."),
+        list[str] | None,
+        typer.Option(
+            "--source",
+            "-s",
+            help="Run specific source_id(s) (repeatable or comma-separated, e.g. -s a,b -s c).",
+        ),
+    ] = None,
+    concurrency: Annotated[
+        int | None,
+        typer.Option(
+            "--concurrency",
+            "-j",
+            min=1,
+            max=8,
+            help=(
+                "Max concurrent domains to scrape in parallel (1-8; "
+                "defaults to config.max_concurrency for multi-source runs)."
+            ),
+        ),
+    ] = None,
+    browser_concurrency: Annotated[
+        int | None,
+        typer.Option(
+            "--browser-concurrency",
+            min=1,
+            max=2,
+            help=(
+                "Max concurrent Playwright Chromium instances (1-2; "
+                "defaults to config.max_browser_concurrency)."
+            ),
+        ),
     ] = None,
     no_auto_migrate: Annotated[
         bool,
@@ -1882,11 +1919,32 @@ def run(
     resolved_config = resolve_config_path(config)
     config_dir = resolved_config.resolve().parent
     app_config = _load_config_or_exit(resolved_config)
-    if source is not None and not any(s.source_id == source for s in app_config.sources):
-        typer.echo(f"Unknown source_id: {source}", err=True)
-        raise typer.Exit(code=2)
+    selected_sources = _split_multi_flag(source)
+    configured_ids = {s.source_id for s in app_config.sources}
+    if selected_sources:
+        for sid in selected_sources:
+            if sid not in configured_ids:
+                typer.echo(f"Unknown source_id: {sid}", err=True)
+                raise typer.Exit(code=2)
+
+    target_count = (
+        len(selected_sources)
+        if selected_sources
+        else sum(1 for src in app_config.sources if bool(getattr(src, "enabled", True)))
+    )
+    effective_concurrency = (
+        concurrency
+        if concurrency is not None
+        else (1 if target_count <= 1 else app_config.max_concurrency)
+    )
+    effective_browser_concurrency = (
+        browser_concurrency
+        if browser_concurrency is not None
+        else app_config.max_browser_concurrency
+    )
 
     rich_enabled = _use_rich(ctx)
+    started_monotonic = time.monotonic()
     try:
         with (
             status_spinner("Running configured sources...", enabled=rich_enabled),
@@ -1900,12 +1958,31 @@ def run(
         ):
             if not no_auto_migrate:
                 ensure_migrations_applied(container.pool)
-            runs = run_configured_sources(container, source_id=source)
+            run_sig = py_inspect.signature(run_configured_sources).parameters
+            run_kwargs: dict[str, Any] = {}
+            if selected_sources and len(selected_sources) > 1:
+                if "source_ids" in run_sig:
+                    run_kwargs["source_ids"] = selected_sources
+                else:
+                    run_kwargs["source_id"] = selected_sources[0]
+            else:
+                run_kwargs["source_id"] = selected_sources[0] if selected_sources else None
+            if "concurrency" in run_sig:
+                run_kwargs["concurrency"] = effective_concurrency
+            if "browser_concurrency" in run_sig:
+                run_kwargs["browser_concurrency"] = effective_browser_concurrency
+            runs = run_configured_sources(container, **run_kwargs)
     except Exception as exc:
         typer.echo(f"Run failed: {_sanitize_error(exc)}", err=True)
         raise typer.Exit(code=1) from exc
+    elapsed_seconds = time.monotonic() - started_monotonic
 
     render_runs_summary(runs, rich_enabled=rich_enabled)
+    if effective_concurrency > 1 and len(runs) > 1:
+        safe_echo(
+            f"Completed {len(runs)} source(s) in {elapsed_seconds:.2f}s "
+            f"(concurrency={effective_concurrency})"
+        )
 
     for scrape_run in runs:
         ah_mode = scrape_run.run_meta.get("auto_heal_mode")
@@ -2766,6 +2843,8 @@ def schedule(
             health_port=health_port,
             run_on_start=run_on_start,
             auto_heal=auto_heal,
+            max_concurrency=app_config.max_concurrency,
+            max_browser_concurrency=app_config.max_browser_concurrency,
         )
         runner.start()
 
@@ -2959,6 +3038,177 @@ def memory_show(
         typer.echo(f"No site memory playbook found for: {domain}", err=True)
         raise typer.Exit(code=1)
     render_memory_show(playbook, rich_enabled=_use_rich(ctx))
+
+
+@app.command()
+def update(
+    ctx: typer.Context,
+    check: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help="Check PyPI or GitHub Releases for a newer version without mutating anything.",
+        ),
+    ] = False,
+    ref: Annotated[
+        str | None,
+        typer.Option(
+            "--ref",
+            help="Upgrade to a specific Git tag/branch (e.g. v0.6.0).",
+        ),
+    ] = None,
+    source: Annotated[
+        str | None,
+        typer.Option(
+            "--source",
+            help="Explicit GitHub URL or local path to upgrade from.",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Print install method, origin, and exact upgrade command without running.",
+        ),
+    ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Skip confirmation prompt."),
+    ] = False,
+) -> None:
+    """Check for updates or safely upgrade the installed Faramir CLI."""
+    rich_enabled = _use_rich(ctx)
+    info = detect_install_info()
+    try:
+        plan = build_update_plan(info, ref=ref, source=source)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    if check:
+        with status_spinner("Checking latest Faramir version...", enabled=rich_enabled):
+            result = check_latest_version(info, ref=ref, source=source)
+        render_update_check(result, rich_enabled=rich_enabled)
+        if result.status == "error":
+            raise typer.Exit(code=1)
+        return
+
+    if plan.refused_reason:
+        render_self_manage_plan(plan, dry_run=dry_run, rich_enabled=rich_enabled)
+        if not dry_run:
+            raise typer.Exit(code=1)
+        return
+
+    if dry_run:
+        render_self_manage_plan(plan, dry_run=True, rich_enabled=rich_enabled)
+        return
+
+    if plan.windows_self_locked:
+        render_self_manage_plan(plan, dry_run=False, rich_enabled=rich_enabled)
+        render_windows_self_lock_handoff(plan, rich_enabled=rich_enabled)
+        return
+
+    render_self_manage_plan(plan, dry_run=False, rich_enabled=rich_enabled)
+    if not yes:
+        confirmed = typer.confirm(
+            f"Run upgrade command ({plan.command_str})?",
+            default=True,
+        )
+        if not confirmed:
+            safe_echo("Cancelled; Faramir was not modified.")
+            return
+
+    exit_code = execute_subprocess_plan(plan)
+    if exit_code != 0:
+        raise typer.Exit(code=exit_code)
+
+
+@app.command()
+def uninstall(
+    ctx: typer.Context,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Skip confirmation prompt."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Print detected install method, exact uninstall command, and workspace status.",
+        ),
+    ] = False,
+    purge_workspace: Annotated[
+        bool,
+        typer.Option(
+            "--purge-workspace",
+            help="Also remove explicit Faramir workspace files in --config's directory.",
+        ),
+    ] = False,
+    config: Annotated[
+        Path | None,
+        typer.Option(
+            "--config",
+            help="Workspace config.yaml path (used only with --purge-workspace).",
+        ),
+    ] = None,
+) -> None:
+    """Safely uninstall Faramir with optional explicit workspace cleanup."""
+    rich_enabled = _use_rich(ctx)
+    info = detect_install_info()
+    plan = build_uninstall_plan(info)
+    purge_plan = (
+        plan_workspace_purge(resolve_config_path(config)) if purge_workspace else None
+    )
+
+    if dry_run:
+        render_self_manage_plan(
+            plan,
+            dry_run=True,
+            purge_plan=purge_plan,
+            purge_workspace=purge_workspace,
+            rich_enabled=rich_enabled,
+        )
+        return
+
+    render_self_manage_plan(
+        plan,
+        dry_run=False,
+        purge_plan=purge_plan,
+        purge_workspace=purge_workspace,
+        rich_enabled=rich_enabled,
+    )
+    if not yes:
+        prompt_text = (
+            f"Purge explicit Faramir workspace files in {purge_plan.workspace_dir} "
+            f"and uninstall Faramir?"
+            if (purge_workspace and purge_plan is not None and purge_plan.has_targets)
+            else f"Uninstall Faramir ({info.method})?"
+        )
+        confirmed = typer.confirm(prompt_text, default=False)
+        if not confirmed:
+            safe_echo("Cancelled; nothing was removed.")
+            return
+
+    if purge_workspace and purge_plan is not None:
+        purge_result = purge_workspace_files(purge_plan)
+        if purge_result.removed_paths:
+            removed_names = ", ".join(p.name for p in purge_result.removed_paths)
+            safe_echo(
+                f"Purged workspace items in {purge_result.workspace_dir}: {removed_names}"
+            )
+        else:
+            safe_echo(f"No Faramir workspace files found to purge in {purge_result.workspace_dir}.")
+        if purge_result.errors:
+            for err_msg in purge_result.errors:
+                safe_echo(f"Purge error: {err_msg}", err=True)
+            raise typer.Exit(code=1)
+
+    if plan.windows_self_locked:
+        render_windows_self_lock_handoff(plan, rich_enabled=rich_enabled)
+        return
+
+    exit_code = execute_subprocess_plan(plan)
+    if exit_code != 0:
+        raise typer.Exit(code=exit_code)
 
 
 if __name__ == "__main__":

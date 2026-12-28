@@ -1886,9 +1886,31 @@ class FaramirTuiApp(App[None]):
         if not self._config.sources:
             self._notify_safe("No sources configured.", severity="warning")
             return
-        self._notify_safe(f"Running {len(self._config.sources)} configured source(s)...")
-        token = self._begin_active_job(f"scraping {len(self._config.sources)} sources")
+        total = len(self._config.sources)
+        eff_conc = min(self._config.max_concurrency, total)
+        conc_suffix = f" (concurrency={eff_conc})" if eff_conc > 1 else ""
+        self._notify_safe(f"Running {total} configured source(s){conc_suffix}...")
+        token = self._begin_active_job(f"scraping {total} sources{conc_suffix}")
         self._run_sources_worker(None, token)
+
+    @staticmethod
+    def _format_run_activity_line(
+        run: ScrapeRun,
+        *,
+        progress_prefix: str = "",
+    ) -> tuple[LogLevel, str]:
+        lvl: LogLevel = "ok" if run.status.value == "succeeded" else "warn"
+        ah_suffix = ""
+        if run.run_meta.get("auto_heal_mode"):
+            ah_status = run.run_meta.get("auto_heal_status") or "unknown"
+            ah_rec = run.run_meta.get("auto_heal_items_recovered", 0)
+            ah_suffix = f" auto_heal={ah_status} recovered={ah_rec}"
+        line = (
+            f"{progress_prefix}{run.source_id}: status={run.status.value} "
+            f"fetched={run.items_fetched} upserted={run.items_upserted} "
+            f"deduped={run.items_deduped} dropped={run.items_dropped}{ah_suffix}"
+        )
+        return lvl, line
 
     @work(thread=True, exclusive=True, group="scrape")
     def _run_sources_worker(
@@ -1896,6 +1918,7 @@ class FaramirTuiApp(App[None]):
         targets: tuple[SourceConfig, ...] | None,
         cancel_token: CancellationToken,
     ) -> None:
+        streamed_progress = False
         try:
             with self._container_factory(
                 self._config,
@@ -1918,10 +1941,43 @@ class FaramirTuiApp(App[None]):
                         ),
                     )
                 else:
+                    enabled_count = sum(
+                        1 for src in self._config.sources if bool(getattr(src, "enabled", True))
+                    )
+                    effective_concurrency = (
+                        min(self._config.max_concurrency, enabled_count)
+                        if enabled_count > 1
+                        else 1
+                    )
+                    progress_lock = threading.Lock()
+                    completed = 0
+                    streamed_progress = enabled_count > 1
+
+                    def _on_source_complete(run: ScrapeRun) -> None:
+                        nonlocal completed
+                        with progress_lock:
+                            completed += 1
+                            prefix = f"[{completed}/{enabled_count}] "
+                            lvl, msg = self._format_run_activity_line(
+                                run,
+                                progress_prefix=prefix,
+                            )
+                            with contextlib.suppress(Exception):
+                                self.call_from_thread(self._append_activity, lvl, msg)
+
+                    worker_factory = (
+                        self._container_factory
+                        if self._container_factory is not build_container
+                        else None
+                    )
                     runs = run_configured_sources(
                         container,
+                        concurrency=effective_concurrency,
+                        browser_concurrency=self._config.max_browser_concurrency,
                         cancel_token=cancel_token,
                         environ=self._environ,
+                        on_source_complete=_on_source_complete if streamed_progress else None,
+                        worker_container_factory=worker_factory,
                     )
         except JobCancelledError:
             self.call_from_thread(self._on_job_cancelled)
@@ -1936,23 +1992,23 @@ class FaramirTuiApp(App[None]):
         finally:
             self._end_active_job_from_thread(cancel_token)
 
-        self.call_from_thread(self._after_runs_completed, runs)
+        self.call_from_thread(
+            self._after_runs_completed,
+            runs,
+            already_logged=streamed_progress,
+        )
 
-    def _after_runs_completed(self, runs: tuple[ScrapeRun, ...]) -> None:
+    def _after_runs_completed(
+        self,
+        runs: tuple[ScrapeRun, ...],
+        *,
+        already_logged: bool = False,
+    ) -> None:
         self._refresh_all_panels()
-        for run in runs:
-            lvl: LogLevel = "ok" if run.status.value == "succeeded" else "warn"
-            ah_suffix = ""
-            if run.run_meta.get("auto_heal_mode"):
-                ah_status = run.run_meta.get("auto_heal_status") or "unknown"
-                ah_rec = run.run_meta.get("auto_heal_items_recovered", 0)
-                ah_suffix = f" auto_heal={ah_status} recovered={ah_rec}"
-            self._append_activity(
-                lvl,
-                f"{run.source_id}: status={run.status.value} "
-                f"fetched={run.items_fetched} upserted={run.items_upserted} "
-                f"deduped={run.items_deduped} dropped={run.items_dropped}{ah_suffix}",
-            )
+        if not already_logged:
+            for run in runs:
+                lvl, msg = self._format_run_activity_line(run)
+                self._append_activity(lvl, msg)
         total_upserted = sum(run.items_upserted for run in runs)
         summary = f"Completed {len(runs)} run(s), upserted {total_upserted}"
         self.recent_notifications.append(summary)

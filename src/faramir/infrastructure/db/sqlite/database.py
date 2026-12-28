@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import weakref
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -139,17 +140,62 @@ class _SqliteConnection:
         self._conn.close()
 
 
+class _LockBox:
+    """Weakly-referenceable holder for a per-file-path reentrant SQLite write lock."""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+
+
+_FILE_LOCKS_GUARD = threading.Lock()
+_FILE_LOCKS: weakref.WeakValueDictionary[Path, _LockBox] = weakref.WeakValueDictionary()
+_WAL_VERIFIED_PATHS: set[Path] = set()
+
+
+def _get_file_lock_box(path: Path) -> _LockBox:
+    resolved = path.resolve(strict=False)
+    with _FILE_LOCKS_GUARD:
+        box = _FILE_LOCKS.get(resolved)
+        if box is None:
+            box = _LockBox()
+            _FILE_LOCKS[resolved] = box
+        return box
+
+
+def _is_wal_verified(path: Path) -> bool:
+    resolved = path.resolve(strict=False)
+    with _FILE_LOCKS_GUARD:
+        return resolved in _WAL_VERIFIED_PATHS and path.is_file()
+
+
+def _mark_wal_verified(path: Path) -> None:
+    resolved = path.resolve(strict=False)
+    with _FILE_LOCKS_GUARD:
+        if len(_WAL_VERIFIED_PATHS) > 512:
+            _WAL_VERIFIED_PATHS.clear()
+        _WAL_VERIFIED_PATHS.add(resolved)
+
+
 class SqliteDatabase:
     """Synchronous, thread-safe SQLite backend satisfying ConnectionPoolLike and ClosablePool."""
 
-    def __init__(self, database_url: str, *, busy_timeout_ms: int = 5000) -> None:
+    def __init__(self, database_url: str, *, busy_timeout_ms: int = 15000) -> None:
         if busy_timeout_ms < 0:
             raise ValueError("busy_timeout_ms must be >= 0")
         self._database_url = database_url
         self._target: Literal[":memory:"] | Path = parse_sqlite_url(database_url)
         self._busy_timeout_ms = busy_timeout_ms
         self._timeout_seconds = max(1.0, busy_timeout_ms / 1000.0)
-        self._write_lock = threading.RLock()
+        self._lock_box: _LockBox | None = None
+        if self._target == ":memory:":
+            self._write_lock = threading.RLock()
+        else:
+            self._lock_box = _get_file_lock_box(self._target)
+            self._write_lock = self._lock_box.lock
+        self._conns_lock = threading.Lock()
+        self._thread_conns: dict[int, sqlite3.Connection] = {}
         self._closed = False
         self._memory_conn: sqlite3.Connection | None = None
 
@@ -157,11 +203,18 @@ class SqliteDatabase:
             self._memory_conn = self._open_raw_connection()
         else:
             self._target.parent.mkdir(parents=True, exist_ok=True)
-            init_conn = self._open_raw_connection()
-            try:
-                init_conn.execute("PRAGMA journal_mode = WAL")
-            finally:
-                init_conn.close()
+            if not _is_wal_verified(self._target):
+                with self._write_lock:
+                    if not _is_wal_verified(self._target):
+                        init_conn = self._open_raw_connection()
+                        try:
+                            mode_row = init_conn.execute("PRAGMA journal_mode").fetchone()
+                            current_mode = str(mode_row[0]).lower() if mode_row else ""
+                            if current_mode != "wal":
+                                init_conn.execute("PRAGMA journal_mode = WAL")
+                        finally:
+                            init_conn.close()
+                        _mark_wal_verified(self._target)
 
     @property
     def target(self) -> Literal[":memory:"] | Path:
@@ -175,14 +228,26 @@ class SqliteDatabase:
             isolation_level=None,
             check_same_thread=False,
         )
+        conn.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
         return conn
+
+    def _get_thread_connection(self) -> sqlite3.Connection:
+        tid = threading.get_ident()
+        with self._conns_lock:
+            if self._closed:
+                raise RuntimeError("SqliteDatabase is closed")
+            existing = self._thread_conns.get(tid)
+            if existing is not None:
+                return existing
+            conn = self._open_raw_connection()
+            self._thread_conns[tid] = conn
+            return conn
 
     @contextmanager
     def connection(self) -> Iterator[_SqliteConnection]:
-        """Borrow a connection with context-managed cursor() support (ConnectionPoolLike)."""
+        """Borrow a thread-local connection with context-managed cursor() support."""
         if self._target == ":memory:":
             with self._write_lock:
                 if self._closed or self._memory_conn is None:
@@ -190,13 +255,8 @@ class SqliteDatabase:
                 yield _SqliteConnection(self._memory_conn)
             return
 
-        if self._closed:
-            raise RuntimeError("SqliteDatabase is closed")
-        raw_conn = self._open_raw_connection()
-        try:
-            yield _SqliteConnection(raw_conn)
-        finally:
-            raw_conn.close()
+        raw_conn = self._get_thread_connection()
+        yield _SqliteConnection(raw_conn)
 
     @contextmanager
     def transaction(self) -> Iterator[_SqliteConnection]:
@@ -208,44 +268,35 @@ class SqliteDatabase:
                 if self._memory_conn is None:
                     raise RuntimeError("SqliteDatabase is closed")
                 raw_conn = self._memory_conn
-                conn = _SqliteConnection(raw_conn)
-                raw_conn.execute("BEGIN IMMEDIATE")
-                try:
-                    yield conn
-                except Exception:
-                    if raw_conn.in_transaction:
-                        raw_conn.execute("ROLLBACK")
-                    raise
-                else:
-                    if raw_conn.in_transaction:
-                        raw_conn.execute("COMMIT")
-                return
+            else:
+                raw_conn = self._get_thread_connection()
 
-            raw_conn = self._open_raw_connection()
-            try:
-                conn = _SqliteConnection(raw_conn)
+            conn = _SqliteConnection(raw_conn)
+            started_tx = not raw_conn.in_transaction
+            if started_tx:
                 raw_conn.execute("BEGIN IMMEDIATE")
-                try:
-                    yield conn
-                except Exception:
-                    if raw_conn.in_transaction:
-                        raw_conn.execute("ROLLBACK")
-                    raise
-                else:
-                    if raw_conn.in_transaction:
-                        raw_conn.execute("COMMIT")
-            finally:
-                raw_conn.close()
+            try:
+                yield conn
+            except Exception:
+                if started_tx and raw_conn.in_transaction:
+                    raw_conn.execute("ROLLBACK")
+                raise
+            else:
+                if started_tx and raw_conn.in_transaction:
+                    raw_conn.execute("COMMIT")
 
     def close(self) -> None:
-        """Idempotently close persistent in-memory connections and mark the database closed."""
-        with self._write_lock:
+        """Idempotently close all thread-local and in-memory SQLite connections."""
+        with self._write_lock, self._conns_lock:
             if self._closed:
                 return
             self._closed = True
             if self._memory_conn is not None:
                 self._memory_conn.close()
                 self._memory_conn = None
+            for conn in self._thread_conns.values():
+                conn.close()
+            self._thread_conns.clear()
 
     def __enter__(self) -> SqliteDatabase:
         return self

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ import typer
 from rich import box
 from rich.console import Console
 from rich.markup import escape
+from rich.panel import Panel
 from rich.table import Table
 
 from faramir.connectors.discovery import DiscoveryPreview
@@ -20,6 +22,13 @@ from faramir.domain.memory import SitePlaybook
 from faramir.domain.models import Mention, ScrapeRun
 from faramir.harness.fixture_runner import FixtureCaseResult
 from faramir.interfaces.doctor import DoctorReport
+from faramir.interfaces.self_manage import (
+    CommandExecutionPlan,
+    UpdateCheckResult,
+    WorkspacePurgePlan,
+)
+
+_CONSOLE_LOCK = threading.Lock()
 
 _STATUS_STYLES: dict[str, str] = {
     "succeeded": "bold green",
@@ -160,6 +169,13 @@ def _print(out: Console, *objects: object, **kwargs: Any) -> None:
     out.print(*objects, **kwargs)
 
 
+def safe_echo(message: str, *, err: bool = False) -> None:
+    """Thread-safe, CP1252-safe console echo helper for concurrent workers."""
+    stream = sys.stderr if err else sys.stdout
+    with _CONSOLE_LOCK:
+        typer.echo(_sanitize_for_stream(message, stream), err=err)
+
+
 def render_runs_summary(
     runs: Sequence[ScrapeRun],
     *,
@@ -167,33 +183,34 @@ def render_runs_summary(
     console: Console | None = None,
 ) -> None:
     """Render `faramir run` outcomes as exact plain text or a Rich table."""
-    if not rich_enabled:
+    with _CONSOLE_LOCK:
+        if not rich_enabled:
+            for scrape_run in runs:
+                typer.echo(
+                    f"{scrape_run.source_id}: status={scrape_run.status.value} "
+                    f"fetched={scrape_run.items_fetched} upserted={scrape_run.items_upserted} "
+                    f"deduped={scrape_run.items_deduped} dropped={scrape_run.items_dropped}"
+                )
+            return
+
+        table = Table(title="Scrape Run Summary", box=box.ROUNDED)
+        table.add_column("source_id", style="bold")
+        table.add_column("status")
+        table.add_column("fetched", justify="right")
+        table.add_column("upserted", justify="right")
+        table.add_column("deduped", justify="right")
+        table.add_column("dropped", justify="right")
+
         for scrape_run in runs:
-            typer.echo(
-                f"{scrape_run.source_id}: status={scrape_run.status.value} "
-                f"fetched={scrape_run.items_fetched} upserted={scrape_run.items_upserted} "
-                f"deduped={scrape_run.items_deduped} dropped={scrape_run.items_dropped}"
+            table.add_row(
+                escape(scrape_run.source_id),
+                _format_status_badge(scrape_run.status.value),
+                str(scrape_run.items_fetched),
+                str(scrape_run.items_upserted),
+                str(scrape_run.items_deduped),
+                str(scrape_run.items_dropped),
             )
-        return
-
-    table = Table(title="Scrape Run Summary", box=box.ROUNDED)
-    table.add_column("source_id", style="bold")
-    table.add_column("status")
-    table.add_column("fetched", justify="right")
-    table.add_column("upserted", justify="right")
-    table.add_column("deduped", justify="right")
-    table.add_column("dropped", justify="right")
-
-    for scrape_run in runs:
-        table.add_row(
-            escape(scrape_run.source_id),
-            _format_status_badge(scrape_run.status.value),
-            str(scrape_run.items_fetched),
-            str(scrape_run.items_upserted),
-            str(scrape_run.items_deduped),
-            str(scrape_run.items_dropped),
-        )
-    _print(_resolve_rich_console(console), table)
+        _print(_resolve_rich_console(console), table)
 
 
 def render_verify_results(
@@ -922,3 +939,189 @@ def render_bulk_add_summary(
         )
     _print(out, table)
     _print(out, _safe(summary_line))
+
+
+def render_update_check(
+    result: UpdateCheckResult,
+    *,
+    rich_enabled: bool = False,
+    console: Console | None = None,
+) -> None:
+    """Render `faramir update --check` version status cleanly without mutating anything."""
+    status_label = (
+        "Update available"
+        if result.status == "update_available"
+        else ("Up to date" if result.status == "up_to_date" else "Check failed")
+    )
+    if not rich_enabled:
+        lines = [
+            f"Current version: {result.current_version}",
+            f"Latest version:  {result.latest_version or '-'}",
+            f"Status:          {status_label} ({result.source_label})",
+        ]
+        if result.error:
+            lines.append(f"Error:           {result.error}")
+        if result.upgrade_command:
+            lines.append(f"Upgrade command: {result.upgrade_command}")
+        for line in lines:
+            safe_echo(line)
+        return
+
+    out = _resolve_rich_console(console)
+    target_stream = getattr(out, "file", sys.stdout)
+
+    def _safe(text: str) -> str:
+        return escape(_sanitize_for_stream(text, target_stream))
+
+    badge_style = (
+        "bold yellow"
+        if result.status == "update_available"
+        else ("bold green" if result.status == "up_to_date" else "bold red")
+    )
+    body_lines = [
+        f"[bold]Current version:[/bold] {_safe(result.current_version)}",
+        f"[bold]Latest version:[/bold]  {_safe(result.latest_version or '-')}",
+        f"[bold]Status:[/bold]          [{badge_style}]{_safe(status_label)}[/{badge_style}] "
+        f"[dim]({_safe(result.source_label)})[/dim]",
+    ]
+    if result.error:
+        body_lines.append(f"[bold red]Error:[/bold red]           {_safe(result.error)}")
+    if result.upgrade_command:
+        body_lines.append(
+            f"[bold]Upgrade command:[/bold] [cyan]{_safe(result.upgrade_command)}[/cyan]"
+        )
+    with _CONSOLE_LOCK:
+        _print(out, Panel("\n".join(body_lines), title="Faramir Update Check", box=box.ROUNDED))
+
+
+def render_windows_self_lock_handoff(
+    plan: CommandExecutionPlan,
+    *,
+    rich_enabled: bool = False,
+    console: Console | None = None,
+) -> None:
+    """Explain Windows running-.exe lock cleanly and print the single follow-up command."""
+    action_label = "upgrade" if plan.action == "update" else "uninstall"
+    explanation = (
+        f"Windows locks the running faramir.exe while it is active, so Faramir cannot "
+        f"{action_label} itself in-place (os error 5 / 32)."
+    )
+    instruction = "Run this single command immediately after Faramir exits:"
+    if not rich_enabled:
+        safe_echo(f"Windows self-lock protection ({plan.install_info.method}):")
+        safe_echo(f"  {explanation}")
+        safe_echo(f"  {instruction}")
+        safe_echo(f"  {plan.command_str}")
+        return
+
+    out = _resolve_rich_console(console)
+    target_stream = getattr(out, "file", sys.stdout)
+
+    def _safe(text: str) -> str:
+        return escape(_sanitize_for_stream(text, target_stream))
+
+    body = (
+        f"{_safe(explanation)}\n\n"
+        f"[bold]{_safe(instruction)}[/bold]\n"
+        f"[bold cyan]{_safe(plan.command_str)}[/bold cyan]"
+    )
+    with _CONSOLE_LOCK:
+        _print(
+            out,
+            Panel(
+                body,
+                title=f"Run After Exit ({_safe(plan.install_info.method)})",
+                box=box.ROUNDED,
+                border_style="yellow",
+            ),
+        )
+
+
+def render_self_manage_plan(
+    plan: CommandExecutionPlan,
+    *,
+    dry_run: bool = False,
+    purge_plan: WorkspacePurgePlan | None = None,
+    purge_workspace: bool = False,
+    rich_enabled: bool = False,
+    console: Console | None = None,
+) -> None:
+    """Render detected install info, exact command, and optional workspace purge preview."""
+    info = plan.install_info
+    origin_desc = (
+        f"{info.origin_kind} ({info.origin_url})" if info.origin_url else info.origin_kind
+    )
+    title_prefix = "Dry Run: " if dry_run else ""
+    action_title = "Update" if plan.action == "update" else "Uninstall"
+    if not rich_enabled:
+        safe_echo(f"{title_prefix}Faramir {action_title}")
+        safe_echo(f"  Install method: {info.method}")
+        safe_echo(f"  Origin:         {origin_desc}")
+        safe_echo(f"  Version:        {info.current_version}")
+        if plan.refused_reason:
+            safe_echo(f"  Notice:         {plan.refused_reason}")
+            for line in plan.guidance:
+                safe_echo(f"  Suggested:      {line}")
+        else:
+            safe_echo(f"  Command:        {plan.command_str}")
+        if plan.action == "uninstall":
+            if purge_workspace and purge_plan is not None:
+                if purge_plan.has_targets:
+                    names = ", ".join(p.name for p in purge_plan.all_targets)
+                    safe_echo(
+                        f"  Workspace data: WOULD PURGE ({purge_plan.workspace_dir}): {names}"
+                        if dry_run
+                        else f"  Workspace data: PURGE ({purge_plan.workspace_dir}): {names}"
+                    )
+                else:
+                    safe_echo(
+                        f"  Workspace data: nothing to purge in {purge_plan.workspace_dir}"
+                    )
+            else:
+                safe_echo("  Workspace data: preserved (pass --purge-workspace to remove)")
+        return
+
+    out = _resolve_rich_console(console)
+    target_stream = getattr(out, "file", sys.stdout)
+
+    def _safe(text: str) -> str:
+        return escape(_sanitize_for_stream(text, target_stream))
+
+    lines = [
+        f"[bold]Install method:[/bold] {_safe(info.method)}",
+        f"[bold]Origin:[/bold]         {_safe(origin_desc)}",
+        f"[bold]Version:[/bold]        {_safe(info.current_version)}",
+    ]
+    if plan.refused_reason:
+        lines.append(f"[bold yellow]Notice:[/bold yellow]         {_safe(plan.refused_reason)}")
+        for line in plan.guidance:
+            lines.append(f"[bold]Suggested:[/bold]      [cyan]{_safe(line)}[/cyan]")
+    else:
+        lines.append(f"[bold]Command:[/bold]        [cyan]{_safe(plan.command_str)}[/cyan]")
+    if plan.action == "uninstall":
+        if purge_workspace and purge_plan is not None:
+            if purge_plan.has_targets:
+                names = ", ".join(p.name for p in purge_plan.all_targets)
+                label = "WOULD PURGE" if dry_run else "PURGE"
+                lines.append(
+                    f"[bold yellow]Workspace data:[/bold yellow] {label} "
+                    f"({_safe(str(purge_plan.workspace_dir))}): {_safe(names)}"
+                )
+            else:
+                lines.append(
+                    f"[bold]Workspace data:[/bold] nothing to purge in "
+                    f"{_safe(str(purge_plan.workspace_dir))}"
+                )
+        else:
+            lines.append(
+                "[bold]Workspace data:[/bold] preserved (pass --purge-workspace to remove)"
+            )
+    with _CONSOLE_LOCK:
+        _print(
+            out,
+            Panel(
+                "\n".join(lines),
+                title=f"{title_prefix}Faramir {action_title}",
+                box=box.ROUNDED,
+            ),
+        )
