@@ -182,11 +182,15 @@ class FileSiteMemoryStore:
         if resolved is None:
             return None
         domain_key, target = resolved
-        if not target.is_file():
+        lock_path = target.parent / f"{target.name}.lock"
+        if not target.parent.is_dir() or (not target.exists() and not lock_path.exists()):
             return None
 
         try:
-            raw_text = read_text_with_retry(target, encoding="utf-8")
+            with cross_process_file_lock(target):
+                raw_text = read_text_with_retry(target, encoding="utf-8")
+        except FileNotFoundError:
+            return None
         except (OSError, UnicodeDecodeError) as exc:
             logger.warning("Failed to read playbook %s: %s", target, exc)
             return None

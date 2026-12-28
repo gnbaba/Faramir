@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from faramir.domain.contracts import DataContract
@@ -21,6 +21,106 @@ from faramir.pipeline.tagger import TagRule
 _LOGGER = logging.getLogger(__name__)
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 _TRUTHY_FLAG_VALUES = frozenset({"1", "true", "yes"})
+
+LLM_SHADOW_ENV_KEYS: tuple[str, ...] = (
+    "FARAMIR_LLM_API_KEY",
+    "FARAMIR_LLM_BASE_URL",
+    "FARAMIR_LLM_MODEL",
+)
+
+# Captured at import time before load_dotenv_if_present() mutates os.environ.
+_INHERITED_OS_LLM_ENV: dict[str, str] = {
+    key: os.environ[key]
+    for key in LLM_SHADOW_ENV_KEYS
+    if os.environ.get(key, "").strip()
+}
+
+
+def get_inherited_os_llm_env() -> dict[str, str]:
+    """Return a copy of the LLM env vars inherited from the parent OS environment."""
+    return dict(_INHERITED_OS_LLM_ENV)
+
+
+def set_inherited_os_llm_env_for_test(snapshot: Mapping[str, str] | None) -> dict[str, str]:
+    """Replace the inherited OS LLM env snapshot (for deterministic tests), returning previous."""
+    previous = dict(_INHERITED_OS_LLM_ENV)
+    _INHERITED_OS_LLM_ENV.clear()
+    if snapshot is not None:
+        for key in LLM_SHADOW_ENV_KEYS:
+            val = snapshot.get(key, "")
+            if val.strip():
+                _INHERITED_OS_LLM_ENV[key] = val
+    return previous
+
+
+def detect_llm_env_shadowing(
+    env_path: Path | None,
+    *,
+    inherited_os_env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Return FARAMIR_LLM_* variable names where parent OS env shadows a sibling .env file.
+
+    Never returns raw secret values.
+    """
+    if env_path is None or not env_path.is_file():
+        return []
+    try:
+        parsed_dotenv = dotenv_values(env_path)
+    except OSError as exc:
+        _LOGGER.warning("Skipping unreadable .env file %s (%s)", env_path, type(exc).__name__)
+        return []
+
+    os_source: Mapping[str, str] = (
+        _INHERITED_OS_LLM_ENV if inherited_os_env is None else inherited_os_env
+    )
+    shadowed: list[str] = []
+    for key in LLM_SHADOW_ENV_KEYS:
+        os_val = str(os_source.get(key, "") or "").strip()
+        dotenv_val = str(parsed_dotenv.get(key, "") or "").strip()
+        if os_val and dotenv_val:
+            shadowed.append(key)
+    return shadowed
+
+
+def detect_active_os_llm_overrides(
+    *,
+    inherited_os_env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Return FARAMIR_LLM_* variable names currently set in the inherited OS environment."""
+    os_source: Mapping[str, str] = (
+        _INHERITED_OS_LLM_ENV if inherited_os_env is None else inherited_os_env
+    )
+    return [
+        key
+        for key in LLM_SHADOW_ENV_KEYS
+        if str(os_source.get(key, "") or "").strip()
+    ]
+
+
+def resolve_llm_key_source(
+    env_path: Path | None,
+    *,
+    active_environ: Mapping[str, str] | None = None,
+    inherited_os_env: Mapping[str, str] | None = None,
+) -> Literal["os_env", ".env", "unset"]:
+    """Determine whether FARAMIR_LLM_API_KEY comes from os_env, .env, or is unset."""
+    env = os.environ if active_environ is None else active_environ
+    active_key = str(env.get("FARAMIR_LLM_API_KEY", "") or "").strip()
+    if not active_key:
+        return "unset"
+    os_source: Mapping[str, str] = (
+        _INHERITED_OS_LLM_ENV if inherited_os_env is None else inherited_os_env
+    )
+    if str(os_source.get("FARAMIR_LLM_API_KEY", "") or "").strip():
+        return "os_env"
+    if env_path is not None and env_path.is_file():
+        try:
+            dotenv_key = str(dotenv_values(env_path).get("FARAMIR_LLM_API_KEY", "") or "").strip()
+            if dotenv_key:
+                return ".env"
+        except OSError:
+            pass
+    return "os_env"
 
 
 def get_faramir_home(*, environ: Mapping[str, str] | None = None) -> Path:
