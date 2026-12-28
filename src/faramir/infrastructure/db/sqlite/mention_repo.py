@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -79,6 +79,141 @@ _SELECT_MENTION_COLS = (
     "published_at, fetched_at, title, body, rating, tags, content_hash, "
     "simhash, near_dup_cluster_id, selector_version, raw_meta, schema_preset, extra_fields"
 )
+
+_ALLOWED_COMPILE_CORE_COLS: frozenset[str] = frozenset(
+    {
+        "source_id",
+        "external_id",
+        "canonical_url",
+        "thread_id",
+        "author_handle",
+        "published_at",
+        "fetched_at",
+        "title",
+        "body",
+        "rating",
+        "tags",
+        "content_hash",
+        "simhash",
+        "near_dup_cluster_id",
+        "selector_version",
+        "schema_preset",
+    }
+)
+
+_COMPILE_ORDER_SQL: dict[str, str] = {
+    "published_desc": "ORDER BY published_at DESC, id DESC",
+    "fetched_desc": "ORDER BY fetched_at DESC",
+    "source_asc": "ORDER BY source_id ASC, fetched_at ASC, external_id ASC",
+}
+
+
+def _build_sqlite_filter_clause(
+    *,
+    source_id: str | None = None,
+    source_ids: Sequence[str] | None = None,
+    presets: Sequence[str] | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    tag: str | None = None,
+    tags: Sequence[str] | None = None,
+    search: str | None = None,
+) -> tuple[bool, str, list[Any]]:
+    """Build SQLite WHERE clause and params; returns (empty_result, where_clause, params)."""
+    since_str = format_utc(since) if since is not None else None
+    until_str = format_utc(until) if until is not None else None
+
+    cleaned_source_ids: list[str] | None = None
+    if source_ids is not None:
+        cleaned_source_ids = list(dict.fromkeys(s.strip() for s in source_ids if s.strip()))
+        if not cleaned_source_ids:
+            return True, "", []
+
+    cleaned_presets: list[str] | None = None
+    if presets is not None:
+        cleaned_presets = list(dict.fromkeys(p.strip() for p in presets if p.strip()))
+        if not cleaned_presets:
+            return True, "", []
+
+    cleaned_tags: list[str] | None = None
+    if tags is not None:
+        cleaned_tags = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
+        if not cleaned_tags:
+            return True, "", []
+
+    conditions: list[str] = []
+    params: list[Any] = []
+    if source_id is not None:
+        conditions.append("source_id = ?")
+        params.append(source_id)
+    if cleaned_source_ids is not None:
+        placeholders = ", ".join("?" for _ in cleaned_source_ids)
+        conditions.append(f"source_id IN ({placeholders})")
+        params.extend(cleaned_source_ids)
+    if cleaned_presets is not None:
+        placeholders = ", ".join("?" for _ in cleaned_presets)
+        conditions.append(f"schema_preset IN ({placeholders})")
+        params.extend(cleaned_presets)
+    if since_str is not None:
+        conditions.append("fetched_at >= ?")
+        params.append(since_str)
+    if until_str is not None:
+        conditions.append("fetched_at <= ?")
+        params.append(until_str)
+    if tag is not None and tag.strip():
+        conditions.append(
+            "EXISTS (SELECT 1 FROM json_each(mentions.tags) WHERE json_each.value = ?)"
+        )
+        params.append(tag.strip())
+    if cleaned_tags is not None:
+        placeholders = ", ".join("?" for _ in cleaned_tags)
+        conditions.append(
+            "EXISTS (SELECT 1 FROM json_each(mentions.tags) "
+            f"WHERE json_each.value IN ({placeholders}))"
+        )
+        params.extend(cleaned_tags)
+    if search is not None and search.strip():
+        pattern = f"%{_escape_like(search.strip())}%"
+        conditions.append(
+            "(LOWER(COALESCE(title, '')) LIKE LOWER(?) ESCAPE '\\' "
+            "OR LOWER(body) LIKE LOWER(?) ESCAPE '\\')"
+        )
+        params.extend((pattern, pattern))
+
+    where_clause = f"WHERE {' AND '.join(conditions)} " if conditions else ""
+    return False, where_clause, params
+
+
+def _make_sqlite_compile_converter(col_name: str) -> Any:
+    if col_name == "published_at":
+        return lambda raw: parse_utc_opt(str(raw)) if raw is not None else None
+    if col_name == "fetched_at":
+        return lambda raw: parse_utc(str(raw)) if raw is not None else None
+    if col_name == "rating":
+        return lambda raw: float(raw) if raw is not None else None
+    if col_name == "simhash":
+        return lambda raw: from_pg_bigint(int(raw)) if raw is not None else None
+    if col_name == "content_hash":
+        return lambda raw: str(raw).strip() if raw is not None else None
+    if col_name == "tags":
+        def _conv_tags(raw: Any) -> tuple[str, ...]:
+            if raw is None or raw == "[]":
+                return ()
+            parsed = json.loads(str(raw))
+            return tuple(str(tag) for tag in parsed) if isinstance(parsed, list) else ()
+
+        return _conv_tags
+    if col_name == "extra_fields":
+        def _conv_extra(raw: Any) -> dict[str, Any]:
+            if raw is None or raw == "{}":
+                return {}
+            parsed = json.loads(str(raw))
+            return dict(parsed) if isinstance(parsed, dict) else {}
+
+        return _conv_extra
+    if col_name == "schema_preset":
+        return lambda raw: str(raw) if raw is not None else "mention"
+    return lambda raw: raw if raw is None or type(raw) is str else str(raw)
 
 
 def _escape_like(value: str) -> str:
@@ -225,77 +360,135 @@ class SqliteMentionRepository:
         if isinstance(offset, bool) or offset < 0:
             raise ValueError("offset must be >= 0")
 
-        since_str = format_utc(since) if since is not None else None
-        until_str = format_utc(until) if until is not None else None
-
-        cleaned_source_ids: list[str] | None = None
-        if source_ids is not None:
-            cleaned_source_ids = list(dict.fromkeys(s.strip() for s in source_ids if s.strip()))
-            if not cleaned_source_ids:
-                return ()
-
-        cleaned_presets: list[str] | None = None
-        if presets is not None:
-            cleaned_presets = list(dict.fromkeys(p.strip() for p in presets if p.strip()))
-            if not cleaned_presets:
-                return ()
-
-        cleaned_tags: list[str] | None = None
-        if tags is not None:
-            cleaned_tags = list(dict.fromkeys(t.strip() for t in tags if t.strip()))
-            if not cleaned_tags:
-                return ()
-
-        conditions: list[str] = []
-        params: list[Any] = []
-        if source_id is not None:
-            conditions.append("source_id = ?")
-            params.append(source_id)
-        if cleaned_source_ids is not None:
-            placeholders = ", ".join("?" for _ in cleaned_source_ids)
-            conditions.append(f"source_id IN ({placeholders})")
-            params.extend(cleaned_source_ids)
-        if cleaned_presets is not None:
-            placeholders = ", ".join("?" for _ in cleaned_presets)
-            conditions.append(f"schema_preset IN ({placeholders})")
-            params.extend(cleaned_presets)
-        if since_str is not None:
-            conditions.append("fetched_at >= ?")
-            params.append(since_str)
-        if until_str is not None:
-            conditions.append("fetched_at <= ?")
-            params.append(until_str)
-        if tag is not None and tag.strip():
-            conditions.append(
-                "EXISTS (SELECT 1 FROM json_each(mentions.tags) WHERE json_each.value = ?)"
-            )
-            params.append(tag.strip())
-        if cleaned_tags is not None:
-            placeholders = ", ".join("?" for _ in cleaned_tags)
-            conditions.append(
-                "EXISTS (SELECT 1 FROM json_each(mentions.tags) "
-                f"WHERE json_each.value IN ({placeholders}))"
-            )
-            params.extend(cleaned_tags)
-        if search is not None and search.strip():
-            pattern = f"%{_escape_like(search.strip())}%"
-            conditions.append(
-                "(LOWER(COALESCE(title, '')) LIKE LOWER(?) ESCAPE '\\' "
-                "OR LOWER(body) LIKE LOWER(?) ESCAPE '\\')"
-            )
-            params.extend((pattern, pattern))
+        empty_result, where_clause, params = _build_sqlite_filter_clause(
+            source_id=source_id,
+            source_ids=source_ids,
+            presets=presets,
+            since=since,
+            until=until,
+            tag=tag,
+            tags=tags,
+            search=search,
+        )
+        if empty_result:
+            return ()
         params.extend((limit, offset))
 
-        where_clause = f"WHERE {' AND '.join(conditions)} " if conditions else ""
         sql = (
             f"SELECT {_SELECT_MENTION_COLS} FROM mentions "
             f"{where_clause}"
-            "ORDER BY published_at DESC NULLS LAST, id DESC LIMIT ? OFFSET ?"
+            "ORDER BY published_at DESC, id DESC LIMIT ? OFFSET ?"
         )
         with self._db.connection() as conn, conn.cursor() as cur:
             cur.execute(sql, tuple(params))
             rows = cur.fetchall()
         return tuple(_row_to_mention(row) for row in rows)
+
+    def list_extra_field_keys_for_query(
+        self,
+        *,
+        source_ids: Sequence[str] | None = None,
+        presets: Sequence[str] | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        tags: Sequence[str] | None = None,
+        search: str | None = None,
+        limit: int = 1000,
+        sort_order: str = "fetched_desc",
+    ) -> tuple[str, ...]:
+        """Discover distinct extra_fields keys strictly within the filtered/limited slice."""
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit must be >= 1")
+        empty_result, where_clause, params = _build_sqlite_filter_clause(
+            source_ids=source_ids,
+            presets=presets,
+            since=since,
+            until=until,
+            tags=tags,
+            search=search,
+        )
+        if empty_result:
+            return ()
+        order_sql = _COMPILE_ORDER_SQL.get(sort_order, _COMPILE_ORDER_SQL["fetched_desc"])
+        params.append(limit)
+        sql = (
+            "SELECT DISTINCT json_each.key FROM ("
+            f"SELECT extra_fields FROM mentions {where_clause}{order_sql} LIMIT ?"
+            ") AS sub, json_each(sub.extra_fields) "
+            "WHERE sub.extra_fields IS NOT NULL AND sub.extra_fields != '{}' "
+            "ORDER BY json_each.key ASC"
+        )
+        with self._db.connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            rows = cur.fetchall()
+        return tuple(str(row[0]) for row in rows if row[0] is not None)
+
+    def iter_compile_rows(
+        self,
+        *,
+        core_columns: Sequence[str],
+        include_extra_fields: bool = False,
+        source_ids: Sequence[str] | None = None,
+        presets: Sequence[str] | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        tags: Sequence[str] | None = None,
+        search: str | None = None,
+        sort_order: str = "fetched_desc",
+        limit: int | None = None,
+        batch_size: int = 2000,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream lightweight projected row dicts via fetchmany without constructing Mentions."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+        if limit is not None and (isinstance(limit, bool) or limit < 1):
+            raise ValueError("limit must be >= 1")
+
+        empty_result, where_clause, params = _build_sqlite_filter_clause(
+            source_ids=source_ids,
+            presets=presets,
+            since=since,
+            until=until,
+            tags=tags,
+            search=search,
+        )
+        if empty_result:
+            return
+
+        select_cols: list[str] = ["source_id", "canonical_url", "near_dup_cluster_id"]
+        for col in core_columns:
+            if col not in _ALLOWED_COMPILE_CORE_COLS:
+                raise ValueError(f"Invalid core column: {col!r}")
+            if col not in select_cols:
+                select_cols.append(col)
+        if include_extra_fields:
+            select_cols.append("extra_fields")
+
+        order_sql = _COMPILE_ORDER_SQL.get(sort_order, _COMPILE_ORDER_SQL["fetched_desc"])
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = " LIMIT ?"
+            params.append(limit)
+
+        sql = (
+            f"SELECT {', '.join(select_cols)} FROM mentions "
+            f"{where_clause}{order_sql}{limit_sql}"
+        )
+        col_converters = tuple(
+            (idx, col_name, _make_sqlite_compile_converter(col_name))
+            for idx, col_name in enumerate(select_cols)
+        )
+        with self._db.connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            while True:
+                batch = cur.fetchmany(batch_size)
+                if not batch:
+                    break
+                for raw_row in batch:
+                    yield {
+                        col_name: conv(raw_row[idx])
+                        for idx, col_name, conv in col_converters
+                    }
 
     def list_extra_field_keys(
         self,

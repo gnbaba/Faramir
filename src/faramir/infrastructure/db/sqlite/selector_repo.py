@@ -202,6 +202,38 @@ class SqliteSelectorRepository:
         with self._db.connection() as conn, conn.cursor() as cur:
             return _fetch_active(cur, source_id)
 
+    def get_active_by_sources(
+        self,
+        source_ids: Sequence[str] | None = None,
+    ) -> dict[str, SelectorVersionRecord]:
+        """Return currently active selector versions keyed by source_id in O(1) queries."""
+        results: dict[str, SelectorVersionRecord] = {}
+        with self._db.connection() as conn, conn.cursor() as cur:
+            if source_ids is None:
+                cur.execute(
+                    f"SELECT {_SELECT_COLS} FROM selector_versions WHERE is_active = 1"
+                )
+                for row in cur.fetchall():
+                    rec = _row_to_record(row)
+                    results[rec.source_id] = rec
+                return results
+
+            cleaned = list(dict.fromkeys(s.strip() for s in source_ids if s.strip()))
+            if not cleaned:
+                return {}
+            for offset in range(0, len(cleaned), 900):
+                chunk = cleaned[offset : offset + 900]
+                placeholders = ", ".join("?" for _ in chunk)
+                cur.execute(
+                    f"SELECT {_SELECT_COLS} FROM selector_versions "
+                    f"WHERE is_active = 1 AND source_id IN ({placeholders})",
+                    tuple(chunk),
+                )
+                for row in cur.fetchall():
+                    rec = _row_to_record(row)
+                    results[rec.source_id] = rec
+        return results
+
     def list_history(self, source_id: str, limit: int = 10) -> Sequence[SelectorVersionRecord]:
         """Return recent selector versions for source_id ordered newest first."""
         if isinstance(limit, bool) or limit < 1:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import statistics
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -171,6 +171,57 @@ class SqliteRunRepository:
             run_count=len(counts),
             median_items=float(statistics.median(counts)),
         )
+
+    def get_volume_baselines_by_sources(
+        self,
+        source_ids: Sequence[str] | None = None,
+        days: int = 7,
+    ) -> dict[str, VolumeBaseline]:
+        """Compute historical healthy volume baselines for multiple sources in O(1) queries."""
+        if isinstance(days, bool) or days < 1:
+            raise ValueError("days must be >= 1")
+
+        cutoff_str = format_utc(datetime.now(UTC) - timedelta(days=days))
+        grouped: dict[str, list[int]] = {}
+        cleaned: list[str] | None = None
+        if source_ids is not None:
+            cleaned = list(dict.fromkeys(s.strip() for s in source_ids if s.strip()))
+            if not cleaned:
+                return {}
+            for sid in cleaned:
+                grouped[sid] = []
+
+        with self._db.connection() as conn, conn.cursor() as cur:
+            if cleaned is None:
+                cur.execute(
+                    "SELECT source_id, items_fetched FROM scrape_runs "
+                    "WHERE status = 'succeeded' AND started_at >= ?",
+                    (cutoff_str,),
+                )
+                for sid_raw, count_raw in cur.fetchall():
+                    grouped.setdefault(str(sid_raw), []).append(int(count_raw))
+            else:
+                for offset in range(0, len(cleaned), 900):
+                    chunk = cleaned[offset : offset + 900]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    cur.execute(
+                        "SELECT source_id, items_fetched FROM scrape_runs "
+                        f"WHERE status = 'succeeded' AND started_at >= ? "
+                        f"AND source_id IN ({placeholders})",
+                        (cutoff_str, *chunk),
+                    )
+                    for sid_raw, count_raw in cur.fetchall():
+                        grouped.setdefault(str(sid_raw), []).append(int(count_raw))
+
+        return {
+            sid: VolumeBaseline(
+                source_id=sid,
+                window_days=days,
+                run_count=len(counts),
+                median_items=float(statistics.median(counts)) if counts else 0.0,
+            )
+            for sid, counts in grouped.items()
+        }
 
     def get_latest_runs_by_source(self, source_id: str | None = None) -> Mapping[str, ScrapeRun]:
         """Return the most recent ScrapeRun per source_id."""

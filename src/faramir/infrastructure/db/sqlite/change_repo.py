@@ -186,6 +186,59 @@ class SqliteChangeEventRepository:
             row = cur.fetchone()
         return int(row[0]) if row is not None else 0
 
+    def count_changes_by_sources(
+        self,
+        source_ids: Sequence[str] | None = None,
+        *,
+        since: datetime | None = None,
+    ) -> dict[str, int]:
+        """Return change event counts grouped by source_id in O(1) queries."""
+        counts: dict[str, int] = {}
+        since_str = format_utc(since) if since is not None else None
+        cleaned: list[str] | None = None
+        if source_ids is not None:
+            cleaned = list(dict.fromkeys(s.strip() for s in source_ids if s.strip()))
+            if not cleaned:
+                return {}
+            for sid in cleaned:
+                counts[sid] = 0
+
+        with self._db.connection() as conn, conn.cursor() as cur:
+            if cleaned is None:
+                if since_str is not None:
+                    cur.execute(
+                        "SELECT source_id, COUNT(*) FROM change_events "
+                        "WHERE detected_at >= ? GROUP BY source_id",
+                        (since_str,),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT source_id, COUNT(*) FROM change_events GROUP BY source_id"
+                    )
+                for sid_raw, cnt in cur.fetchall():
+                    counts[str(sid_raw)] = int(cnt)
+            else:
+                for offset in range(0, len(cleaned), 900):
+                    chunk = cleaned[offset : offset + 900]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    if since_str is not None:
+                        cur.execute(
+                            "SELECT source_id, COUNT(*) FROM change_events "
+                            f"WHERE detected_at >= ? AND source_id IN ({placeholders}) "
+                            "GROUP BY source_id",
+                            (since_str, *chunk),
+                        )
+                    else:
+                        cur.execute(
+                            "SELECT source_id, COUNT(*) FROM change_events "
+                            f"WHERE source_id IN ({placeholders}) "
+                            "GROUP BY source_id",
+                            tuple(chunk),
+                        )
+                    for sid_raw, cnt in cur.fetchall():
+                        counts[str(sid_raw)] = int(cnt)
+        return counts
+
     def record_presence_and_find_removals(
         self,
         *,

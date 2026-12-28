@@ -4,7 +4,7 @@ import sqlite3
 import threading
 import weakref
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
@@ -105,6 +105,9 @@ class _SqliteCursor:
     def fetchone(self) -> tuple[Any, ...] | None:
         row = self._cursor.fetchone()
         return tuple(row) if row is not None else None
+
+    def fetchmany(self, size: int = 1000) -> list[tuple[Any, ...]]:
+        return [tuple(row) for row in self._cursor.fetchmany(size)]
 
     def fetchall(self) -> list[tuple[Any, ...]]:
         return [tuple(row) for row in self._cursor.fetchall()]
@@ -231,6 +234,7 @@ class SqliteDatabase:
         conn.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA journal_size_limit = 67108864")
         return conn
 
     def _get_thread_connection(self) -> sqlite3.Connection:
@@ -294,9 +298,25 @@ class SqliteDatabase:
             if self._memory_conn is not None:
                 self._memory_conn.close()
                 self._memory_conn = None
-            for conn in self._thread_conns.values():
-                conn.close()
+            conns = list(self._thread_conns.values())
             self._thread_conns.clear()
+            if conns:
+                for conn in conns[:-1]:
+                    conn.close()
+                last_conn = conns[-1]
+                if self._target != ":memory:":
+                    with suppress(sqlite3.OperationalError):
+                        last_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                last_conn.close()
+            elif self._target != ":memory:" and self._target.is_file():
+                wal_path = Path(f"{self._target}-wal")
+                if wal_path.is_file() and wal_path.stat().st_size > 0:
+                    with suppress(sqlite3.OperationalError):
+                        chk_conn = self._open_raw_connection()
+                        try:
+                            chk_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        finally:
+                            chk_conn.close()
 
     def __enter__(self) -> SqliteDatabase:
         return self
