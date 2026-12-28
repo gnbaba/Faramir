@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import contextlib
+import email.utils
 import json
 import logging
 import math
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
@@ -24,6 +27,7 @@ from faramir.domain.exceptions import (
 )
 from faramir.domain.healing import FailureReport, LlmProbeResult, RepairProposal, truncate_utf8
 from faramir.domain.html_cleaner import extract_llm_dom_snippet
+from faramir.domain.llm_catalog import api_key_fingerprint, scrub_secrets
 from faramir.domain.models import RawDocument, validate_http_url
 from faramir.domain.schemas import (
     ExtractionPreset,
@@ -32,6 +36,7 @@ from faramir.domain.schemas import (
 )
 from faramir.domain.selectors import ALLOWED_TRANSFORMS, SelectorConfig
 from faramir.infrastructure.config import parse_selector_yaml
+from faramir.infrastructure.llm.llm_guard import LlmBudgetAndCircuitGuard, RateLimitSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -53,8 +58,20 @@ _YAML_FENCE_BLOCK_RE = re.compile(r"```ya?ml\b\s*(.*?)```", re.DOTALL | re.IGNOR
 _FENCE_BLOCK_RE = re.compile(r"```(?:[a-zA-Z0-9_-]+)?\s*(.*?)```", re.DOTALL)
 _MAX_PROVIDER_ERROR_BODY_CHARS = 4_096
 _MAX_PROVIDER_ERROR_DETAIL_CHARS = 160
-_CREDENTIAL_TOKEN_RE = re.compile(
-    r"(?i:\bbearer\s+[A-Za-z0-9._~+/=-]+)|\b(?:sk-|nvapi-|ghp_|AIza)[A-Za-z0-9._-]+"
+_MIN_RETRY_AFTER_SECONDS = 0.5
+_MAX_RETRY_AFTER_SECONDS = 30.0
+_OPENROUTER_AUTH_KEY_TIMEOUT_SECONDS = 5.0
+_LOCAL_MOCK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+_QUOTA_EXHAUSTION_SIGNALS: tuple[str, ...] = (
+    "insufficient_quota",
+    "billing_hard_limit",
+    "credit balance is too low",
+    "out of credits",
+    "exceeded your current quota",
+    "quota exceeded",
+    "account_deactivated",
+    "payment required",
+    "plan limit",
 )
 _CONTROL_AND_SPACE_RE = re.compile(r"[\x00-\x1f\x7f\s]+")
 _DEGRADED_PROVIDER_MARKERS = (
@@ -627,10 +644,98 @@ def _extract_sanitized_provider_error(response: httpx.Response) -> str:
     if not candidate.strip():
         return ""
     cleaned = _CONTROL_AND_SPACE_RE.sub(" ", candidate).strip()
-    cleaned = _CREDENTIAL_TOKEN_RE.sub("[redacted]", cleaned)
+    cleaned = scrub_secrets(cleaned, replacement="[redacted]")
     cleaned = cleaned.encode("ascii", errors="ignore").decode("ascii")
     cleaned = _CONTROL_AND_SPACE_RE.sub(" ", cleaned).strip()
     return cleaned[:_MAX_PROVIDER_ERROR_DETAIL_CHARS].rstrip()
+
+
+def _extract_scrubbed_error_body(
+    response: httpx.Response,
+    active_secret: str | None = None,
+) -> str:
+    try:
+        raw_text = response.text[:_MAX_PROVIDER_ERROR_BODY_CHARS]
+    except Exception:
+        return ""
+    if not raw_text.strip():
+        return ""
+    secrets = (active_secret,) if active_secret else ()
+    return scrub_secrets(raw_text, secrets, replacement="[redacted]")
+
+
+def _is_quota_exhausted_body(text: str) -> bool:
+    if not text:
+        return False
+    lowered = text.lower()
+    return any(signal in lowered for signal in _QUOTA_EXHAUSTION_SIGNALS)
+
+
+def _parse_header_int(headers: httpx.Headers, name: str) -> int | None:
+    raw = headers.get(name)
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        val = int(float(cleaned))
+    except ValueError:
+        return None
+    return val if val >= 0 else None
+
+
+def _parse_retry_after_seconds(
+    headers: httpx.Headers,
+    *,
+    now: datetime | None = None,
+) -> float | None:
+    """Parse numeric or RFC 7231 HTTP-date Retry-After header, clamped to [0.5, 30.0]s."""
+    raw = headers.get("retry-after")
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+
+    try:
+        numeric = float(cleaned)
+    except ValueError:
+        numeric = None
+
+    if numeric is not None:
+        if not math.isfinite(numeric):
+            return None
+        return max(_MIN_RETRY_AFTER_SECONDS, min(_MAX_RETRY_AFTER_SECONDS, numeric))
+
+    try:
+        parsed_dt = email.utils.parsedate_to_datetime(cleaned)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if parsed_dt is None:
+        return None
+    if parsed_dt.tzinfo is None:
+        parsed_dt = parsed_dt.replace(tzinfo=UTC)
+    ref_now = (now or datetime.now(UTC)).astimezone(UTC)
+    delta = (parsed_dt.astimezone(UTC) - ref_now).total_seconds()
+    return max(_MIN_RETRY_AFTER_SECONDS, min(_MAX_RETRY_AFTER_SECONDS, delta))
+
+
+def _extract_rate_limit_snapshot(headers: httpx.Headers) -> RateLimitSnapshot | None:
+    rem_req = _parse_header_int(headers, "x-ratelimit-remaining-requests")
+    lim_req = _parse_header_int(headers, "x-ratelimit-limit-requests")
+    rem_tok = _parse_header_int(headers, "x-ratelimit-remaining-tokens")
+    lim_tok = _parse_header_int(headers, "x-ratelimit-limit-tokens")
+    retry_after = _parse_retry_after_seconds(headers)
+    if all(v is None for v in (rem_req, lim_req, rem_tok, lim_tok, retry_after)):
+        return None
+    return RateLimitSnapshot(
+        remaining_requests=rem_req,
+        limit_requests=lim_req,
+        remaining_tokens=rem_tok,
+        limit_tokens=lim_tok,
+        retry_after_seconds=retry_after,
+    )
 
 
 def _is_provider_degraded_error(detail: str) -> bool:
@@ -646,6 +751,8 @@ def _raise_for_llm_status(
     action: str,
     *,
     provider_detail: str = "",
+    raw_error_body: str = "",
+    retry_after_seconds: float | None = None,
 ) -> NoReturn:
     if provider_detail:
         logger.warning(
@@ -665,13 +772,32 @@ def _raise_for_llm_status(
             status_code=status_code,
             action_hint=(
                 f"API key rejected (HTTP {status_code}){detail_suffix}. "
-                "Press 'k' to check your BYOK API key."
+                "Press 'k' or run 'faramir llm set' to check your BYOK API key."
+            ),
+        )
+    if status_code == 402:
+        raise LlmPermanentError(
+            LlmErrorCategory.QUOTA_EXHAUSTED,
+            status_code=402,
+            action_hint=(
+                f"LLM billing/credits exhausted (HTTP 402){detail_suffix}. "
+                "Top up credits or switch provider/key with 'faramir llm set'."
             ),
         )
     if status_code == 429:
+        if _is_quota_exhausted_body(raw_error_body) or _is_quota_exhausted_body(provider_detail):
+            raise LlmPermanentError(
+                LlmErrorCategory.QUOTA_EXHAUSTED,
+                status_code=429,
+                action_hint=(
+                    f"LLM quota/billing exhausted (HTTP 429){detail_suffix}. "
+                    "Top up credits or rotate key with 'faramir llm set'."
+                ),
+            )
         raise LlmTransientError(
             LlmErrorCategory.RATE_LIMITED,
             status_code=429,
+            retry_after_seconds=retry_after_seconds,
             action_hint=(
                 f"Rate limited by LLM provider (HTTP 429){detail_suffix}. "
                 "Wait ~30s or switch models ('k')."
@@ -731,12 +857,13 @@ class LlmModelListResult:
     models: tuple[str, ...] = ()
     message: str = ""
     status_code: int | None = None
+    rate_limit: RateLimitSnapshot | None = None
+    error_body: str = ""
 
 
 def _redact_secret(message: str, secret: str | None) -> str:
-    if not secret:
-        return message
-    return message.replace(secret, "[redacted]")
+    secrets = (secret,) if secret else ()
+    return scrub_secrets(message, secrets, replacement="[redacted]")
 
 
 def _read_stream_bounded(response: httpx.Response, max_bytes: int) -> bytes | None:
@@ -811,6 +938,8 @@ def list_llm_models(
     if cleaned_key is not None:
         headers["Authorization"] = f"Bearer {cleaned_key}"
 
+    rate_limit: RateLimitSnapshot | None = None
+    error_body = ""
     try:
         if client is not None:
             with client.stream(
@@ -820,11 +949,17 @@ def list_llm_models(
                 timeout=timeout_seconds,
             ) as response:
                 status = response.status_code
-                raw_bytes = (
-                    _read_stream_bounded(response, max_response_bytes)
-                    if 200 <= status < 300
-                    else b""
-                )
+                rate_limit = _extract_rate_limit_snapshot(response.headers)
+                if 200 <= status < 300:
+                    raw_bytes = _read_stream_bounded(response, max_response_bytes)
+                else:
+                    err_bytes = _read_stream_bounded(response, _MAX_PROVIDER_ERROR_BODY_CHARS)
+                    error_body = (
+                        _redact_secret(err_bytes.decode("utf-8", errors="ignore"), cleaned_key)
+                        if err_bytes
+                        else ""
+                    )
+                    raw_bytes = b""
         else:
             with (
                 httpx.Client(timeout=timeout_seconds) as local_client,
@@ -836,11 +971,17 @@ def list_llm_models(
                 ) as response,
             ):
                 status = response.status_code
-                raw_bytes = (
-                    _read_stream_bounded(response, max_response_bytes)
-                    if 200 <= status < 300
-                    else b""
-                )
+                rate_limit = _extract_rate_limit_snapshot(response.headers)
+                if 200 <= status < 300:
+                    raw_bytes = _read_stream_bounded(response, max_response_bytes)
+                else:
+                    err_bytes = _read_stream_bounded(response, _MAX_PROVIDER_ERROR_BODY_CHARS)
+                    error_body = (
+                        _redact_secret(err_bytes.decode("utf-8", errors="ignore"), cleaned_key)
+                        if err_bytes
+                        else ""
+                    )
+                    raw_bytes = b""
     except httpx.TimeoutException:
         return LlmModelListResult(
             ok=False,
@@ -858,6 +999,7 @@ def list_llm_models(
                 ok=False,
                 message="Model catalog response exceeded 4 MiB limit. Type your Model ID manually.",
                 status_code=status,
+                rate_limit=rate_limit,
             )
         try:
             body: Any = json.loads(raw_bytes.decode("utf-8"))
@@ -867,6 +1009,7 @@ def list_llm_models(
                 models=(),
                 message="Model catalog not listed.",
                 status_code=status,
+                rate_limit=rate_limit,
             )
         host = (urlsplit(normalized_base).hostname or "").lower()
         catalog_listed, models = _extract_model_ids_from_payload(
@@ -879,12 +1022,14 @@ def list_llm_models(
                 models=(),
                 message="Model catalog not listed.",
                 status_code=status,
+                rate_limit=rate_limit,
             )
         return LlmModelListResult(
             ok=True,
             models=models,
             message=f"Found {len(models)} model(s).",
             status_code=status,
+            rate_limit=rate_limit,
         )
 
     if status in (401, 403):
@@ -892,6 +1037,16 @@ def list_llm_models(
             ok=False,
             message=f"Authentication failed (HTTP {status}). Check your API key.",
             status_code=status,
+            rate_limit=rate_limit,
+            error_body=error_body,
+        )
+    if status == 402:
+        return LlmModelListResult(
+            ok=False,
+            message="LLM billing/credits exhausted (HTTP 402).",
+            status_code=402,
+            rate_limit=rate_limit,
+            error_body=error_body,
         )
     if status in (404, 405):
         return LlmModelListResult(
@@ -901,12 +1056,136 @@ def list_llm_models(
                 "Type your Model ID manually."
             ),
             status_code=status,
+            rate_limit=rate_limit,
+            error_body=error_body,
         )
     return LlmModelListResult(
         ok=False,
         message=f"Model discovery failed (HTTP {status}).",
         status_code=status,
+        rate_limit=rate_limit,
+        error_body=error_body,
     )
+
+
+def _is_openrouter_endpoint(normalized_base: str) -> bool:
+    parsed = urlsplit(normalized_base)
+    host = (parsed.hostname or "").strip().lower()
+    if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+        return True
+    return host in _LOCAL_MOCK_HOSTS and "/openrouter" in parsed.path.lower()
+
+
+def _probe_openrouter_credits(
+    normalized_base: str,
+    api_key: str,
+    *,
+    client: httpx.Client | None = None,
+) -> tuple[float | None, float | None, str | None]:
+    """Fail-soft GET {base}/auth/key probe returning (remaining_usd, limit_usd, warning)."""
+    parsed = urlsplit(normalized_base)
+    host = (parsed.hostname or "").strip().lower()
+    if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+        auth_url = "https://openrouter.ai/api/v1/auth/key"
+    else:
+        auth_url = f"{normalized_base}/auth/key"
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {api_key}"}
+    try:
+        if client is not None:
+            resp = client.get(
+                auth_url,
+                headers=headers,
+                timeout=_OPENROUTER_AUTH_KEY_TIMEOUT_SECONDS,
+            )
+        else:
+            with httpx.Client(timeout=_OPENROUTER_AUTH_KEY_TIMEOUT_SECONDS) as local_client:
+                resp = local_client.get(
+                    auth_url,
+                    headers=headers,
+                    timeout=_OPENROUTER_AUTH_KEY_TIMEOUT_SECONDS,
+                )
+        if not (200 <= resp.status_code < 300):
+            return None, None, None
+        payload: Any = resp.json()
+    except Exception:
+        logger.debug("OpenRouter /auth/key credit probe failed (fail-soft)", exc_info=True)
+        return None, None, None
+
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return None, None, None
+
+    raw_limit = data.get("limit")
+    raw_remaining = data.get("limit_remaining")
+    raw_usage = data.get("usage")
+
+    limit_usd: float | None = (
+        float(raw_limit)
+        if isinstance(raw_limit, (int, float))
+        and not isinstance(raw_limit, bool)
+        and math.isfinite(float(raw_limit))
+        else None
+    )
+    remaining_usd: float | None = (
+        float(raw_remaining)
+        if isinstance(raw_remaining, (int, float))
+        and not isinstance(raw_remaining, bool)
+        and math.isfinite(float(raw_remaining))
+        else None
+    )
+    if (
+        remaining_usd is None
+        and limit_usd is not None
+        and isinstance(raw_usage, (int, float))
+        and not isinstance(raw_usage, bool)
+        and math.isfinite(float(raw_usage))
+    ):
+        remaining_usd = max(0.0, limit_usd - float(raw_usage))
+
+    warning: str | None = None
+    if (
+        limit_usd is not None
+        and limit_usd > 0.0
+        and remaining_usd is not None
+        and (remaining_usd / limit_usd) <= 0.15
+    ):
+        pct = round((remaining_usd / limit_usd) * 100)
+        warning = (
+            f"Low OpenRouter credits: ${remaining_usd:.2f}/${limit_usd:.2f} "
+            f"({pct}% remaining)"
+        )
+    return remaining_usd, limit_usd, warning
+
+
+def _format_probe_telemetry_suffix(
+    rate_limit: RateLimitSnapshot | None,
+    credit_balance_usd: float | None,
+    credit_limit_usd: float | None,
+) -> str:
+    parts: list[str] = []
+    if rate_limit is not None:
+        if rate_limit.remaining_requests is not None:
+            if rate_limit.limit_requests is not None:
+                parts.append(
+                    f"rate-limit req={rate_limit.remaining_requests}/{rate_limit.limit_requests}"
+                )
+            else:
+                parts.append(f"rate-limit req={rate_limit.remaining_requests}")
+        if rate_limit.remaining_tokens is not None:
+            if rate_limit.limit_tokens is not None:
+                parts.append(
+                    f"tok={rate_limit.remaining_tokens}/{rate_limit.limit_tokens}"
+                )
+            else:
+                parts.append(f"tok={rate_limit.remaining_tokens}")
+    if credit_balance_usd is not None:
+        if credit_limit_usd is not None:
+            parts.append(f"credits=${credit_balance_usd:.2f}/${credit_limit_usd:.2f} remaining")
+        else:
+            parts.append(f"credits=${credit_balance_usd:.2f} remaining")
+    if not parts:
+        return ""
+    return " [" + "; ".join(parts) + "]"
 
 
 def probe_llm_endpoint(
@@ -916,45 +1195,84 @@ def probe_llm_endpoint(
     *,
     timeout_seconds: float = 8.0,
     client: httpx.Client | None = None,
+    guard: LlmBudgetAndCircuitGuard | None = None,
 ) -> LlmProbeResult:
-    """Zero-token GET {base_url}/models connectivity and catalog probe."""
+    """Zero-token GET {base_url}/models connectivity, rate-limit, and OpenRouter credit probe."""
+    cleaned_key = api_key.strip() if api_key and api_key.strip() else None
     listed = list_llm_models(
         base_url,
-        api_key,
+        cleaned_key,
         timeout_seconds=timeout_seconds,
         client=client,
     )
     status = listed.status_code
+    rate_limit = listed.rate_limit
 
     if listed.ok:
+        if guard is not None:
+            guard.reset_circuit_breaker()
+        credit_balance_usd: float | None = None
+        credit_limit_usd: float | None = None
+        warnings: list[str] = []
+        if rate_limit is not None:
+            rl_warn = rate_limit.low_quota_warning()
+            if rl_warn:
+                warnings.append(rl_warn)
+                if guard is not None:
+                    guard.record_rate_limit_warning(rate_limit)
+
+        try:
+            normalized_base = _normalize_base_url(base_url)
+        except ValueError:
+            normalized_base = ""
+        if cleaned_key and normalized_base and _is_openrouter_endpoint(normalized_base):
+            credit_balance_usd, credit_limit_usd, credit_warn = _probe_openrouter_credits(
+                normalized_base,
+                cleaned_key,
+                client=client,
+            )
+            if credit_warn:
+                warnings.append(credit_warn)
+
+        telemetry_suffix = _format_probe_telemetry_suffix(
+            rate_limit, credit_balance_usd, credit_limit_usd
+        )
+        combined_warning = "; ".join(warnings) if warnings else None
+
         catalog_listed = listed.message.startswith("Found ")
         if catalog_listed:
             target_model = model.strip()
             if not target_model:
-                return LlmProbeResult(
-                    ok=True,
-                    message="Connected ✓ (model catalog listed)",
-                    model_found=None,
-                    status_code=status,
+                base_msg = "Connected ✓ (model catalog listed)"
+                model_found: bool | None = None
+            elif target_model in listed.models:
+                base_msg = "Connected ✓ (model found in catalog)"
+                model_found = True
+            else:
+                base_msg = (
+                    f"Connected ✓ (warning: model '{target_model}' not listed in /models)"
                 )
-            if target_model in listed.models:
-                return LlmProbeResult(
-                    ok=True,
-                    message="Connected ✓ (model found in catalog)",
-                    model_found=True,
-                    status_code=status,
-                )
-            return LlmProbeResult(
-                ok=True,
-                message=f"Connected ✓ (warning: model '{target_model}' not listed in /models)",
-                model_found=False,
-                status_code=status,
-            )
+                model_found = False
+        else:
+            base_msg = "Connected ✓ (model catalog not listed)"
+            model_found = None
+
         return LlmProbeResult(
             ok=True,
-            message="Connected ✓ (model catalog not listed)",
-            model_found=None,
+            message=f"{base_msg}{telemetry_suffix}",
+            model_found=model_found,
             status_code=status,
+            rate_limit_remaining_requests=(
+                rate_limit.remaining_requests if rate_limit else None
+            ),
+            rate_limit_limit_requests=(rate_limit.limit_requests if rate_limit else None),
+            rate_limit_remaining_tokens=(
+                rate_limit.remaining_tokens if rate_limit else None
+            ),
+            rate_limit_limit_tokens=(rate_limit.limit_tokens if rate_limit else None),
+            credit_balance_usd=credit_balance_usd,
+            credit_limit_usd=credit_limit_usd,
+            warning=combined_warning,
         )
 
     if status is None:
@@ -975,6 +1293,13 @@ def probe_llm_endpoint(
             status_code=status,
             category=LlmErrorCategory.AUTH_FAILED,
         )
+    if status == 402:
+        return LlmProbeResult(
+            ok=False,
+            message="LLM billing/credits exhausted (HTTP 402). Top up credits or switch key.",
+            status_code=402,
+            category=LlmErrorCategory.QUOTA_EXHAUSTED,
+        )
     if status == 404:
         return LlmProbeResult(
             ok=False,
@@ -990,6 +1315,13 @@ def probe_llm_endpoint(
             category=LlmErrorCategory.MODEL_GONE,
         )
     if status == 429:
+        if _is_quota_exhausted_body(listed.error_body):
+            return LlmProbeResult(
+                ok=False,
+                message="LLM quota/billing exhausted (HTTP 429). Top up credits or rotate key.",
+                status_code=429,
+                category=LlmErrorCategory.QUOTA_EXHAUSTED,
+            )
         return LlmProbeResult(
             ok=False,
             message="Rate limited by LLM provider (HTTP 429). Wait ~30s and retry.",
@@ -1096,6 +1428,7 @@ def probe_llm_completion(
         _extract_sanitized_provider_error(response),
         cleaned_key,
     )
+    raw_error_body = _extract_scrubbed_error_body(response, cleaned_key)
     detail_suffix = f": {provider_detail}" if provider_detail else ""
     if status in (401, 403):
         return LlmProbeResult(
@@ -1107,7 +1440,27 @@ def probe_llm_completion(
             status_code=status,
             category=LlmErrorCategory.AUTH_FAILED,
         )
+    if status == 402:
+        return LlmProbeResult(
+            ok=False,
+            message=_redact_secret(
+                f"LLM billing/credits exhausted (HTTP 402){detail_suffix}.",
+                cleaned_key,
+            ),
+            status_code=402,
+            category=LlmErrorCategory.QUOTA_EXHAUSTED,
+        )
     if status == 429:
+        if _is_quota_exhausted_body(raw_error_body) or _is_quota_exhausted_body(provider_detail):
+            return LlmProbeResult(
+                ok=False,
+                message=_redact_secret(
+                    f"LLM quota/billing exhausted (HTTP 429){detail_suffix}.",
+                    cleaned_key,
+                ),
+                status_code=429,
+                category=LlmErrorCategory.QUOTA_EXHAUSTED,
+            )
         return LlmProbeResult(
             ok=False,
             message=_redact_secret(
@@ -1174,6 +1527,7 @@ class OpenAICompatibleRepairer:
         disable_thinking: bool = False,
         cancel_token: CancellationToken | None = None,
         deadline_monotonic: float | None = None,
+        guard: LlmBudgetAndCircuitGuard | None = None,
     ) -> None:
         self._endpoint = _normalize_endpoint(base_url)
         cleaned_model = model.strip()
@@ -1210,6 +1564,8 @@ class OpenAICompatibleRepairer:
         self._reasoning_effort = cleaned_reasoning_effort
         self._cancel_token = cancel_token
         self._deadline_monotonic = deadline_monotonic
+        self._guard = guard
+        self._api_key_fp = api_key_fingerprint(self._api_key)
         host = (urlsplit(self._endpoint).hostname or "").lower()
         self._send_disable_thinking = bool(disable_thinking) or host == _NVIDIA_API_HOST
 
@@ -1314,6 +1670,9 @@ class OpenAICompatibleRepairer:
         prefer_json: bool = False,
         timeout_seconds: float | None = None,
     ) -> RepairProposal | None:
+        if self._guard is not None:
+            self._guard.check_before_call(self._api_key_fp)
+
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self._api_key is not None:
             headers["Authorization"] = f"Bearer {self._api_key}"
@@ -1340,18 +1699,53 @@ class OpenAICompatibleRepairer:
             action,
             timeout_seconds=timeout_seconds,
         )
+        rate_limit_snapshot = _extract_rate_limit_snapshot(response.headers)
+        if rate_limit_snapshot is not None:
+            rl_warn = rate_limit_snapshot.low_quota_warning()
+            if rl_warn:
+                logger.warning("LLM %s rate-limit warning for %s: %s", action, source_id, rl_warn)
+                if self._guard is not None:
+                    self._guard.record_rate_limit_warning(rate_limit_snapshot)
+
         if not (200 <= response.status_code < 300):
             provider_detail = _redact_secret(
                 _extract_sanitized_provider_error(response), self._api_key
             )
-            _raise_for_llm_status(
-                response.status_code,
-                source_id,
-                action,
-                provider_detail=provider_detail,
+            raw_error_body = _extract_scrubbed_error_body(response, self._api_key)
+            retry_after = (
+                rate_limit_snapshot.retry_after_seconds
+                if rate_limit_snapshot is not None
+                else None
             )
+            try:
+                _raise_for_llm_status(
+                    response.status_code,
+                    source_id,
+                    action,
+                    provider_detail=provider_detail,
+                    raw_error_body=raw_error_body,
+                    retry_after_seconds=retry_after,
+                )
+            except LlmPermanentError as perm_exc:
+                if self._guard is not None and perm_exc.category in (
+                    LlmErrorCategory.AUTH_FAILED,
+                    LlmErrorCategory.QUOTA_EXHAUSTED,
+                ):
+                    secrets = (self._api_key,) if self._api_key else ()
+                    self._guard.record_permanent_failure(
+                        perm_exc.category,
+                        perm_exc.action_hint,
+                        self._api_key_fp,
+                        active_secrets=secrets,
+                    )
+                raise
 
-        return self._parse_response(response, source_id, prefer_json=prefer_json)
+        return self._parse_response(
+            response,
+            source_id,
+            prefer_json=prefer_json,
+            rate_limit_snapshot=rate_limit_snapshot,
+        )
 
     def _send_with_optional_fallback(
         self,
@@ -1462,6 +1856,7 @@ class OpenAICompatibleRepairer:
         source_id: str,
         *,
         prefer_json: bool = False,
+        rate_limit_snapshot: RateLimitSnapshot | None = None,
     ) -> RepairProposal | None:
         try:
             body: Any = response.json()
@@ -1471,6 +1866,18 @@ class OpenAICompatibleRepairer:
 
         if not isinstance(body, dict):
             return None
+
+        prompt_tokens, completion_tokens, total_tokens = self._extract_usage_tokens(body)
+        if self._guard is not None:
+            guard_warning = self._guard.record_success(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                rate_limit_snapshot=rate_limit_snapshot,
+            )
+            if guard_warning:
+                logger.warning("LLM budget/quota warning for %s: %s", source_id, guard_warning)
+
         choices = body.get("choices")
         if not isinstance(choices, list) or not choices:
             return None
@@ -1588,3 +1995,21 @@ class OpenAICompatibleRepairer:
             rationale=rationale,
             confidence=confidence,
         )
+
+    @staticmethod
+    def _extract_usage_tokens(body: Mapping[str, Any]) -> tuple[int, int, int]:
+        usage = body.get("usage")
+        if not isinstance(usage, dict):
+            return 0, 0, 0
+
+        def _non_neg_int(val: Any) -> int:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                return 0
+            return val
+
+        prompt = _non_neg_int(usage.get("prompt_tokens"))
+        completion = _non_neg_int(usage.get("completion_tokens"))
+        total = _non_neg_int(usage.get("total_tokens"))
+        if total == 0:
+            total = prompt + completion
+        return prompt, completion, total
