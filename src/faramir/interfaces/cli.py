@@ -80,7 +80,11 @@ from faramir.infrastructure.config import (
 from faramir.infrastructure.db import create_pool, run_migrations
 from faramir.infrastructure.db.sqlite import SqliteDatabase, run_sqlite_migrations
 from faramir.infrastructure.exports import CsvExporter, JsonlExporter, write_compiled_dataset
-from faramir.infrastructure.exports.compile_writers import render_compiled_text
+from faramir.infrastructure.exports.compile_writers import (
+    STREAMABLE_COMPILE_FORMATS,
+    render_compiled_text,
+    write_compiled_stream,
+)
 from faramir.infrastructure.http.curl_cffi_fetcher import is_curl_cffi_available
 from faramir.infrastructure.memory_store import FileSiteMemoryStore
 from faramir.infrastructure.presets import (
@@ -2562,7 +2566,7 @@ def compile_mentions(
     ] = None,
     limit: Annotated[
         int | None,
-        typer.Option("--limit", help="Maximum compiled rows (1..10000)."),
+        typer.Option("--limit", help="Maximum compiled rows (1..250000)."),
     ] = None,
     fmt: Annotated[
         str | None,
@@ -2664,8 +2668,8 @@ def compile_mentions(
             "Expected --sort to be 'published_desc', 'fetched_desc', or 'source_asc'."
         ) from exc
 
-    if limit is not None and not (1 <= limit <= 10_000):
-        raise typer.BadParameter("Expected --limit to be between 1 and 10000.")
+    if limit is not None and not (1 <= limit <= 250_000):
+        raise typer.BadParameter("Expected --limit to be between 1 and 250000.")
 
     parsed_change_tokens = _split_multi_flag(change_type)
     parsed_change_types: tuple[ChangeEventType, ...] | None = None
@@ -2758,8 +2762,23 @@ def compile_mentions(
                 change_repo=db.change_repo,
                 run_repo=db.run_repo,
             )
-            dataset = compiler.preview(effective_recipe)
-        result = write_compiled_dataset(dataset, effective_recipe, destination)
+            if (
+                effective_recipe.format in STREAMABLE_COMPILE_FORMATS
+                and not effective_recipe.filters.changed_only
+            ):
+                stream = compiler.stream(effective_recipe)
+                result = write_compiled_stream(
+                    stream.columns,
+                    stream.rows,
+                    effective_recipe,
+                    destination,
+                    sources_fn=lambda: tuple(stream.sources_included),
+                    duplicates_removed_fn=lambda: stream.duplicates_removed,
+                    warnings=stream.warnings,
+                )
+            else:
+                dataset = compiler.preview(effective_recipe)
+                result = write_compiled_dataset(dataset, effective_recipe, destination)
         saved_recipe_path: Path | None = None
         if save_recipe_slug is not None:
             saved_recipe_path = save_recipe(recipes_dir, effective_recipe)

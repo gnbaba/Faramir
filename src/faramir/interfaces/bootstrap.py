@@ -119,7 +119,11 @@ from faramir.infrastructure.db.sqlite import (
     run_sqlite_migrations,
 )
 from faramir.infrastructure.exports.compile_writers import write_compiled_dataset
-from faramir.infrastructure.exports.file_exporter import atomic_write_file
+from faramir.infrastructure.file_lock import (
+    atomic_write_text_safe,
+    cross_process_file_lock,
+    read_text_with_retry,
+)
 from faramir.infrastructure.http import (
     CompliantHttpFetcher,
     DomainRateLimiter,
@@ -637,19 +641,20 @@ def build_initial_config_yaml(
 
 def write_config_safely(yaml_text: str, destination: Path, *, force: bool = False) -> Path:
     """Validate starter YAML via a temporary directory before atomically writing destination."""
-    if destination.exists() and not force:
-        raise FileExistsError(f"Config file already exists: {destination}")
+    with cross_process_file_lock(destination):
+        if destination.exists() and not force:
+            raise FileExistsError(f"Config file already exists: {destination}")
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_path = Path(tmp_dir) / "config.yaml"
-        tmp_path.write_text(yaml_text, encoding="utf-8")
-        load_app_config(
-            tmp_path,
-            environ={"DATABASE_URL": "postgresql://faramir:faramir@localhost:5432/faramir"},
-        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir) / "config.yaml"
+            tmp_path.write_text(yaml_text, encoding="utf-8")
+            load_app_config(
+                tmp_path,
+                environ={"DATABASE_URL": "postgresql://faramir:faramir@localhost:5432/faramir"},
+            )
 
-    _atomic_write_text(destination, yaml_text)
-    return destination
+        _atomic_write_text(destination, yaml_text)
+        return destination
 
 
 _ENV_PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
@@ -659,26 +664,7 @@ _SOURCES_EMPTY_RE = re.compile(r"^sources:[ \t]*\[\][ \t]*(?:#.*)?$")
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(content)
-            handle.flush()
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path is not None and tmp_path.exists():
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
-        raise
+    atomic_write_text_safe(target, content, newline="")
 
 
 def _dummy_env_for_yaml(yaml_text: str) -> dict[str, str]:
@@ -851,95 +837,96 @@ def append_sources_to_config(
     entries: Sequence[tuple[SourceConfig, str | None, bool]],
 ) -> AppConfig:
     """Atomically append one or more sources + selector YAMLs + JS site memory in one write."""
-    raw_text = config_path.read_text(encoding="utf-8")
-    raw = yaml.safe_load(raw_text)
-    if not isinstance(raw, dict):
-        raise ValueError(f"App config YAML must be a mapping: {config_path}")
+    with cross_process_file_lock(config_path):
+        raw_text = read_text_with_retry(config_path, encoding="utf-8")
+        raw = yaml.safe_load(raw_text)
+        if not isinstance(raw, dict):
+            raise ValueError(f"App config YAML must be a mapping: {config_path}")
 
-    existing_ids: set[str] = set()
-    existing_sources = raw.get("sources")
-    if isinstance(existing_sources, list):
-        for entry in existing_sources:
-            if isinstance(entry, dict) and isinstance(entry.get("source_id"), str):
-                existing_ids.add(entry["source_id"])
+        existing_ids: set[str] = set()
+        existing_sources = raw.get("sources")
+        if isinstance(existing_sources, list):
+            for entry in existing_sources:
+                if isinstance(entry, dict) and isinstance(entry.get("source_id"), str):
+                    existing_ids.add(entry["source_id"])
 
-    if not entries:
-        return load_app_config(
-            config_path,
-            environ={**_dummy_env_for_yaml(raw_text), **os.environ},
-        )
+        if not entries:
+            return load_app_config(
+                config_path,
+                environ={**_dummy_env_for_yaml(raw_text), **os.environ},
+            )
 
-    seen_ids = set(existing_ids)
-    source_dicts: list[dict[str, Any]] = []
-    for source, selector_yaml, _rendered_by_browser in entries:
-        if source.source_id in seen_ids:
-            raise ValueError(f"Duplicate source_id in app config: {source.source_id}")
-        seen_ids.add(source.source_id)
-        if selector_yaml is not None:
-            parse_selector_yaml(selector_yaml)
-        source_dicts.append(
-            _source_config_to_yaml_dict(source, custom_selector_yaml=selector_yaml)
-        )
+        seen_ids = set(existing_ids)
+        source_dicts: list[dict[str, Any]] = []
+        for source, selector_yaml, _rendered_by_browser in entries:
+            if source.source_id in seen_ids:
+                raise ValueError(f"Duplicate source_id in app config: {source.source_id}")
+            seen_ids.add(source.source_id)
+            if selector_yaml is not None:
+                parse_selector_yaml(selector_yaml)
+            source_dicts.append(
+                _source_config_to_yaml_dict(source, custom_selector_yaml=selector_yaml)
+            )
 
-    dumped = yaml.safe_dump(source_dicts, sort_keys=False, allow_unicode=True)
-    candidate_text = _splice_source_block(raw_text, dumped)
+        dumped = yaml.safe_dump(source_dicts, sort_keys=False, allow_unicode=True)
+        candidate_text = _splice_source_block(raw_text, dumped)
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_root = Path(tmp_dir)
-        tmp_cfg = tmp_root / "config.yaml"
-        tmp_cfg.write_text(candidate_text, encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            tmp_cfg = tmp_root / "config.yaml"
+            tmp_cfg.write_text(candidate_text, encoding="utf-8")
 
-        existing_selectors_dir = config_path.parent / "selectors"
-        tmp_selectors_dir = tmp_root / "selectors"
-        if existing_selectors_dir.is_dir():
-            tmp_selectors_dir.mkdir(parents=True, exist_ok=True)
-            for sel_file in existing_selectors_dir.glob("*.yaml"):
-                if sel_file.is_file():
-                    (tmp_selectors_dir / sel_file.name).write_text(
-                        sel_file.read_text(encoding="utf-8"),
+            existing_selectors_dir = config_path.parent / "selectors"
+            tmp_selectors_dir = tmp_root / "selectors"
+            if existing_selectors_dir.is_dir():
+                tmp_selectors_dir.mkdir(parents=True, exist_ok=True)
+                for sel_file in existing_selectors_dir.glob("*.yaml"):
+                    if sel_file.is_file():
+                        (tmp_selectors_dir / sel_file.name).write_text(
+                            read_text_with_retry(sel_file, encoding="utf-8"),
+                            encoding="utf-8",
+                        )
+
+            for source, selector_yaml, _rendered_by_browser in entries:
+                if selector_yaml is not None:
+                    tmp_selectors_dir.mkdir(parents=True, exist_ok=True)
+                    (tmp_selectors_dir / f"{source.source_id}.yaml").write_text(
+                        selector_yaml,
                         encoding="utf-8",
                     )
 
+            load_app_config(tmp_cfg, environ=_dummy_env_for_yaml(candidate_text))
+
         for source, selector_yaml, _rendered_by_browser in entries:
             if selector_yaml is not None:
-                tmp_selectors_dir.mkdir(parents=True, exist_ok=True)
-                (tmp_selectors_dir / f"{source.source_id}.yaml").write_text(
-                    selector_yaml,
-                    encoding="utf-8",
+                selector_dest = config_path.parent / "selectors" / f"{source.source_id}.yaml"
+                _atomic_write_text(selector_dest, selector_yaml)
+
+        _atomic_write_text(config_path, candidate_text)
+
+        memory_dir = config_path.resolve().parent / "memory"
+        memory_store: FileSiteMemoryStore | None = None
+        for source, _selector_yaml, rendered_by_browser in entries:
+            if not rendered_by_browser or source.connector_type == ConnectorType.JSON_API:
+                continue
+            domain = normalize_domain_key(source.base_url)
+            if domain is None:
+                continue
+            if memory_store is None:
+                memory_store = FileSiteMemoryStore(memory_dir)
+            try:
+                memory_store.record_facts(domain, requires_js=True)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to persist requires_js site memory for %s: %s",
+                    domain,
+                    type(exc).__name__,
                 )
 
-        load_app_config(tmp_cfg, environ=_dummy_env_for_yaml(candidate_text))
-
-    for source, selector_yaml, _rendered_by_browser in entries:
-        if selector_yaml is not None:
-            selector_dest = config_path.parent / "selectors" / f"{source.source_id}.yaml"
-            _atomic_write_text(selector_dest, selector_yaml)
-
-    _atomic_write_text(config_path, candidate_text)
-
-    memory_dir = config_path.resolve().parent / "memory"
-    memory_store: FileSiteMemoryStore | None = None
-    for source, _selector_yaml, rendered_by_browser in entries:
-        if not rendered_by_browser or source.connector_type == ConnectorType.JSON_API:
-            continue
-        domain = normalize_domain_key(source.base_url)
-        if domain is None:
-            continue
-        if memory_store is None:
-            memory_store = FileSiteMemoryStore(memory_dir)
-        try:
-            memory_store.record_facts(domain, requires_js=True)
-        except Exception as exc:
-            logger.warning(
-                "Failed to persist requires_js site memory for %s: %s",
-                domain,
-                type(exc).__name__,
-            )
-
-    return load_app_config(
-        config_path,
-        environ={**_dummy_env_for_yaml(candidate_text), **os.environ},
-    )
+        return load_app_config(
+            config_path,
+            environ={**_dummy_env_for_yaml(candidate_text), **os.environ},
+        )
 
 
 def append_source_to_config(
@@ -949,7 +936,8 @@ def append_source_to_config(
     custom_selector_yaml: str | None = None,
 ) -> Path:
     """Append source to config_path preserving comments, validated and written atomically."""
-    append_sources_to_config(config_path, ((source, custom_selector_yaml, False),))
+    with cross_process_file_lock(config_path):
+        append_sources_to_config(config_path, ((source, custom_selector_yaml, False),))
     return config_path
 
 
@@ -1037,42 +1025,43 @@ def remove_source_from_config(
     source_id: str,
 ) -> Path:
     """Remove source_id from config_path preserving comments, validated and written atomically."""
-    raw_text = config_path.read_text(encoding="utf-8")
-    raw = yaml.safe_load(raw_text)
-    if not isinstance(raw, dict):
-        raise ValueError(f"App config YAML must be a mapping: {config_path}")
+    with cross_process_file_lock(config_path):
+        raw_text = read_text_with_retry(config_path, encoding="utf-8")
+        raw = yaml.safe_load(raw_text)
+        if not isinstance(raw, dict):
+            raise ValueError(f"App config YAML must be a mapping: {config_path}")
 
-    existing_sources = raw.get("sources")
-    found = isinstance(existing_sources, list) and any(
-        isinstance(entry, dict) and entry.get("source_id") == source_id
-        for entry in existing_sources
-    )
-    if not found:
-        raise ValueError(f"Unknown source_id: {source_id}")
+        existing_sources = raw.get("sources")
+        found = isinstance(existing_sources, list) and any(
+            isinstance(entry, dict) and entry.get("source_id") == source_id
+            for entry in existing_sources
+        )
+        if not found:
+            raise ValueError(f"Unknown source_id: {source_id}")
 
-    candidate_text = _remove_source_block(raw_text, source_id)
+        candidate_text = _remove_source_block(raw_text, source_id)
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_root = Path(tmp_dir)
-        tmp_cfg = tmp_root / "config.yaml"
-        tmp_cfg.write_text(candidate_text, encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            tmp_cfg = tmp_root / "config.yaml"
+            tmp_cfg.write_text(candidate_text, encoding="utf-8")
 
-        existing_selectors_dir = config_path.parent / "selectors"
-        tmp_selectors_dir = tmp_root / "selectors"
-        if existing_selectors_dir.is_dir():
-            tmp_selectors_dir.mkdir(parents=True, exist_ok=True)
-            for sel_file in existing_selectors_dir.glob("*.yaml"):
-                if sel_file.is_file():
-                    (tmp_selectors_dir / sel_file.name).write_text(
-                        sel_file.read_text(encoding="utf-8"),
-                        encoding="utf-8",
-                    )
+            existing_selectors_dir = config_path.parent / "selectors"
+            tmp_selectors_dir = tmp_root / "selectors"
+            if existing_selectors_dir.is_dir():
+                tmp_selectors_dir.mkdir(parents=True, exist_ok=True)
+                for sel_file in existing_selectors_dir.glob("*.yaml"):
+                    if sel_file.is_file():
+                        (tmp_selectors_dir / sel_file.name).write_text(
+                            read_text_with_retry(sel_file, encoding="utf-8"),
+                            encoding="utf-8",
+                        )
 
-        validated = load_app_config(tmp_cfg, environ=_dummy_env_for_yaml(candidate_text))
-        if any(src.source_id == source_id for src in validated.sources):
-            raise ValueError(f"Failed to remove source_id from config: {source_id}")
+            validated = load_app_config(tmp_cfg, environ=_dummy_env_for_yaml(candidate_text))
+            if any(src.source_id == source_id for src in validated.sources):
+                raise ValueError(f"Failed to remove source_id from config: {source_id}")
 
-    _atomic_write_text(config_path, candidate_text)
+        _atomic_write_text(config_path, candidate_text)
     return config_path
 
 
@@ -1192,45 +1181,46 @@ def update_source_auto_heal_in_config(
     mode: AutoHealMode,
 ) -> Path:
     """Atomically update a source's auto_heal mode in config.yaml while preserving comments."""
-    raw_text = config_path.read_text(encoding="utf-8")
-    raw = yaml.safe_load(raw_text)
-    if not isinstance(raw, dict):
-        raise ValueError(f"App config YAML must be a mapping: {config_path}")
+    with cross_process_file_lock(config_path):
+        raw_text = read_text_with_retry(config_path, encoding="utf-8")
+        raw = yaml.safe_load(raw_text)
+        if not isinstance(raw, dict):
+            raise ValueError(f"App config YAML must be a mapping: {config_path}")
 
-    existing_sources = raw.get("sources")
-    found = isinstance(existing_sources, list) and any(
-        isinstance(entry, dict) and entry.get("source_id") == source_id
-        for entry in existing_sources
-    )
-    if not found:
-        raise ValueError(f"Unknown source_id: {source_id}")
+        existing_sources = raw.get("sources")
+        found = isinstance(existing_sources, list) and any(
+            isinstance(entry, dict) and entry.get("source_id") == source_id
+            for entry in existing_sources
+        )
+        if not found:
+            raise ValueError(f"Unknown source_id: {source_id}")
 
-    candidate_text = _update_source_auto_heal_block(raw_text, source_id, mode)
+        candidate_text = _update_source_auto_heal_block(raw_text, source_id, mode)
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_root = Path(tmp_dir)
-        tmp_cfg = tmp_root / "config.yaml"
-        tmp_cfg.write_text(candidate_text, encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            tmp_cfg = tmp_root / "config.yaml"
+            tmp_cfg.write_text(candidate_text, encoding="utf-8")
 
-        existing_selectors_dir = config_path.parent / "selectors"
-        tmp_selectors_dir = tmp_root / "selectors"
-        if existing_selectors_dir.is_dir():
-            tmp_selectors_dir.mkdir(parents=True, exist_ok=True)
-            for sel_file in existing_selectors_dir.glob("*.yaml"):
-                if sel_file.is_file():
-                    (tmp_selectors_dir / sel_file.name).write_text(
-                        sel_file.read_text(encoding="utf-8"),
-                        encoding="utf-8",
-                    )
+            existing_selectors_dir = config_path.parent / "selectors"
+            tmp_selectors_dir = tmp_root / "selectors"
+            if existing_selectors_dir.is_dir():
+                tmp_selectors_dir.mkdir(parents=True, exist_ok=True)
+                for sel_file in existing_selectors_dir.glob("*.yaml"):
+                    if sel_file.is_file():
+                        (tmp_selectors_dir / sel_file.name).write_text(
+                            read_text_with_retry(sel_file, encoding="utf-8"),
+                            encoding="utf-8",
+                        )
 
-        validated = load_app_config(tmp_cfg, environ=_dummy_env_for_yaml(candidate_text))
-        matched = next((src for src in validated.sources if src.source_id == source_id), None)
-        if matched is None or matched.auto_heal != mode:
-            raise ValueError(
-                f"Failed to update auto_heal={mode.value!r} for source_id={source_id!r}"
-            )
+            validated = load_app_config(tmp_cfg, environ=_dummy_env_for_yaml(candidate_text))
+            matched = next((src for src in validated.sources if src.source_id == source_id), None)
+            if matched is None or matched.auto_heal != mode:
+                raise ValueError(
+                    f"Failed to update auto_heal={mode.value!r} for source_id={source_id!r}"
+                )
 
-    _atomic_write_text(config_path, candidate_text)
+        _atomic_write_text(config_path, candidate_text)
     return config_path
 
 
@@ -1348,29 +1338,7 @@ def _format_dotenv_assignment(key: str, value: str) -> str:
 
 
 def _atomic_write_secret_text(target: Path, content: str) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(content)
-            handle.flush()
-        if os.name != "nt":
-            with contextlib.suppress(OSError):
-                os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path is not None and tmp_path.exists():
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
-        raise
+    atomic_write_text_safe(target, content, newline="", mode=0o600)
 
 
 def save_llm_env_settings(
@@ -1416,52 +1384,53 @@ def save_llm_env_settings(
             updates["FARAMIR_LLM_MAX_TOKENS"] = None
         updates["FARAMIR_LLM_DISABLE_THINKING"] = "1" if disable_thinking is True else None
 
-    existing_lines = (
-        env_path.read_text(encoding="utf-8").splitlines(keepends=True)
-        if env_path.is_file()
-        else [
-            "# Faramir local environment (auto-loaded from next to config.yaml)\n",
-        ]
-    )
+    with cross_process_file_lock(env_path):
+        existing_lines = (
+            read_text_with_retry(env_path, encoding="utf-8").splitlines(keepends=True)
+            if env_path.is_file()
+            else [
+                "# Faramir local environment (auto-loaded from next to config.yaml)\n",
+            ]
+        )
 
-    seen_keys: set[str] = set()
-    output_lines: list[str] = []
-    for line in existing_lines:
-        match = _ENV_ASSIGN_RE.match(line)
-        if match is None:
-            output_lines.append(line)
-            continue
-        key = match.group(1)
-        if key not in updates:
-            output_lines.append(line)
-            continue
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        new_value = updates[key]
-        if new_value is None:
-            output_lines.append(f"# {key}=\n")
-        else:
-            output_lines.append(_format_dotenv_assignment(key, new_value))
-
-    missing_keys = [
-        key
-        for key in _LLM_ENV_KEYS
-        if key in updates
-        and key not in seen_keys
-        and (updates[key] is not None or key not in _LLM_OPTIONAL_ENV_KEYS)
-    ]
-    if missing_keys:
-        if output_lines and not output_lines[-1].endswith("\n"):
-            output_lines[-1] = f"{output_lines[-1]}\n"
-        for key in missing_keys:
+        seen_keys: set[str] = set()
+        output_lines: list[str] = []
+        for line in existing_lines:
+            match = _ENV_ASSIGN_RE.match(line)
+            if match is None:
+                output_lines.append(line)
+                continue
+            key = match.group(1)
+            if key not in updates:
+                output_lines.append(line)
+                continue
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
             new_value = updates[key]
             if new_value is None:
                 output_lines.append(f"# {key}=\n")
             else:
                 output_lines.append(_format_dotenv_assignment(key, new_value))
 
-    _atomic_write_secret_text(env_path, "".join(output_lines))
+        missing_keys = [
+            key
+            for key in _LLM_ENV_KEYS
+            if key in updates
+            and key not in seen_keys
+            and (updates[key] is not None or key not in _LLM_OPTIONAL_ENV_KEYS)
+        ]
+        if missing_keys:
+            if output_lines and not output_lines[-1].endswith("\n"):
+                output_lines[-1] = f"{output_lines[-1]}\n"
+            for key in missing_keys:
+                new_value = updates[key]
+                if new_value is None:
+                    output_lines.append(f"# {key}=\n")
+                else:
+                    output_lines.append(_format_dotenv_assignment(key, new_value))
+
+        _atomic_write_secret_text(env_path, "".join(output_lines))
     return env_path
 
 
@@ -2545,46 +2514,55 @@ def _save_auto_heal_record(
     if not target.is_relative_to(base_dir):
         return
 
-    existing_fm: dict[str, Any] = {"domain": domain, "requires_js": False}
-    body = ""
-    if target.is_file():
+    with cross_process_file_lock(target):
+        existing_fm: dict[str, Any] = {"domain": domain, "requires_js": False}
+        body = ""
+        if target.is_file():
+            try:
+                raw_text = read_text_with_retry(target, encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                logger.warning(
+                    "Failed to read site memory %s for cooldown update: %s", target, exc
+                )
+                return
+            status, parsed_fm, parsed_body = split_markdown_frontmatter(raw_text)
+            if status == "corrupt":
+                logger.warning(
+                    "Refusing to update cooldown in corrupt site memory frontmatter: %s", target
+                )
+                return
+            if status == "ok" and parsed_fm is not None:
+                existing_fm = dict(parsed_fm)
+            body = parsed_body
+
+        raw_attempts = existing_fm.get("auto_heal_attempts")
+        attempts_map: dict[str, Any] = (
+            dict(raw_attempts) if isinstance(raw_attempts, dict) else {}
+        )
+        if record is None:
+            attempts_map.pop(source.source_id, None)
+        else:
+            attempts_map[source.source_id] = _serialize_auto_heal_record(record)
+
+        if attempts_map:
+            existing_fm["auto_heal_attempts"] = attempts_map
+        else:
+            existing_fm.pop("auto_heal_attempts", None)
+
+        existing_fm.setdefault("domain", domain)
+        existing_fm.setdefault("requires_js", False)
         try:
-            raw_text = target.read_bytes().decode("utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            logger.warning("Failed to read site memory %s for cooldown update: %s", target, exc)
-            return
-        status, parsed_fm, parsed_body = split_markdown_frontmatter(raw_text)
-        if status == "corrupt":
+            SitePlaybook.model_validate(
+                {**existing_fm, "domain": domain, "operator_notes": body}
+            )
+        except Exception as exc:
             logger.warning(
-                "Refusing to update cooldown in corrupt site memory frontmatter: %s", target
+                "Skipping invalid auto-heal cooldown serialization for %s: %s", domain, exc
             )
             return
-        if status == "ok" and parsed_fm is not None:
-            existing_fm = dict(parsed_fm)
-        body = parsed_body
 
-    raw_attempts = existing_fm.get("auto_heal_attempts")
-    attempts_map: dict[str, Any] = dict(raw_attempts) if isinstance(raw_attempts, dict) else {}
-    if record is None:
-        attempts_map.pop(source.source_id, None)
-    else:
-        attempts_map[source.source_id] = _serialize_auto_heal_record(record)
-
-    if attempts_map:
-        existing_fm["auto_heal_attempts"] = attempts_map
-    else:
-        existing_fm.pop("auto_heal_attempts", None)
-
-    existing_fm.setdefault("domain", domain)
-    existing_fm.setdefault("requires_js", False)
-    try:
-        SitePlaybook.model_validate({**existing_fm, "domain": domain, "operator_notes": body})
-    except Exception as exc:
-        logger.warning("Skipping invalid auto-heal cooldown serialization for %s: %s", domain, exc)
-        return
-
-    dumped = yaml.safe_dump(existing_fm, sort_keys=False, allow_unicode=True)
-    atomic_write_file(target, f"---\n{dumped}---\n{body}")
+        dumped = yaml.safe_dump(existing_fm, sort_keys=False, allow_unicode=True)
+        atomic_write_text_safe(target, f"---\n{dumped}---\n{body}", newline="")
 
 
 def _build_inline_llm_repairer(
@@ -3132,18 +3110,52 @@ def collect_source_trust_snapshots(
     pending_counts = db.quarantine_repo.count_pending_by_source(source_id=source_id)
     effective_now = (now or datetime.now(UTC)).astimezone(UTC)
     since_24h = effective_now - timedelta(hours=24)
+    target_ids = tuple(src.source_id for src in targets)
+
+    batch_selectors_fn = getattr(db.selector_repo, "get_active_by_sources", None)
+    active_selectors_by_source: Mapping[str, SelectorVersionRecord] | None = (
+        batch_selectors_fn(target_ids) if callable(batch_selectors_fn) else None
+    )
+
+    batch_baselines_fn = getattr(db.run_repo, "get_volume_baselines_by_sources", None)
+    baselines_by_source: Mapping[str, VolumeBaseline] | None = (
+        batch_baselines_fn(target_ids, days=baseline_window_days)
+        if callable(batch_baselines_fn)
+        else None
+    )
+
+    recent_changes_by_source: Mapping[str, int] | None = None
+    if db.change_repo is not None:
+        batch_changes_fn = getattr(db.change_repo, "count_changes_by_sources", None)
+        if callable(batch_changes_fn):
+            try:
+                recent_changes_by_source = batch_changes_fn(target_ids, since=since_24h)
+            except Exception as exc:
+                if not _is_missing_change_table_error(exc):
+                    raise
+                recent_changes_by_source = {}
 
     snapshots: list[SourceTrustSnapshot] = []
     for src in targets:
         sid = src.source_id
         latest = latest_runs.get(sid)
-        active_sel = db.selector_repo.get_active(sid)
-        baseline_fn = getattr(db.run_repo, "get_volume_baseline", None)
-        baseline = (
-            baseline_fn(sid, baseline_window_days)
-            if callable(baseline_fn)
-            else VolumeBaseline(source_id=sid, window_days=baseline_window_days)
+        active_sel = (
+            active_selectors_by_source.get(sid)
+            if active_selectors_by_source is not None
+            else db.selector_repo.get_active(sid)
         )
+        if baselines_by_source is not None:
+            baseline = baselines_by_source.get(
+                sid,
+                VolumeBaseline(source_id=sid, window_days=baseline_window_days),
+            )
+        else:
+            baseline_fn = getattr(db.run_repo, "get_volume_baseline", None)
+            baseline = (
+                baseline_fn(sid, baseline_window_days)
+                if callable(baseline_fn)
+                else VolumeBaseline(source_id=sid, window_days=baseline_window_days)
+            )
 
         has_baseline = baseline.run_count >= _MIN_BASELINE_RUNS_FOR_RATIO
         baseline_median = float(baseline.median_items) if has_baseline else None
@@ -3168,13 +3180,17 @@ def collect_source_trust_snapshots(
                 clamped_null = max(0.0, min(1.0, float(null_rate)))
                 field_fill_rates[field_name] = round(1.0 - clamped_null, 4)
 
-        recent_changes = 0
-        if db.change_repo is not None:
+        if recent_changes_by_source is not None:
+            recent_changes = int(recent_changes_by_source.get(sid, 0))
+        elif db.change_repo is not None:
+            recent_changes = 0
             try:
                 recent_changes = db.change_repo.count_changes(source_id=sid, since=since_24h)
             except Exception as exc:
                 if not _is_missing_change_table_error(exc):
                     raise
+        else:
+            recent_changes = 0
 
         snapshots.append(
             SourceTrustSnapshot(

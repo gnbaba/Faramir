@@ -13,6 +13,7 @@ from typing import Any
 from apscheduler.executors.pool import ThreadPoolExecutor as APSThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 
+from faramir.domain.cancellation import CancellationToken
 from faramir.domain.contracts import HealthAlert
 from faramir.domain.enums import AlertSeverity, AutoHealMode, QuarantineStatus, RunStatus
 from faramir.domain.models import ScrapeRun, SourceConfig
@@ -221,6 +222,10 @@ class SourceScheduler:
         self._cycle_lock = threading.Lock()
         self._pending_cycle_outcomes: dict[str, _CycleSourceOutcome] = {}
         self._stop_event = threading.Event()
+        self._cancel_token: CancellationToken = (
+            container.cancel_token if container.cancel_token is not None else CancellationToken()
+        )
+        self._start_thread: threading.Thread | None = None
         self._health_server: HealthServer | None = None
         self._scheduler: BackgroundScheduler | None = None
 
@@ -238,6 +243,7 @@ class SourceScheduler:
             self._container.config,
             include_healing=self._container.healing_engine is not None,
             enable_llm=self._container.llm_enabled,
+            cancel_token=self._cancel_token,
             memory_dir=_resolve_memory_dir_for_container(self._container),
             config_dir=self._container.config_dir,
             browser_semaphore=self._browser_semaphore,
@@ -257,7 +263,13 @@ class SourceScheduler:
         return self._scheduler
 
     def stop(self) -> None:
-        """Signal the scheduler loop to exit cleanly."""
+        """Cancel in-flight jobs and signal the scheduler loop to drain and exit cleanly."""
+        self._cancel_token.cancel()
+        if (
+            self._container.cancel_token is not None
+            and self._container.cancel_token is not self._cancel_token
+        ):
+            self._container.cancel_token.cancel()
         self._stop_event.set()
 
     def _scheduled_sources(self) -> tuple[SourceConfig, ...]:
@@ -658,6 +670,7 @@ class SourceScheduler:
     def start(self) -> None:
         """Seed selectors, start /health, optionally run immediately, and schedule jobs."""
         previous_handlers = self._install_signal_handlers()
+        self._start_thread = threading.current_thread()
         scheduler = BackgroundScheduler(
             executors={"default": APSThreadPoolExecutor(max_workers=self._max_concurrency)}
         )
@@ -695,9 +708,17 @@ class SourceScheduler:
                 scheduler.start()
                 self._stop_event.wait()
         finally:
+            self._cancel_token.cancel()
+            if (
+                self._container.cancel_token is not None
+                and self._container.cancel_token is not self._cancel_token
+            ):
+                self._container.cancel_token.cancel()
             if scheduler.running:
-                scheduler.shutdown(wait=False)
+                should_wait = threading.current_thread() is self._start_thread
+                scheduler.shutdown(wait=should_wait)
             self._scheduler = None
+            self._start_thread = None
             health_server.stop()
             self._health_server = None
             for sig, prev in previous_handlers:
