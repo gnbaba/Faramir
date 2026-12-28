@@ -336,7 +336,8 @@ def test_tui_mount_multipane_inspector_search_export_and_quarantine(tmp_path: Pa
             await pilot.pause()
             assert isinstance(app.focused, Input)
             await pilot.press("s", "q", "l", "i", "t", "e")
-            await pilot.pause()
+            await pilot.pause(0.25)
+            await _settle_workers(pilot, app)
             assert app.is_running
             assert mentions_table.row_count == 1
             assert app.query_one("#pane-mentions", Vertical).border_subtitle == "1 of 1"

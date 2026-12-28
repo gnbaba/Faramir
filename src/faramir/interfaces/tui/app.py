@@ -85,6 +85,7 @@ ClipboardReader = Callable[[], str | None]
 
 _ALL_FILTER = ""
 _NARROW_BREAKPOINT = 100
+logger = logging.getLogger(__name__)
 
 _CONNECTOR_SHORT: dict[str, str] = {
     "rss_atom": "rss",
@@ -682,6 +683,8 @@ class FaramirTuiApp(App[None]):
         self._active_job_label: str | None = None
         self._active_job_started_at: float | None = None
         self._progress_timer: Timer | None = None
+        self._mentions_search_timer: Timer | None = None
+        self._mentions_search_gen: int = 0
 
         self._latest_runs: dict[str, ScrapeRun] = {}
         self._mention_counts: dict[str, int] = {}
@@ -816,6 +819,10 @@ class FaramirTuiApp(App[None]):
         if self._progress_timer is not None:
             self._progress_timer.stop()
             self._progress_timer = None
+        if self._mentions_search_timer is not None:
+            self._mentions_search_timer.stop()
+            self._mentions_search_timer = None
+        self._mentions_search_gen += 1
         self._log_silencer.restore()
         self._close_db_container()
 
@@ -1078,21 +1085,13 @@ class FaramirTuiApp(App[None]):
             return value.strip()
         return None
 
-    def _refresh_mentions_panel(self) -> None:
-        if self._db is None:
+    def _apply_mentions_rows(
+        self,
+        generation: int,
+        mentions: tuple[Mention, ...],
+    ) -> None:
+        if generation != self._mentions_search_gen:
             return
-        search_val = self.query_one("#mentions-search", Input).value.strip() or None
-        source_val = self._selected_filter_value("#mentions-source-select")
-        tag_val = self._selected_filter_value("#mentions-tag-select")
-
-        mentions = tuple(
-            self._db.mention_repo.list_mentions(
-                source_id=source_val,
-                tag=tag_val,
-                search=search_val,
-                limit=100,
-            )
-        )
         self._current_mentions = mentions
 
         table = self.query_one("#mentions-table", DataTable)
@@ -1122,6 +1121,70 @@ class FaramirTuiApp(App[None]):
         )
         if self._active_pane == "mentions":
             self._render_mention_inspector()
+
+    def _cancel_pending_mentions_search(self) -> None:
+        if self._mentions_search_timer is not None:
+            self._mentions_search_timer.stop()
+            self._mentions_search_timer = None
+
+    def _dispatch_mentions_search(self) -> None:
+        self._mentions_search_timer = None
+        if self._db is None:
+            return
+        self._mentions_search_gen += 1
+        generation = self._mentions_search_gen
+        search_val = self.query_one("#mentions-search", Input).value.strip() or None
+        source_val = self._selected_filter_value("#mentions-source-select")
+        tag_val = self._selected_filter_value("#mentions-tag-select")
+        self._mentions_search_worker(generation, search_val, source_val, tag_val)
+
+    @work(thread=True, exclusive=True, group="mentions-search")
+    def _mentions_search_worker(
+        self,
+        generation: int,
+        search_val: str | None,
+        source_val: str | None,
+        tag_val: str | None,
+    ) -> None:
+        db = self._db
+        if db is None or generation != self._mentions_search_gen:
+            return
+        try:
+            mentions = tuple(
+                db.mention_repo.list_mentions(
+                    source_id=source_val,
+                    tag=tag_val,
+                    search=search_val,
+                    limit=100,
+                )
+            )
+        except Exception as exc:
+            logger.debug("Background mention search aborted: %s", type(exc).__name__)
+            return
+        if generation != self._mentions_search_gen:
+            return
+        with contextlib.suppress(Exception):
+            self.call_from_thread(self._apply_mentions_rows, generation, mentions)
+
+    def _refresh_mentions_panel(self) -> None:
+        if self._db is None:
+            return
+        self._cancel_pending_mentions_search()
+        self._mentions_search_gen += 1
+        generation = self._mentions_search_gen
+        search_val = self.query_one("#mentions-search", Input).value.strip() or None
+        source_val = self._selected_filter_value("#mentions-source-select")
+        tag_val = self._selected_filter_value("#mentions-tag-select")
+
+        mentions = tuple(
+            self._db.mention_repo.list_mentions(
+                source_id=source_val,
+                tag=tag_val,
+                search=search_val,
+                limit=100,
+            )
+        )
+        self._apply_mentions_rows(generation, mentions)
 
     def _refresh_quarantine_panel(self) -> None:
         if self._db is None:
@@ -1352,6 +1415,10 @@ class FaramirTuiApp(App[None]):
         if self._progress_timer is not None:
             self._progress_timer.stop()
             self._progress_timer = None
+        if self._mentions_search_timer is not None:
+            self._mentions_search_timer.stop()
+            self._mentions_search_timer = None
+        self._mentions_search_gen += 1
         token = CancellationToken()
         self._active_cancel_token = token
         self._active_job_label = label
@@ -1382,6 +1449,10 @@ class FaramirTuiApp(App[None]):
         if self._progress_timer is not None:
             self._progress_timer.stop()
             self._progress_timer = None
+        if self._mentions_search_timer is not None:
+            self._mentions_search_timer.stop()
+            self._mentions_search_timer = None
+        self._mentions_search_gen += 1
         self._active_cancel_token = None
         self._active_job_label = None
         self._active_job_started_at = None
@@ -1432,11 +1503,18 @@ class FaramirTuiApp(App[None]):
         self.action_clear_filters()
 
     @on(Input.Changed, "#mentions-search")
-    @on(Input.Submitted, "#mentions-search")
     def _on_mentions_search_changed(self) -> None:
         if self._syncing_filters:
             return
-        self._refresh_mentions_panel()
+        self._cancel_pending_mentions_search()
+        self._mentions_search_timer = self.set_timer(0.15, self._dispatch_mentions_search)
+
+    @on(Input.Submitted, "#mentions-search")
+    def _on_mentions_search_submitted(self) -> None:
+        if self._syncing_filters:
+            return
+        self._cancel_pending_mentions_search()
+        self._dispatch_mentions_search()
 
     @on(Select.Changed, "#mentions-source-select")
     @on(Select.Changed, "#mentions-tag-select")
