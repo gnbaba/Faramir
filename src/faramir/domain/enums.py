@@ -81,6 +81,7 @@ class ExpectedFieldType(StrEnum):
 
 class LlmErrorCategory(StrEnum):
     AUTH_FAILED = "auth_failed"
+    QUOTA_EXHAUSTED = "quota_exhausted"
     MODEL_NOT_FOUND = "model_not_found"
     MODEL_GONE = "model_gone"
     RATE_LIMITED = "rate_limited"

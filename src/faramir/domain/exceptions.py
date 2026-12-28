@@ -114,10 +114,12 @@ class LlmTransientError(FaramirError):
         *,
         status_code: int | None = None,
         message: str | None = None,
+        retry_after_seconds: float | None = None,
     ) -> None:
         self.category = category
         self.status_code = status_code
         self.action_hint = action_hint
+        self.retry_after_seconds = retry_after_seconds
         super().__init__(message or action_hint or category.value)
 
 

@@ -109,6 +109,13 @@ class LlmProbeResult(BaseModel):
     model_found: bool | None = None
     status_code: int | None = None
     category: LlmErrorCategory | None = None
+    rate_limit_remaining_requests: int | None = None
+    rate_limit_limit_requests: int | None = None
+    rate_limit_remaining_tokens: int | None = None
+    rate_limit_limit_tokens: int | None = None
+    credit_balance_usd: float | None = None
+    credit_limit_usd: float | None = None
+    warning: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
