@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import csv
 import io
 import json
+import os
 import re
+import tempfile
+from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,7 +29,20 @@ from faramir.infrastructure.exports.file_exporter import (
 )
 from faramir.infrastructure.exports.obsidian_vault import write_obsidian_vault
 from faramir.infrastructure.exports.rss_writer import render_compiled_rss_xml
-from faramir.infrastructure.exports.xlsx_writer import render_compiled_xlsx_bytes
+from faramir.infrastructure.exports.xlsx_writer import (
+    render_compiled_xlsx_bytes,
+    write_compiled_xlsx_stream,
+)
+from faramir.infrastructure.file_lock import atomic_replace_with_retry
+
+STREAMABLE_COMPILE_FORMATS: frozenset[CompileFormat] = frozenset(
+    {
+        CompileFormat.CSV,
+        CompileFormat.JSON,
+        CompileFormat.JSONL,
+        CompileFormat.XLSX,
+    }
+)
 
 _LINE_BREAK_RE = re.compile(r"[\r\n]+")
 
@@ -260,4 +277,162 @@ def write_compiled_dataset(
         columns_written=tuple(col.header for col in dataset.columns),
         duplicates_removed=dataset.duplicates_removed,
         warnings=dataset.warnings,
+    )
+
+
+def _stream_csv_to_file(
+    headers: Sequence[str],
+    rows: Iterable[dict[str, Any]],
+    destination: Path,
+) -> int:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    row_count = 0
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            writer = csv.writer(handle)
+            writer.writerow(headers)
+            for row in rows:
+                writer.writerow([format_csv_cell_value(row.get(header)) for header in headers])
+                row_count += 1
+            handle.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(handle.fileno())
+        atomic_replace_with_retry(tmp_path, destination)
+        return row_count
+    except Exception:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                if tmp_path.exists():
+                    tmp_path.unlink()
+        raise
+
+
+def _stream_json_to_file(
+    headers: Sequence[str],
+    rows: Iterable[dict[str, Any]],
+    destination: Path,
+) -> int:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    row_count = 0
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            first = True
+            for row in rows:
+                payload = {header: row.get(header) for header in headers}
+                encoded = json.dumps(payload, ensure_ascii=False, default=_json_default)
+                if first:
+                    handle.write("[\n")
+                    first = False
+                else:
+                    handle.write(",\n")
+                handle.write(f"  {encoded}")
+                row_count += 1
+            if first:
+                handle.write("[]\n")
+            else:
+                handle.write("\n]\n")
+            handle.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(handle.fileno())
+        atomic_replace_with_retry(tmp_path, destination)
+        return row_count
+    except Exception:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                if tmp_path.exists():
+                    tmp_path.unlink()
+        raise
+
+
+def _stream_jsonl_to_file(
+    headers: Sequence[str],
+    rows: Iterable[dict[str, Any]],
+    destination: Path,
+) -> int:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    row_count = 0
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            for row in rows:
+                payload = {header: row.get(header) for header in headers}
+                handle.write(
+                    f"{json.dumps(payload, ensure_ascii=False, default=_json_default)}\n"
+                )
+                row_count += 1
+            handle.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(handle.fileno())
+        atomic_replace_with_retry(tmp_path, destination)
+        return row_count
+    except Exception:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                if tmp_path.exists():
+                    tmp_path.unlink()
+        raise
+
+
+def write_compiled_stream(
+    columns: Sequence[ResolvedColumn],
+    rows: Iterable[dict[str, Any]],
+    recipe: CompileRecipe,
+    destination: Path,
+    *,
+    sources_fn: Callable[[], Sequence[str]] | None = None,
+    duplicates_removed_fn: Callable[[], int] | None = None,
+    warnings: Sequence[str] = (),
+) -> CompileResult:
+    """Atomically stream CSV, JSON, JSONL, or XLSX output directly to disk in O(1) memory."""
+    headers = tuple(col.header for col in columns)
+    if recipe.format == CompileFormat.CSV:
+        row_count = _stream_csv_to_file(headers, rows, destination)
+    elif recipe.format == CompileFormat.JSON:
+        row_count = _stream_json_to_file(headers, rows, destination)
+    elif recipe.format == CompileFormat.JSONL:
+        row_count = _stream_jsonl_to_file(headers, rows, destination)
+    elif recipe.format == CompileFormat.XLSX:
+        row_count = write_compiled_xlsx_stream(columns, rows, recipe, destination)
+    else:
+        raise ValueError(f"Unsupported streaming compile format: {recipe.format}")
+
+    sources_included = tuple(sorted(set(sources_fn()))) if sources_fn is not None else ()
+    duplicates_removed = int(duplicates_removed_fn()) if duplicates_removed_fn is not None else 0
+    return CompileResult(
+        output_path=str(destination),
+        format=recipe.format,
+        row_count=row_count,
+        sources_included=sources_included,
+        columns_written=headers,
+        duplicates_removed=duplicates_removed,
+        warnings=tuple(warnings),
     )

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import contextlib
+import hashlib
+from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -24,11 +27,22 @@ from faramir.ports.repositories import (
 )
 
 _EPOCH_MIN = datetime(1970, 1, 1, tzinfo=UTC)
-_MAX_FETCH_WINDOW = 10_000
+_MAX_FETCH_WINDOW = 250_000
 _KEY_LOOKUP_CHUNK = 500
 _DEFAULT_CHANGED_EVENT_TYPES: frozenset[ChangeEventType] = frozenset(
     {ChangeEventType.ADDED, ChangeEventType.CHANGED}
 )
+
+
+@dataclass
+class CompiledStream:
+    """Streaming compile handle exposing resolved columns, row iterator, and live counters."""
+
+    columns: tuple[ResolvedColumn, ...]
+    rows: Iterator[dict[str, Any]]
+    sources_included: set[str] = field(default_factory=set)
+    duplicates_removed: int = 0
+    warnings: tuple[str, ...] = ()
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -420,11 +434,26 @@ class MentionCompiler:
                 limit=fetch_limit,
             )
         )
-        repo_keys = (
-            self._mention_repo.list_extra_field_keys(source_ids=source_ids)
-            if not recipe.columns
-            else ()
-        )
+        repo_keys = ()
+        if not recipe.columns:
+            scoped_keys_fn = getattr(
+                self._mention_repo, "list_extra_field_keys_for_query", None
+            )
+            if callable(scoped_keys_fn):
+                repo_keys = tuple(
+                    scoped_keys_fn(
+                        source_ids=source_ids,
+                        presets=presets,
+                        tags=tags,
+                        since=since_utc,
+                        until=until_utc,
+                        search=flt.search,
+                        limit=fetch_limit,
+                        sort_order=flt.sort_order.value,
+                    )
+                )
+            else:
+                repo_keys = self._mention_repo.list_extra_field_keys(source_ids=source_ids)
         dataset = compile_mentions_in_memory(
             fetched,
             recipe,
@@ -444,3 +473,119 @@ class MentionCompiler:
             )
             return dataset.model_copy(update={"warnings": (*dataset.warnings, warning)})
         return dataset
+
+    def stream(
+        self,
+        recipe: CompileRecipe,
+        *,
+        run_ids: Mapping[str, UUID] | None = None,
+        changed_keys: AbstractSet[tuple[str, str]] | None = None,
+        batch_size: int = 2000,
+    ) -> CompiledStream:
+        """Stream projected rows with bounded memory and compact deduplication state."""
+        flt = recipe.filters
+        iter_rows_fn = getattr(self._mention_repo, "iter_compile_rows", None)
+        if flt.changed_only or not callable(iter_rows_fn):
+            dataset = self.preview(recipe, run_ids=run_ids, changed_keys=changed_keys)
+            return CompiledStream(
+                columns=dataset.columns,
+                rows=iter(dataset.rows),
+                sources_included=set(dataset.sources_included),
+                duplicates_removed=dataset.duplicates_removed,
+                warnings=dataset.warnings,
+            )
+
+        source_ids = flt.source_ids or None
+        presets = flt.presets or None
+        tags = flt.tags or None
+        since_utc = _as_utc_opt(flt.since)
+        until_utc = _as_utc_opt(flt.until)
+
+        repo_keys: tuple[str, ...] = ()
+        if not recipe.columns:
+            scoped_keys_fn = getattr(
+                self._mention_repo, "list_extra_field_keys_for_query", None
+            )
+            if callable(scoped_keys_fn):
+                repo_keys = tuple(
+                    scoped_keys_fn(
+                        source_ids=source_ids,
+                        presets=presets,
+                        tags=tags,
+                        since=since_utc,
+                        until=until_utc,
+                        search=flt.search,
+                        limit=flt.limit,
+                        sort_order=flt.sort_order.value,
+                    )
+                )
+            else:
+                repo_keys = self._mention_repo.list_extra_field_keys(source_ids=source_ids)
+
+        columns = resolve_compile_columns(recipe.columns, available_extra_keys=repo_keys)
+        core_columns = tuple(col.key for col in columns if not col.is_extra)
+        include_extra_fields = any(col.is_extra for col in columns)
+        query_limit = flt.limit if flt.deduplicate == CompileDedupeMode.NONE else None
+
+        handle = CompiledStream(columns=columns, rows=iter(()))
+
+        col_plan = tuple((col.header, col.is_extra, col.key) for col in columns)
+        dedupe_mode = flt.deduplicate
+        row_limit = flt.limit
+
+        def _row_generator() -> Iterator[dict[str, Any]]:
+            seen_digests: set[bytes] = set()
+            emitted = 0
+            raw_iter = iter_rows_fn(
+                core_columns=core_columns,
+                include_extra_fields=include_extra_fields,
+                source_ids=source_ids,
+                presets=presets,
+                since=since_utc,
+                until=until_utc,
+                tags=tags,
+                search=flt.search,
+                sort_order=flt.sort_order.value,
+                limit=query_limit,
+                batch_size=batch_size,
+            )
+            with contextlib.closing(raw_iter):
+                for raw_row in raw_iter:
+                    if dedupe_mode != CompileDedupeMode.NONE:
+                        if (
+                            dedupe_mode == CompileDedupeMode.NEAR_DUP_CLUSTER_ID
+                            and raw_row.get("near_dup_cluster_id")
+                        ):
+                            raw_key = f"cluster:{raw_row['near_dup_cluster_id']}"
+                        else:
+                            raw_key = f"url:{raw_row.get('canonical_url', '')}"
+                        digest = hashlib.blake2b(
+                            raw_key.encode("utf-8"), digest_size=16
+                        ).digest()
+                        if digest in seen_digests:
+                            handle.duplicates_removed += 1
+                            continue
+                        seen_digests.add(digest)
+
+                    sid = raw_row.get("source_id")
+                    if isinstance(sid, str) and sid:
+                        handle.sources_included.add(sid)
+
+                    if include_extra_fields:
+                        extras = raw_row.get("extra_fields")
+                        extra_map = extras if isinstance(extras, Mapping) else {}
+                        projected = {
+                            header: (extra_map.get(key) if is_extra else raw_row.get(key))
+                            for header, is_extra, key in col_plan
+                        }
+                    else:
+                        projected = {
+                            header: raw_row.get(key) for header, _is_extra, key in col_plan
+                        }
+                    yield projected
+                    emitted += 1
+                    if emitted >= row_limit:
+                        break
+
+        handle.rows = _row_generator()
+        return handle

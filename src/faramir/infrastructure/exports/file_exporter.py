@@ -1,18 +1,18 @@
 from __future__ import annotations
 
-import contextlib
 import csv
 import io
 import json
-import os
-import re
-import tempfile
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from faramir.domain import Mention
+from faramir.infrastructure.file_lock import (
+    atomic_write_bytes_safe,
+    atomic_write_text_safe,
+)
 
 CSV_HEADERS: tuple[str, ...] = (
     "source_id",
@@ -34,73 +34,38 @@ CSV_HEADERS: tuple[str, ...] = (
 
 _FIXED_HEADERS_LOWER: frozenset[str] = frozenset(h.lower() for h in CSV_HEADERS)
 _FORMULA_PREFIXES: frozenset[str] = frozenset({"=", "+", "-", "@", "\t", "\r"})
-_ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_ILLEGAL_XML_TRANS: dict[int, None] = dict.fromkeys(
+    (*range(0x00, 0x09), 0x0B, 0x0C, *range(0x0E, 0x20)),
+    None,
+)
 
 
 def strip_illegal_xml_chars(value: str) -> str:
     """Remove ASCII control characters illegal in XML 1.0 / OpenXML."""
-    return _ILLEGAL_XML_CHARS_RE.sub("", value)
+    return value.translate(_ILLEGAL_XML_TRANS)
 
 
 def atomic_write_bytes(destination: Path, content: bytes) -> Path:
     """Write binary bytes atomically to destination in a Windows-safe way."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=destination.parent,
-            prefix=f".{destination.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, destination)
-        return destination
-    except Exception:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
-        raise
+    return atomic_write_bytes_safe(destination, content)
 
 
 def atomic_write_file(destination: Path, content: str, *, encoding: str = "utf-8") -> Path:
     """Write text atomically to destination in a Windows-safe way (no double CRLF)."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding=encoding,
-            newline="",
-            dir=destination.parent,
-            prefix=f".{destination.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(content)
-            handle.flush()
-        os.replace(tmp_path, destination)
-        return destination
-    except Exception:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
-        raise
+    return atomic_write_text_safe(destination, content, encoding=encoding, newline="")
 
 
 def sanitize_csv_cell(value: str | None) -> str:
     """Neutralize spreadsheet formula injection on text cells."""
     if not value:
         return ""
-    if value[0] in _FORMULA_PREFIXES or (
-        (stripped := value.lstrip()) and stripped[0] in _FORMULA_PREFIXES
-    ):
+    first = value[0]
+    if first in _FORMULA_PREFIXES:
         return f"'{value}"
+    if first.isspace():
+        stripped = value.lstrip()
+        if stripped and stripped[0] in _FORMULA_PREFIXES:
+            return f"'{value}"
     return value
 
 

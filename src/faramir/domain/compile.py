@@ -134,7 +134,7 @@ class CompileFilter(BaseModel):
     search: str | None = None
     deduplicate: CompileDedupeMode = CompileDedupeMode.CANONICAL_URL
     sort_order: CompileSortOrder = CompileSortOrder.FETCHED_DESC
-    limit: int = Field(default=1000, ge=1, le=10_000)
+    limit: int = Field(default=1000, ge=1, le=250_000)
     changed_only: bool = False
     change_event_types: tuple[ChangeEventType, ...] = ()
 
