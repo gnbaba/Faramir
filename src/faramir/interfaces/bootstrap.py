@@ -332,10 +332,11 @@ def resolve_default_fixtures_dir(
     container_path = Path("/app/fixtures")
     if container_path.is_dir():
         return container_path
-    resource = importlib.resources.files("faramir").joinpath("fixtures")
-    packaged_path = resource if isinstance(resource, Path) else Path(str(resource))
-    if packaged_path.is_dir():
-        return packaged_path
+    for bundled_name in ("_fixtures", "fixtures"):
+        resource = importlib.resources.files("faramir").joinpath(bundled_name)
+        packaged_path = resource if isinstance(resource, Path) else Path(str(resource))
+        if packaged_path.is_dir():
+            return packaged_path
     repo_root_path = Path(__file__).resolve().parents[3] / "tests" / "fixtures"
     if repo_root_path.is_dir():
         return repo_root_path

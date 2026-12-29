@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "faramir-cli"
-version = "0.5.0"
+version = "0.6.0"
 description = "Resilient multi-source signal ingestion and contract-guarded scraping core."
 readme = "README.md"
 license = "MIT"
@@ -88,6 +88,16 @@ packages = ["src/faramir"]
 [tool.hatch.build.targets.wheel.force-include]
 "migrations" = "faramir/migrations"
 "tests/fixtures" = "faramir/fixtures"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/faramir",
+    "/migrations",
+    "/tests/fixtures",
+    "/pyproject.toml",
+    "/README.md",
+    "/LICENSE",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

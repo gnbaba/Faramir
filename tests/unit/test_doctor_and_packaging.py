@@ -72,7 +72,7 @@ def test_cli_version_flags_work_in_empty_directory(
         result = runner.invoke(app, [flag])
         assert result.exit_code == 0, result.output
         assert result.stdout.strip() == f"faramir {__version__}"
-        assert __version__ == "0.5.0"
+        assert __version__ == "0.6.0"
 
 
 def test_packaging_metadata_license_readme_and_packaged_fixtures(
@@ -84,7 +84,7 @@ def test_packaging_metadata_license_readme_and_packaged_fixtures(
     pyproject = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
     assert project["name"] == "faramir-cli"
-    assert project["version"] == "0.5.0"
+    assert project["version"] == "0.6.0"
     assert project["license"] == "MIT"
     assert project["license-files"] == ["LICENSE"]
     assert project["scripts"] == {"faramir": "faramir.interfaces.cli:app"}
@@ -103,12 +103,17 @@ def test_packaging_metadata_license_readme_and_packaged_fixtures(
     force_include = wheel_cfg["force-include"]
     assert force_include["migrations"] == "faramir/migrations"
     assert force_include["tests/fixtures"] == "faramir/fixtures"
+    sdist_include = pyproject["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]
+    assert "/src/faramir" in sdist_include
+    assert "/migrations" in sdist_include
+    assert "/tests/fixtures" in sdist_include
+    assert "/tests/unit" not in sdist_include
 
     dist = importlib.metadata.distribution("faramir-cli")
-    assert dist.version == "0.5.0"
+    assert dist.version == "0.6.0"
     assert any(ep.name == "faramir" and ep.group == "console_scripts" for ep in dist.entry_points)
     dist_files = {p.as_posix() for p in (dist.files or ())}
-    assert "faramir_cli-0.5.0.dist-info/licenses/LICENSE" in dist_files
+    assert "faramir_cli-0.6.0.dist-info/licenses/LICENSE" in dist_files
 
     license_path = _REPO_ROOT / "LICENSE"
     assert license_path.is_file()
@@ -117,7 +122,7 @@ def test_packaging_metadata_license_readme_and_packaged_fixtures(
     assert "Gian Baba" in license_text
 
     readme_text = (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    assert "v0.5.0" in readme_text
+    assert "v0.6.0" in readme_text
     assert "uv tool install faramir-cli" in readme_text
     assert "uv tool install --with playwright faramir-cli" in readme_text
     assert "pipx install faramir-cli" in readme_text
@@ -386,7 +391,7 @@ def test_doctor_llm_probe_offline_models_and_completion_degraded(
 
 def test_doctor_cp1252_rendering_and_cli_json_output(tmp_path: Path) -> None:
     report = DoctorReport(
-        version="0.5.0",
+        version="0.6.0",
         python_version="3.11.9",
         config_path=str(tmp_path / "config.yaml"),
         config_source="explicit --config",
@@ -420,7 +425,7 @@ def test_doctor_cp1252_rendering_and_cli_json_output(tmp_path: Path) -> None:
     res = runner.invoke(app, ["doctor", "--config", str(cfg), "--offline", "--json"])
     assert res.exit_code == 0, res.output
     data = json.loads(res.stdout)
-    assert data["version"] == "0.5.0"
+    assert data["version"] == "0.6.0"
     assert data["ok"] is True
     assert len(data["checks"]) == 7
 
