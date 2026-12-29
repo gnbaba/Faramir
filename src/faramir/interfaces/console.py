@@ -890,25 +890,32 @@ _BULK_STATUS_STYLES: dict[str, str] = {
 }
 
 
+def _collapse_whitespace(text: str) -> str:
+    collapsed = " ".join(text.split())
+    return collapsed if collapsed else "-"
+
+
 def render_bulk_add_summary(
     rows: Sequence[BulkAddRow],
     *,
     attempted: int,
     added: int,
     failed: int,
+    duplicates_skipped: int = 0,
     rich_enabled: bool = False,
     console: Console | None = None,
 ) -> None:
     """Render `faramir add --from-file` batch results as a CP1252-safe table or plain lines."""
+    dup_suffix = f" duplicates_skipped={duplicates_skipped}" if duplicates_skipped > 0 else ""
     summary_line = (
-        f"Bulk onboarding summary: attempted={attempted} added={added} failed={failed}"
+        f"Bulk onboarding summary: attempted={attempted} added={added} failed={failed}{dup_suffix}"
     )
     if not rich_enabled:
         typer.echo("URL | Source ID | Connector | Items | Status | Notes")
         for row in rows:
             line = (
                 f"{row.url} | {row.source_id} | {row.connector} | "
-                f"{row.items} | {row.status} | {_truncate_excerpt(row.notes, 100)}"
+                f"{row.items} | {row.status} | {_collapse_whitespace(row.notes)}"
             )
             typer.echo(_sanitize_for_stream(line, sys.stdout))
         typer.echo(_sanitize_for_stream(summary_line, sys.stdout))
@@ -926,7 +933,7 @@ def render_bulk_add_summary(
     table.add_column("Connector", overflow="fold")
     table.add_column("Items", justify="right")
     table.add_column("Status")
-    table.add_column("Notes", overflow="fold")
+    table.add_column("Notes", no_wrap=False, overflow="fold")
     for row in rows:
         style = _BULK_STATUS_STYLES.get(row.status, "white")
         badge = f"[{style}]{_safe(row.status)}[/{style}]"
@@ -936,7 +943,7 @@ def render_bulk_add_summary(
             _safe(row.connector),
             str(row.items),
             badge,
-            _safe(_truncate_excerpt(row.notes, 100)),
+            _safe(_collapse_whitespace(row.notes)),
         )
     _print(out, table)
     _print(out, _safe(summary_line))

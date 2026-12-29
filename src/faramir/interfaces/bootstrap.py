@@ -593,7 +593,7 @@ def build_initial_config_yaml(
 
     lines.extend(
         [
-            'user_agent: "FaramirBot/0.1 (+https://example.org/faramir)"',
+            'user_agent: "FaramirBot/0.6 (+https://github.com/gnbaba/Faramir)"',
             "default_rate_limit_seconds: 1.0",
             'health_host: "127.0.0.1"',
             "health_port: 8080",
@@ -1614,7 +1614,7 @@ _MINIMAL_WORKSPACE_CONFIG_YAML = (
     "\n"
     'database_url: "${DATABASE_URL:-sqlite:///faramir.db}"\n'
     "schedule_interval_minutes: 360\n"
-    'user_agent: "FaramirBot/0.1 (+https://example.org/faramir)"\n'
+    'user_agent: "FaramirBot/0.6 (+https://github.com/gnbaba/Faramir)"\n'
     "default_rate_limit_seconds: 1.0\n"
     'health_host: "127.0.0.1"\n'
     "health_port: 8080\n"
@@ -1637,7 +1637,7 @@ _MCP_STARTER_CONFIG_YAML = (
     "\n"
     'database_url: "${DATABASE_URL:-sqlite:///faramir.db}"\n'
     "schedule_interval_minutes: 360\n"
-    'user_agent: "FaramirBot/0.1 (+https://example.org/faramir)"\n'
+    'user_agent: "FaramirBot/0.6 (+https://github.com/gnbaba/Faramir)"\n'
     "default_rate_limit_seconds: 1.0\n"
     'health_host: "127.0.0.1"\n'
     "health_port: 8080\n"
@@ -1790,7 +1790,7 @@ def _build_cookie_free_probe_client(
 
 def build_discovery_service(
     *,
-    user_agent: str = "FaramirBot/0.1",
+    user_agent: str = "FaramirBot/0.6 (+https://github.com/gnbaba/Faramir)",
     default_rate_limit_seconds: float = 1.0,
     enable_llm: bool = True,
     environ: Mapping[str, str] | None = None,

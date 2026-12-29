@@ -313,6 +313,25 @@ def _read_existing_source_ids(config_path: Path) -> tuple[str, ...]:
     return tuple(ids)
 
 
+def _read_existing_source_urls(config_path: Path) -> frozenset[str]:
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return frozenset()
+    if not isinstance(raw, dict):
+        return frozenset()
+    sources = raw.get("sources")
+    if not isinstance(sources, list):
+        return frozenset()
+    urls: set[str] = set()
+    for item in sources:
+        if isinstance(item, dict) and isinstance(item.get("base_url"), str):
+            cleaned = item["base_url"].strip()
+            if cleaned:
+                urls.add(cleaned)
+    return frozenset(urls)
+
+
 _DOTENV_TEMPLATE = (
     "# Faramir local environment (auto-loaded from next to config.yaml)\n"
     "# Local SQLite (faramir.db) is used by default; uncomment to use PostgreSQL 16:\n"
@@ -450,7 +469,7 @@ def main(
     except ImportError as exc:
         typer.echo(ctx.get_help())
         typer.echo(
-            'Tip: install the interactive UI with: pip install "faramir[tui]"',
+            'Tip: install the interactive UI with: pip install "faramir-cli[tui]"',
             err=True,
         )
         raise typer.Exit(code=0) from exc
@@ -682,18 +701,21 @@ def _resolve_grab_format(fmt: str | None, out: Path | None) -> CompileFormat | N
     return inferred
 
 
-def _parse_url_batch_file(file_path: Path) -> tuple[str, ...]:
+def _parse_url_batch_file(file_path: Path) -> tuple[tuple[str, ...], int]:
     raw_text = file_path.read_text(encoding="utf-8-sig")
     urls: list[str] = []
     seen: set[str] = set()
+    duplicate_count = 0
     for line in raw_text.splitlines():
         stripped = line.lstrip("\ufeff").strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if stripped not in seen:
-            seen.add(stripped)
-            urls.append(stripped)
-    return tuple(urls)
+        if stripped in seen:
+            duplicate_count += 1
+            continue
+        seen.add(stripped)
+        urls.append(stripped)
+    return tuple(urls), duplicate_count
 
 
 @app.command()
@@ -1102,7 +1124,7 @@ def add(
         bool,
         typer.Option(
             "--allow-browser/--no-allow-browser",
-            help="Allow optional Playwright JS browser fallback (requires faramir[browser]).",
+            help="Allow optional Playwright JS browser fallback (requires faramir-cli\\[browser]).",
         ),
     ] = False,
     crawl_details: Annotated[
@@ -1243,13 +1265,34 @@ def add(
             typer.echo(f"URL batch file not found: {from_file}", err=True)
             raise typer.Exit(code=1)
         try:
-            batch_urls = _parse_url_batch_file(from_file)
+            parsed_urls, in_file_duplicates = _parse_url_batch_file(from_file)
         except (OSError, UnicodeDecodeError) as exc:
             typer.echo(f"Failed to read {from_file}: {_sanitize_error(exc)}", err=True)
             raise typer.Exit(code=1) from exc
-        if not batch_urls:
+        if not parsed_urls:
             typer.echo(f"No URLs found in {from_file}.", err=True)
             raise typer.Exit(code=1)
+
+        existing_urls = (
+            _read_existing_source_urls(resolved_config)
+            if resolved_config.is_file()
+            else frozenset()
+        )
+        batch_urls = tuple(candidate for candidate in parsed_urls if candidate not in existing_urls)
+        existing_duplicates = len(parsed_urls) - len(batch_urls)
+        duplicates_skipped = in_file_duplicates + existing_duplicates
+
+        if not batch_urls:
+            render_bulk_add_summary(
+                (),
+                attempted=0,
+                added=0,
+                failed=0,
+                duplicates_skipped=duplicates_skipped,
+                rich_enabled=rich_enabled,
+            )
+            typer.echo("All URLs in batch file are already configured; nothing to add.")
+            return
 
         running_ids: list[str] = (
             list(_read_existing_source_ids(resolved_config)) if resolved_config.is_file() else []
@@ -1368,6 +1411,7 @@ def add(
                 attempted=len(batch_urls),
                 added=0,
                 failed=len(batch_urls),
+                duplicates_skipped=duplicates_skipped,
                 rich_enabled=rich_enabled,
             )
             raise typer.Exit(code=1)
@@ -1378,6 +1422,7 @@ def add(
                 attempted=len(batch_urls),
                 added=len(pending_entries),
                 failed=len(batch_urls) - len(pending_entries),
+                duplicates_skipped=duplicates_skipped,
                 rich_enabled=rich_enabled,
             )
             should_save = typer.confirm(
@@ -1408,6 +1453,7 @@ def add(
                 attempted=len(batch_urls),
                 added=len(pending_entries),
                 failed=len(batch_urls) - len(pending_entries),
+                duplicates_skipped=duplicates_skipped,
                 rich_enabled=rich_enabled,
             )
         typer.echo(
@@ -2940,7 +2986,7 @@ def mcp(
         ),
     ] = None,
 ) -> None:
-    """Run the Faramir MCP server over stdio (requires faramir[mcp])."""
+    r"""Run the Faramir MCP server over stdio (requires faramir-cli\[mcp])."""
     # Resolve opt-in flags from CLI or process env BEFORE any .env file is loaded.
     process_environ = dict(os.environ)
     effective_allow_writes = (
@@ -2980,7 +3026,7 @@ def mcp(
         from faramir.interfaces.mcp_server import run_mcp_stdio
     except ImportError as exc:
         typer.echo(
-            'MCP extra is not installed. Install with: pip install "faramir[mcp]"',
+            'MCP extra is not installed. Install with: pip install "faramir-cli[mcp]"',
             err=True,
         )
         raise typer.Exit(code=1) from exc
@@ -3016,12 +3062,12 @@ def ui(
         typer.Option("--config", help=_CONFIG_OPTION_HELP),
     ] = None,
 ) -> None:
-    """Launch the optional calm, keyboard-first Faramir TUI (requires faramir[tui])."""
+    r"""Launch the optional calm, keyboard-first Faramir TUI (requires faramir-cli\[tui])."""
     try:
         run_tui_fn = _load_tui_runner()
     except ImportError as exc:
         typer.echo(
-            'TUI extra is not installed. Install with: pip install "faramir[tui]"',
+            'TUI extra is not installed. Install with: pip install "faramir-cli[tui]"',
             err=True,
         )
         raise typer.Exit(code=1) from exc
@@ -3107,7 +3153,7 @@ def update(
         str | None,
         typer.Option(
             "--ref",
-            help="Upgrade to a specific Git tag/branch (e.g. v0.6.0).",
+            help="Upgrade to a specific Git tag/branch (e.g. v0.6.1).",
         ),
     ] = None,
     source: Annotated[

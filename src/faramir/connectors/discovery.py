@@ -900,7 +900,7 @@ class SourceDiscoveryService:
         robots_policy: RobotsPolicy | None = None,
         url_validator: Callable[[str], object] | None = None,
         direct_http_fetcher: Fetcher | None = None,
-        user_agent: str = "FaramirBot/0.1",
+        user_agent: str = "FaramirBot/0.6 (+https://github.com/gnbaba/Faramir)",
         browser_renderer: BrowserRenderer | None = None,
         cancel_token: CancellationToken | None = None,
     ) -> None:
@@ -1996,7 +1996,7 @@ class SourceDiscoveryService:
         elif is_js_shell and not allow_browser_fallback:
             js_shell_notes = (
                 "Page appears to be a client-side JS shell. Re-run with --allow-browser "
-                "(requires faramir[browser]).",
+                "(requires faramir-cli[browser]).",
             )
         elif is_js_shell:
             js_shell_notes = (

@@ -142,6 +142,8 @@ def _describe_config_source(
         return "FARAMIR_CONFIG_PATH"
     if Path("config.yaml").exists():
         return "local ./config.yaml"
+    if environ.get("FARAMIR_HOME", "").strip():
+        return "global via FARAMIR_HOME"
     return "global ~/.faramir/config.yaml"
 
 
@@ -530,7 +532,9 @@ def _check_browser_playwright(app_config: AppConfig | None) -> DoctorCheck:
                 name="browser_playwright",
                 status="warn",
                 summary="Playwright extra not installed, but sources enable browser fallback.",
-                remediation='Run: pip install "faramir[browser]" && playwright install chromium',
+                remediation=(
+                    'Run: pip install "faramir-cli[browser]" && playwright install chromium'
+                ),
             )
         return DoctorCheck(
             name="browser_playwright",
