@@ -98,7 +98,7 @@ class ProtegoRobotsPolicy:
         self,
         client: httpx.Client,
         *,
-        user_agent: str = "FaramirBot/0.1",
+        user_agent: str = "FaramirBot/0.6 (+https://github.com/gnbaba/Faramir)",
         cache_ttl_seconds: float = 3600.0,
         max_robots_bytes: int = 524_288,
         max_redirects: int = _DEFAULT_MAX_REDIRECTS,

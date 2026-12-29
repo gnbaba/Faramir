@@ -61,7 +61,7 @@ class FallbackBrowserFetcher:
         robots_policy: RobotsPolicy,
         rate_limiter: RateLimiter,
         *,
-        user_agent: str = "FaramirBot/0.1",
+        user_agent: str = "FaramirBot/0.6 (+https://github.com/gnbaba/Faramir)",
         memory_store: SiteMemoryStore | None = None,
         cancel_token: CancellationToken | None = None,
         load_more: LoadMoreSpec | None = None,

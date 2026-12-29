@@ -1,4 +1,4 @@
-# Faramir example configuration (v0.6.0)
+# Faramir example configuration (v0.6.1)
 # Copy to config.yaml. Defaults to local SQLite (faramir.db); set DATABASE_URL
 # to a postgresql:// DSN to run against PostgreSQL 16 in production.
 
@@ -15,7 +15,7 @@ schedule_interval_minutes: 360
 # Emit one consolidated INFO summary alert after each scheduler cycle
 cycle_digest: false
 
-user_agent: "FaramirBot/0.1 (+https://example.org/faramir)"
+user_agent: "FaramirBot/0.6 (+https://github.com/gnbaba/Faramir)"
 default_rate_limit_seconds: 1.0
 # Bounded multi-domain scrape concurrency (1-8) and Playwright Chromium cap (1-2)
 max_concurrency: 3

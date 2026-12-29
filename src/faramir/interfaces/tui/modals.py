@@ -135,7 +135,7 @@ class AddSourceModal(ModalScreen[bool]):
         *,
         config_path: Path,
         existing_source_ids: Sequence[str] = (),
-        user_agent: str = "FaramirBot/0.1",
+        user_agent: str = "FaramirBot/0.6 (+https://github.com/gnbaba/Faramir)",
         default_rate_limit_seconds: float = 1.0,
         discovery_factory: DiscoveryFactory | None = None,
         environ: Mapping[str, str] | None = None,

@@ -292,7 +292,7 @@ class CurlCffiHttpFetcher:
         url_validator: Callable[[str], str] | None = None,
         fast_fail_waf_statuses: frozenset[int] = frozenset(),
         session: Any | None = None,
-        robots_user_agent: str = "FaramirBot/0.1",
+        robots_user_agent: str = "FaramirBot/0.6 (+https://github.com/gnbaba/Faramir)",
     ) -> None:
         self._robots = robots
         self._rate_limiter = rate_limiter

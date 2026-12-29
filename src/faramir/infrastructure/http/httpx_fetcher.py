@@ -423,7 +423,8 @@ class CompliantHttpFetcher:
 
     def __init__(
         self, client: httpx.Client, robots: RobotsPolicy, rate_limiter: RateLimiter, *,
-        http_cache: HttpCache | None = None, user_agent: str = "FaramirBot/0.1",
+        http_cache: HttpCache | None = None,
+        user_agent: str = "FaramirBot/0.6 (+https://github.com/gnbaba/Faramir)",
         max_retries: int = 3, max_redirects: int = 5, base_backoff_seconds: float = 1.0,
         max_backoff_seconds: float = 60.0, max_response_bytes: int = 5_242_880,
         sleep: Callable[[float], None] | None = None,

@@ -18,6 +18,7 @@ from faramir.domain.selectors import SelectorConfig
 from faramir.infrastructure.db.sqlite.database import parse_sqlite_url
 from faramir.pipeline.tagger import TagRule
 
+DEFAULT_USER_AGENT = "FaramirBot/0.6 (+https://github.com/gnbaba/Faramir)"
 _LOGGER = logging.getLogger(__name__)
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 _TRUTHY_FLAG_VALUES = frozenset({"1", "true", "yes"})
@@ -258,7 +259,7 @@ class AppConfig(BaseModel):
     alert_webhook_format: Literal["generic", "slack", "discord"] = "generic"
     alert_apprise_urls: tuple[str, ...] = ()
     cycle_digest: bool = False
-    user_agent: str = "FaramirBot/0.1"
+    user_agent: str = DEFAULT_USER_AGENT
     default_rate_limit_seconds: float = Field(default=1.0, ge=0.0)
     max_concurrency: int = Field(default=3, ge=1, le=8)
     max_browser_concurrency: int = Field(default=1, ge=1, le=2)
