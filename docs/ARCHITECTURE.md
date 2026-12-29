@@ -1,4 +1,4 @@
-# Faramir Architecture (`v0.6.0`)
+# Faramir Architecture (`v0.6.1`)
 
 Faramir is a local-first (SQLite WAL) and PostgreSQL-native Public Signal Ingestion Engine guided by three principles:
 

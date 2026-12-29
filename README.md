@@ -15,7 +15,7 @@ Extract structured web data deterministically at **$0 LLM cost**, verify contrac
   <img src="https://img.shields.io/badge/storage-SQLite%20%7C%20PostgreSQL-bb9af7?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite and PostgreSQL">
   <img src="https://img.shields.io/badge/MCP-stdio%20ready-e0af68?style=flat-square" alt="MCP Ready">
   <img src="https://img.shields.io/badge/lint-ruff%20%2B%20mypy-2ac3de?style=flat-square" alt="Ruff and Mypy">
-  <img src="https://img.shields.io/badge/version-v0.6.0-565f89?style=flat-square" alt="Version v0.6.0">
+  <img src="https://img.shields.io/badge/version-v0.6.1-565f89?style=flat-square" alt="Version v0.6.1">
 </p>
 
 </div>
@@ -199,8 +199,8 @@ Connect Claude Desktop, Cursor, VS Code, or Claude Code to your local Faramir wo
 
 ### Claude Desktop (1-Click `.mcpb`)
 
-1. Download `faramir-mcp-0.6.0.mcpb` from the latest [GitHub Release](https://github.com/gnbaba/Faramir/releases).
-2. Double-click `faramir-mcp-0.6.0.mcpb` to install it in Claude Desktop (requires `uv` on your `PATH`).
+1. Download `faramir-mcp-0.6.1.mcpb` from the latest [GitHub Release](https://github.com/gnbaba/Faramir/releases).
+2. Double-click `faramir-mcp-0.6.1.mcpb` to install it in Claude Desktop (requires `uv` on your `PATH`).
 3. Configure the extension settings during installation:
    - **Workspace Directory**: folder where Faramir stores `config.yaml`, `faramir.db`, `selectors/`, and `exports/` (defaults to `~/.faramir`).
    - **Enable Guarded Write Tools**: enabled by default so Claude can propose and save sources, run scrapes, and export datasets with approval prompts. Turn this off for strict read-only mode.
