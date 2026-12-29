@@ -5,6 +5,7 @@ import json
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -13,7 +14,7 @@ import pytest
 from typer.testing import CliRunner
 
 from faramir.domain.cancellation import CancellationToken
-from faramir.domain.exceptions import JobCancelledError
+from faramir.domain.exceptions import BrowserUnavailableError, JobCancelledError
 from faramir.infrastructure.browser.playwright_renderer import (
     PlaywrightBrowserRenderer,
     _PlaywrightCancelHandle,
@@ -85,7 +86,21 @@ def test_playwright_cancel_handle_ignores_closed_loop_and_plain_doubles() -> Non
     _PlaywrightCancelHandle(object()).close()
 
 
-def test_playwright_renderer_aborts_semaphore_wait_promptly_on_cancel() -> None:
+def test_playwright_renderer_aborts_semaphore_wait_promptly_on_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pw_mod = types.ModuleType("playwright")
+    sync_mod = types.ModuleType("playwright.sync_api")
+
+    def _forbid_sync_playwright() -> Any:
+        raise AssertionError(
+            "sync_playwright must not be invoked when cancelled while waiting on semaphore"
+        )
+
+    sync_mod.sync_playwright = _forbid_sync_playwright  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright", pw_mod)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_mod)
+
     sem = threading.Semaphore(1)
     assert sem.acquire(blocking=False)
     token = CancellationToken()
@@ -110,6 +125,33 @@ def test_playwright_renderer_aborts_semaphore_wait_promptly_on_cancel() -> None:
 
     elapsed = time.perf_counter() - started
     assert elapsed < 1.5
+
+
+def test_playwright_renderer_fails_fast_when_playwright_absent_even_if_semaphore_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
+
+    sem = threading.Semaphore(1)
+    assert sem.acquire(blocking=False)
+    renderer = PlaywrightBrowserRenderer(
+        browser_semaphore=sem,
+        allow_private_hosts=True,
+    )
+
+    started = time.perf_counter()
+    try:
+        with pytest.raises(BrowserUnavailableError):
+            renderer.render(
+                "http://127.0.0.1:1/spa",
+                user_agent="FaramirTest/0.1",
+                cancel_token=CancellationToken(),
+            )
+    finally:
+        sem.release()
+
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.5
 
 
 def test_load_app_config_and_data_contract_wrap_yaml_syntax_errors(tmp_path: Path) -> None:
