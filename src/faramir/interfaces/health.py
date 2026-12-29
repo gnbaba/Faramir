@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import socketserver
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -60,8 +61,19 @@ class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
         self.health_check = health_check
         super().__init__(server_address, handler_class)
 
+    def server_bind(self) -> None:
+        """Bind without HTTPServer's socket.getfqdn() reverse-DNS stall."""
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
 
 class _HealthRequestHandler(BaseHTTPRequestHandler):
+    def address_string(self) -> str:
+        """Return client IP directly without reverse-DNS lookups."""
+        return str(self.client_address[0])
+
     def log_message(self, format: str, *args: object) -> None:
         logger.debug(format, *args)
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import signal
+import socket
 import threading
 import urllib.error
 import urllib.request
@@ -14,6 +15,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
+import pytest
 
 from faramir.connectors.registry import build_default_registry
 from faramir.domain import (
@@ -182,6 +184,25 @@ def test_health_server_ok_degraded_404_and_zero_resource_warnings() -> None:
 
     resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
     assert resource_warnings == []
+
+
+def test_health_server_binds_and_serves_without_socket_getfqdn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _forbid_getfqdn(*_args: object, **_kwargs: object) -> str:
+        raise AssertionError("HealthServer must not call socket.getfqdn during bind or serve")
+
+    monkeypatch.setattr(socket, "getfqdn", _forbid_getfqdn)
+
+    with HealthServer(
+        "127.0.0.1",
+        0,
+        lambda: HealthStatus(healthy=True, db_ok=True, checked_at=_NOW),
+    ) as server:
+        host, port = server.server_address
+        code, body = _http_get(f"http://{host}:{port}/health")
+        assert code == 200
+        assert body["status"] == "ok"
 
 
 class _NoopMentionRepo:

@@ -222,6 +222,7 @@ class SourceScheduler:
         self._cycle_lock = threading.Lock()
         self._pending_cycle_outcomes: dict[str, _CycleSourceOutcome] = {}
         self._stop_event = threading.Event()
+        self._ready_event = threading.Event()
         self._cancel_token: CancellationToken = (
             container.cancel_token if container.cancel_token is not None else CancellationToken()
         )
@@ -261,6 +262,10 @@ class SourceScheduler:
     def scheduler(self) -> BackgroundScheduler | None:
         """Expose underlying APScheduler instance while running for inspection."""
         return self._scheduler
+
+    def wait_until_ready(self, timeout: float | None = None) -> bool:
+        """Wait until APScheduler has started or timeout expires."""
+        return self._ready_event.wait(timeout=timeout)
 
     def stop(self) -> None:
         """Cancel in-flight jobs and signal the scheduler loop to drain and exit cleanly."""
@@ -669,10 +674,12 @@ class SourceScheduler:
 
     def start(self) -> None:
         """Seed selectors, start /health, optionally run immediately, and schedule jobs."""
+        self._ready_event.clear()
         previous_handlers = self._install_signal_handlers()
         self._start_thread = threading.current_thread()
         scheduler = BackgroundScheduler(
-            executors={"default": APSThreadPoolExecutor(max_workers=self._max_concurrency)}
+            executors={"default": APSThreadPoolExecutor(max_workers=self._max_concurrency)},
+            timezone=UTC,
         )
         self._scheduler = scheduler
         health_server = HealthServer(
@@ -706,8 +713,10 @@ class SourceScheduler:
 
             if not self._stop_event.is_set():
                 scheduler.start()
+                self._ready_event.set()
                 self._stop_event.wait()
         finally:
+            self._ready_event.clear()
             self._cancel_token.cancel()
             if (
                 self._container.cancel_token is not None

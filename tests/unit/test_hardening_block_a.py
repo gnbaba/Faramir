@@ -1006,14 +1006,30 @@ def test_scheduler_graceful_stop_drains_inflight_job_without_closed_db_error(
         source_runner=_slow_runner,
     )
 
-    sched_thread = threading.Thread(target=scheduler.start, daemon=True)
+    start_errors: list[BaseException] = []
+
+    def _run_scheduler() -> None:
+        try:
+            scheduler.start()
+        except BaseException as exc:  # pragma: no cover - asserted empty
+            start_errors.append(exc)
+
+    sched_thread = threading.Thread(target=_run_scheduler, daemon=True)
     sched_thread.start()
     try:
-        # Wait until APScheduler is running, then trigger the job immediately
-        deadline = time.monotonic() + 5.0
-        while scheduler.scheduler is None or not scheduler.scheduler.running:
-            assert time.monotonic() < deadline
-            time.sleep(0.02)
+        # Wait until APScheduler is running, failing fast if startup exits/errors
+        deadline = time.monotonic() + 15.0
+        while not (
+            scheduler.wait_until_ready(timeout=0.05)
+            and scheduler.scheduler is not None
+            and scheduler.scheduler.running
+        ):
+            if not sched_thread.is_alive() and not scheduler.scheduler:
+                pytest.fail(f"Scheduler thread exited before ready: {start_errors!r}")
+            assert time.monotonic() < deadline, (
+                f"Scheduler did not become ready within 15s (start_errors={start_errors!r})"
+            )
+        assert scheduler.scheduler is not None
         scheduler.scheduler.modify_job(
             "source:slow-src",
             next_run_time=datetime.now(UTC),
@@ -1028,6 +1044,7 @@ def test_scheduler_graceful_stop_drains_inflight_job_without_closed_db_error(
     finally:
         container.close()
 
+    assert start_errors == []
     assert job_errors == []
 
 
