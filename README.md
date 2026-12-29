@@ -15,7 +15,7 @@ Extract structured web data deterministically at **$0 LLM cost**, verify contrac
   <img src="https://img.shields.io/badge/storage-SQLite%20%7C%20PostgreSQL-bb9af7?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite and PostgreSQL">
   <img src="https://img.shields.io/badge/MCP-stdio%20ready-e0af68?style=flat-square" alt="MCP Ready">
   <img src="https://img.shields.io/badge/lint-ruff%20%2B%20mypy-2ac3de?style=flat-square" alt="Ruff and Mypy">
-  <img src="https://img.shields.io/badge/version-v0.5.0-565f89?style=flat-square" alt="Version v0.5.0">
+  <img src="https://img.shields.io/badge/version-v0.6.0-565f89?style=flat-square" alt="Version v0.6.0">
 </p>
 
 </div>
@@ -25,12 +25,12 @@ Extract structured web data deterministically at **$0 LLM cost**, verify contrac
 ## Highlights
 
 - **Zero-Ceremony Extraction (`faramir grab`)** — Extract any public URL immediately to stdout (`table` / `json`) or export directly to `csv`, `json`, `jsonl`, `markdown`, `obsidian`, `xlsx`, or `rss` (`--out` auto-infers the format) with zero config file required. Pass `--save` to graduate a working probe straight into `config.yaml` and SQLite.
-- **Zero-Config Local-First & Bulk Onboarding** — Defaults to local SQLite (WAL mode) with zero Docker setup (`~/.faramir/` via `faramir init --global` or per-project `./config.yaml`), switches cleanly to PostgreSQL 16+ for unattended deployments, and supports atomic batch onboarding via `faramir add --from-file urls.txt`.
-- **Verified `$0 LLM` Extraction Pipeline** — Auto-detects 5 bundled connectors (`discourse`, `hacker_news`, `json_api`, `rss_atom`, `static_html`), prioritizes Tier 0 embedded state (`application/ld+json`, `#__NEXT_DATA__`, `window.__INITIAL_STATE__`, `<script type="application/json">`), handles cookie-free XHR-to-`json_api` promotion and repeating DOM cards with generic CTA rejection and anti-URL/title-collapse guards, supports optional `http_profile: browser` TLS transport (`faramir-cli[stealth]`) and 2-level `--crawl-details`, and falls back automatically to `robots.txt` sitemaps when listing extraction fails.
-- **Built-In Interactive Terminal UI** — Launch directly with bare `faramir` for a 4-panel workspace (Status, Sources, Mentions, Quarantine), populated-first **Trust Signals** Inspector, `ChangesModal` (`v`), one-key selector rollback (`u`), `CompileStudioModal` (`C`), a complete self-documenting **Command Center** (`Ctrl+P` / `?`), and in-app BYOK LLM configuration (`k`).
-- **Operational Trust Signals & Control-Plane Parity** — Surface 7-day volume baseline ratios, populated-first field fill rates, active selector origins, 24h change counts, drop reasons, and near-duplicate clusters consistently across `faramir status`, the TUI Inspector, and MCP `get_source_health`. Manage sources cleanly from either CLI or TUI (`faramir remove`, `faramir auto-heal`, `faramir heal --rollback`).
+- **Zero-Config Local-First & Bounded Concurrency** — Defaults to local SQLite (WAL mode with `64 MiB` journal cap, `busy_timeout=15000`, and per-thread connections) with zero Docker setup (`~/.faramir/` via `faramir init --global` or per-project `./config.yaml`), switches cleanly to PostgreSQL 16+ for unattended deployments, and runs concurrent multi-domain scrapes (`faramir run -s a,b -j 4 --browser-concurrency 1`) and batch onboarding (`faramir add --from-file urls.txt -j 3`) with per-domain locking, Playwright semaphores, and cross-process OS file locking for `config.yaml`, `.env`, and `memory/*.md`.
+- **Verified `$0 LLM` Extraction & Hostile-Network Hardening** — Auto-detects 5 bundled connectors (`discourse`, `hacker_news`, `json_api`, `rss_atom`, `static_html`) for public websites, catalogs, job boards, directories, feeds, and JS SPAs; prioritizes Tier 0 embedded state (`application/ld+json`, `#__NEXT_DATA__`, `window.__INITIAL_STATE__`, `<script type="application/json">`); enforces bounded incremental gzip/deflate decompression, total wall-clock deadlines, and non-retryable malformed gzip handling; supports optional `http_profile: browser` TLS transport (`faramir-cli[stealth]`), 2-level `--crawl-details`, and automatic `robots.txt` sitemap fallback.
+- **Built-In Interactive Terminal UI & Scale Polish** — Launch directly with bare `faramir` for a 4-panel workspace (Status, Sources, Mentions, Quarantine), populated-first **Trust Signals** Inspector, debounced off-thread `/` search, `ChangesModal` (`v`), one-key selector rollback (`u`), `CompileStudioModal` (`C`), a self-documenting **Command Center** (`Ctrl+P` / `?`), and in-app BYOK LLM configuration (`k`). Backed by Migration `005` composite indexes and batched `status` trust snapshots.
+- **BYOK LLM Safety & Lifecycle Management** — Manage optional BYOK credentials and health via `faramir llm status|set|test|clear` with `402`/`429 insufficient_quota` handling, `Retry-After` backoff, SHA-256-fingerprinted persistent circuit breaker, UTC daily call/token caps, masked previews + overwrite/clear confirmations, provider-switch sync & prefix mismatch checks, inherited OS env shadowing warnings, OpenRouter credit probes, and expanded secret scrubbing. Upgrade or uninstall cleanly via `faramir update` (with safe Windows `.exe` handoff) and `faramir uninstall` (with opt-in `--purge-workspace`).
 - **Delta Intelligence & Post-Run Automation** — Track field-level additions, modifications (with numeric `delta_pct`), and removals post-contract (`faramir changes`, MCP `list_changes`). Filter alert noise declaratively with per-source `alert_rules`, compile delta-only datasets (`faramir compile --changed-only`), trigger `post_run_recipes` and SSRF-guarded `post_run_webhooks` after healthy runs, and opt in to one `cycle_digest` summary per scheduler cycle.
-- **Compile Studio (8 Formats) & Multi-Channel Alerts** — Compile multi-source or delta datasets into `csv`, `json`, `jsonl`, `markdown`, `obsidian`, `obsidian_vault`, formula-safe Excel (`.xlsx`), or stdlib RSS 2.0 (`.xml`). Fan out alerts across webhooks (`generic`, `slack`, `discord`) and optional Apprise targets (`faramir-cli[alerts]`).
+- **Streaming Compile Studio (8 Formats) & Multi-Channel Alerts** — Stream multi-source or delta datasets up to `--limit 250000` into `csv`, `json`, `jsonl`, `markdown`, `obsidian`, `obsidian_vault`, write-only formula-safe Excel (`.xlsx`), or stdlib RSS 2.0 (`.xml`). Fan out alerts across webhooks (`generic`, `slack`, `discord`) and optional Apprise targets (`faramir-cli[alerts]`).
 - **AI-Native via MCP (9 Tools)** — Built-in stdio MCP server (`faramir mcp`) exposing 5 read-only tools by default and 4 opt-in guarded write tools (`--allow-writes` or 1-click Claude Desktop `.mcpb` bundle).
 
 ---
@@ -161,7 +161,7 @@ Faramir enforces strict Clean / Layered Architecture (`domain/`, `ports/`, `pipe
 
 ---
 
-## CLI Reference (19 Top-Level Commands + `memory`)
+## CLI Reference (21 Top-Level Commands + `memory` & `llm`)
 
 | Command | Description |
 | --- | --- |
@@ -170,23 +170,26 @@ Faramir enforces strict Clean / Layered Architecture (`domain/`, `ports/`, `pipe
 | `faramir ui [--config FILE]` | Explicitly launch the interactive Textual TUI. |
 | `faramir init [--global] [--output FILE]` | Generate a zero-config SQLite starter `config.yaml` (in `~/.faramir/` with `--global`). |
 | `faramir grab <URL> [--preset PRESET] [--out PATH] [--format FMT] [--http-profile browser\|polite] [--save]` | Zero-ceremony `$0` LLM extraction to stdout or CSV/JSON/JSONL/Markdown/Obsidian/XLSX/RSS, with optional `--save` graduation to `config.yaml`. |
-| `faramir add [<URL> \| --from-file PATH] [--config FILE] [--preset PRESET] [--crawl-details] [--auto-heal off\|deterministic\|full]` | Auto-discover connector and selectors for one URL or an atomic batch file (`--from-file`), with `robots.txt` sitemap fallback and preview before saving. |
+| `faramir add [<URL> \| --from-file PATH] [-j N] [--config FILE] [--preset PRESET] [--crawl-details] [--auto-heal off\|deterministic\|full]` | Auto-discover connector and selectors for one URL or a concurrent atomic batch file (`--from-file -j 3`), with `robots.txt` sitemap fallback and preview before saving. |
 | `faramir remove <SOURCE_ID> [--config FILE] [--yes]` | Remove a source from `config.yaml` atomically while preserving historical DB mentions. |
 | `faramir auto-heal <SOURCE_ID> <off\|deterministic\|full> [--config FILE]` | Update a source's inline `auto_heal` mode in `config.yaml` atomically. |
-| `faramir status [--config FILE] [--source SOURCE_ID]` | Display per-source Trust Signals: baseline ratio, populated-first fill rates, selector origin, 24h changes, drop reasons, near-dup clusters, and pending quarantines. |
+| `faramir status [--config FILE] [--source SOURCE_ID]` | Display batched per-source Trust Signals: baseline ratio, populated-first fill rates, selector origin, 24h changes, drop reasons, near-dup clusters, and pending quarantines. |
 | `faramir doctor [--config FILE] [--offline] [--probe-completion] [--json]` | Run read-only diagnostics for config, source specs, DB/migrations, fixtures, Playwright, Apprise, and BYOK LLM health. |
 | `faramir inspect [--config FILE] [--source SOURCE_ID]` | Inspect recent mentions or quarantined batches directly from the terminal. |
 | `faramir changes [--config FILE] [--source SOURCE_ID] [--type added\|changed\|removed] [--since ISO8601] [--limit N]` | Inspect post-contract field-level additions, modifications (with `delta_pct`), and removals. |
-| `faramir run [--config FILE] [--source SOURCE_ID]` | Execute configured sources once (zero-LLM default path) and dispatch any configured `post_run_recipes` / `post_run_webhooks`. |
+| `faramir run [--config FILE] [-s a,b] [-j N] [--browser-concurrency N]` | Execute configured sources once (zero-LLM default path) with bounded multi-domain concurrency (`max_concurrency` / `max_browser_concurrency`) and dispatch any configured `post_run_recipes` / `post_run_webhooks`. |
 | `faramir heal [--config FILE] [--source SOURCE_ID] [--fixtures-dir DIR] [--use-llm/--no-llm] [--replay] [--rollback] [--allow-truncated]` | Attempt `$0` structural and selector memory recovery, optional fixture-gated BYOK LLM repair, or `--rollback` to the prior verified selector version. |
 | `faramir replay [--config FILE] [--source SOURCE_ID] [--status healed\|pending_review] [--allow-truncated]` | Replay quarantined payloads offline against the active selector version. |
+| `faramir llm status\|set\|test\|clear [--config FILE]` | Manage BYOK LLM credentials (masked previews, overwrite/clear confirmations, provider-switch sync & prefix checks, OS env shadowing warnings), test endpoints/OpenRouter credits, and inspect daily UTC call/token caps and circuit breaker state. |
 | `faramir memory list\|show [DOMAIN] [--config FILE]` | Inspect offline per-domain scraping memory playbooks (`memory/<domain>.md`), strategy health, and retired selectors. |
-| `faramir compile [--config FILE] [--recipe SLUG] [--format csv\|json\|jsonl\|markdown\|obsidian\|obsidian_vault\|xlsx\|rss] [--changed-only] [--change-type added\|changed\|removed] [--columns COLS] [--output PATH]` | Compile multi-source or delta-only datasets into 8 formats (`csv`, `json`, `jsonl`, `markdown`, `obsidian`, `obsidian_vault`, formula-safe `.xlsx`, or RSS 2.0 `.xml`). |
-| `faramir export --output PATH [--format jsonl\|csv] [--config FILE] [--source SOURCE_ID] [--since ISO8601] [--limit N]` | Export persisted mentions to JSONL or formula-safe CSV. |
-| `faramir migrate [--config FILE] [--database-url URL] [--migrations-dir DIR]` | Apply pending SQL migrations idempotently (`001`–`004`, SQLite or PostgreSQL). |
+| `faramir compile [--config FILE] [--recipe SLUG] [--format csv\|json\|jsonl\|markdown\|obsidian\|obsidian_vault\|xlsx\|rss] [--changed-only] [--change-type added\|changed\|removed] [--limit N] [--columns COLS] [--output PATH]` | Stream-compile multi-source or delta-only datasets (up to `--limit 250000`) into 8 formats (`csv`, `json`, `jsonl`, `markdown`, `obsidian`, `obsidian_vault`, write-only formula-safe `.xlsx`, or RSS 2.0 `.xml`). |
+| `faramir export --output PATH [--format jsonl\|csv] [--config FILE] [--source SOURCE_ID] [--since ISO8601] [--limit N]` | Stream persisted mentions (up to `--limit 250000`) to JSONL or formula-safe CSV. |
+| `faramir migrate [--config FILE] [--database-url URL] [--migrations-dir DIR]` | Apply pending SQL migrations idempotently (`001`–`005`, SQLite or PostgreSQL). |
 | `faramir schedule [--config FILE] [--health-host HOST] [--health-port PORT] [--run-on-start] [--auto-heal]` | Run the unattended synchronous APScheduler loop alongside `/health` (with optional `--auto-heal` and `cycle_digest`). |
 | `faramir mcp [--config FILE] [--allow-writes] [--auto-init] [--print-config]` | Start the stdio MCP server (5 read-only tools by default; 9 tools with `--allow-writes`). |
 | `faramir verify [--fixtures-dir DIR]` | Run 100% offline golden-fixture verification across all 5 registered connectors (zero DB/network). |
+| `faramir update [--check] [--ref REF] [--source URL] [--dry-run] [--yes]` | Check PyPI/GitHub Releases or upgrade the installed CLI safely (with non-destructive Windows `.exe` lock handoff). |
+| `faramir uninstall [--dry-run] [--purge-workspace] [--config FILE] [--yes]` | Safely uninstall Faramir with optional explicit allowlisted workspace purge (`--purge-workspace`). |
 
 ---
 
@@ -196,8 +199,8 @@ Connect Claude Desktop, Cursor, VS Code, or Claude Code to your local Faramir wo
 
 ### Claude Desktop (1-Click `.mcpb`)
 
-1. Download `faramir-mcp-0.5.0.mcpb` from the latest [GitHub Release](https://github.com/gnbaba/Faramir/releases).
-2. Double-click `faramir-mcp-0.5.0.mcpb` to install it in Claude Desktop (requires `uv` on your `PATH`).
+1. Download `faramir-mcp-0.6.0.mcpb` from the latest [GitHub Release](https://github.com/gnbaba/Faramir/releases).
+2. Double-click `faramir-mcp-0.6.0.mcpb` to install it in Claude Desktop (requires `uv` on your `PATH`).
 3. Configure the extension settings during installation:
    - **Workspace Directory**: folder where Faramir stores `config.yaml`, `faramir.db`, `selectors/`, and `exports/` (defaults to `~/.faramir`).
    - **Enable Guarded Write Tools**: enabled by default so Claude can propose and save sources, run scrapes, and export datasets with approval prompts. Turn this off for strict read-only mode.
@@ -297,6 +300,8 @@ Faramir automatically loads a local `.env` file beside `config.yaml` (never comm
 | `FARAMIR_LLM_MODEL` | Opt-in BYOK | Model identifier for the configured OpenAI-compatible provider. |
 | `FARAMIR_LLM_API_KEY` | Opt-in BYOK | Optional bearer token for the LLM endpoint (omit for local Ollama). |
 | `FARAMIR_LLM_MAX_TOKENS` | Opt-in BYOK | Max completion tokens for LLM repair/drafting (positive integer, default `8192`). |
+| `FARAMIR_LLM_DAILY_MAX_CALLS` | Opt-in BYOK | UTC daily cap on BYOK LLM calls before tripping the local budget guard (default `25`, `0` disables). |
+| `FARAMIR_LLM_DAILY_MAX_TOKENS` | Opt-in BYOK | UTC daily cap on total BYOK LLM tokens (default `250000`, `0` disables). |
 | `FARAMIR_LLM_TIMEOUT_SECONDS` | Opt-in BYOK | HTTP timeout in seconds for LLM calls (positive number, default `90.0`). |
 | `FARAMIR_LLM_REASONING_EFFORT` | Opt-in BYOK | Optional `reasoning_effort` value passed to thinking-capable endpoints (omitted when unset or blank). |
 
@@ -331,7 +336,7 @@ Adding a new connector requires zero changes to `pipeline/`, `harness/`, `healin
 
 ## Public Compliance
 
-Faramir is strictly a public-signal collector. It honors `robots.txt` directives, enforces per-domain rate limits, uses conditional HTTP headers (`ETag`/`Last-Modified`), and does not bypass authentication walls, paywalls, or anti-bot protections.
+Faramir is built for public, unauthenticated websites, catalogs, job boards, directories, feeds, and JS SPAs using a deterministic `$0` LLM core with optional BYOK self-healing. It honors `robots.txt` directives by design, enforces per-domain rate limits, uses conditional HTTP headers (`ETag`/`Last-Modified`), and explicitly does not bypass login walls, paywalls, or hard CAPTCHA/bot-challenge gates.
 
 ## Developer
 
