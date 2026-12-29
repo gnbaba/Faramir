@@ -1,14 +1,20 @@
-name: Publish to PyPI
+name: Publish Release
 
 on:
-  release:
-    types: [published]
-  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
 
 jobs:
   build-and-verify:
-    name: Build and verify distributions
+    name: Build, verify, and package release assets
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -18,32 +24,130 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Set up Python 3.11
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
-      - name: Build wheel and sdist
-        run: uv build
-
-      - name: Verify built wheel in isolated environment
-        shell: bash
+      - name: Sync dev dependencies
         run: |
           set -euo pipefail
-          WHEEL="$(pwd)/$(ls dist/*.whl)"
-          TMP_DIR="$(mktemp -d)"
-          cd "$TMP_DIR"
-          uv run --isolated --no-project --with "$WHEEL" faramir --version
-          uv run --isolated --no-project --with "$WHEEL" faramir verify
+          uv sync --extra dev
 
-      - name: Upload release distributions
+      - name: Verify tag matches pyproject.toml and faramir.__version__
+        run: |
+          set -euo pipefail
+          uv run python - <<'PY'
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          import faramir
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = tag[1:] if tag.startswith("v") else tag
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pyproject_version = str(pyproject["project"]["version"])
+          runtime_version = str(faramir.__version__)
+          init_text = Path("src/faramir/__init__.py").read_text(encoding="utf-8")
+          match = re.search(r'__version__\s*=\s*"([^"]+)"', init_text)
+          if match is None:
+              sys.exit("Missing fallback __version__ literal in src/faramir/__init__.py")
+          fallback_version = match.group(1)
+
+          if not (expected == pyproject_version == runtime_version == fallback_version):
+              sys.exit(
+                  f"Version mismatch: tag={tag!r}, pyproject.toml={pyproject_version!r}, "
+                  f"faramir.__version__={runtime_version!r}, fallback={fallback_version!r}"
+              )
+          print(f"Release version verified: {pyproject_version}")
+          PY
+
+      - name: Run lint, typecheck, unit tests, and offline verify
+        env:
+          FARAMIR_NO_DOTENV: "1"
+        run: |
+          set -euo pipefail
+          uv run ruff check .
+          uv run mypy src tests scripts mcpb
+          uv run pytest -q tests/unit
+          uv run faramir verify
+
+      - name: Build wheel and sdist into dist-pypi
+        run: |
+          set -euo pipefail
+          rm -rf dist-pypi
+          uv build --out-dir dist-pypi
+
+      - name: Smoke-test built wheel in isolated venv from empty CWD
+        run: |
+          set -euo pipefail
+          uv venv "$RUNNER_TEMP/smoke-venv"
+          uv pip install --python "$RUNNER_TEMP/smoke-venv" dist-pypi/*.whl
+          mkdir -p "$RUNNER_TEMP/empty_cwd" "$RUNNER_TEMP/smoke_home"
+          (
+            cd "$RUNNER_TEMP/empty_cwd"
+            for var in $(compgen -e FARAMIR_LLM_ || true); do
+              unset "$var"
+            done
+            export FARAMIR_NO_DOTENV=1
+            export FARAMIR_HOME="$RUNNER_TEMP/smoke_home"
+            "$RUNNER_TEMP/smoke-venv/bin/faramir" --version
+            "$RUNNER_TEMP/smoke-venv/bin/faramir" verify
+            "$RUNNER_TEMP/smoke-venv/bin/faramir" init --global --non-interactive
+            "$RUNNER_TEMP/smoke-venv/bin/faramir" migrate
+            "$RUNNER_TEMP/smoke-venv/bin/faramir" doctor --offline
+            "$RUNNER_TEMP/smoke-venv/bin/faramir" llm status --plain
+          )
+
+      - name: Build .mcpb bundle and generate release checksums
+        run: |
+          set -euo pipefail
+          rm -rf dist-release
+          mkdir -p dist-release
+          uv run python scripts/build_mcpb.py --outdir dist-release --validate
+          cp dist-pypi/*.whl dist-pypi/*.tar.gz dist-release/
+          (cd dist-release && sha256sum *.whl *.tar.gz *.mcpb > SHA256SUMS.txt)
+
+      - name: Upload PyPI distributions artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-dists
-          path: dist/
+          name: pypi-dist
+          path: |
+            dist-pypi/*.whl
+            dist-pypi/*.tar.gz
+          if-no-files-found: error
 
-  publish:
-    name: Publish to PyPI
+      - name: Upload GitHub Release assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist-release/*
+          if-no-files-found: error
+
+  github-release:
+    name: Create GitHub Release
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist-release/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-release/*
+          generate_release_notes: true
+
+  pypi-publish:
+    name: Publish to PyPI (OIDC Trusted Publishing)
     needs: build-and-verify
     runs-on: ubuntu-latest
     environment:
@@ -51,37 +155,35 @@ jobs:
       url: https://pypi.org/p/faramir-cli
     permissions:
       id-token: write
+      contents: read
     steps:
-      - name: Download release distributions
+      - name: Download PyPI distributions artifact
         uses: actions/download-artifact@v4
         with:
-          name: release-dists
-          path: dist/
+          name: pypi-dist
+          path: dist-pypi/
+
+      - name: Verify dist-pypi contains only wheel and sdist
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          files=(dist-pypi/*)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "dist-pypi/ is empty" >&2
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            case "$f" in
+              *.whl|*.tar.gz) ;;
+              *)
+                echo "Unexpected file in dist-pypi/: $f" >&2
+                exit 1
+                ;;
+            esac
+          done
 
       - name: Publish distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: dist/
-
-  publish-mcpb:
-    name: Build and attach .mcpb bundle
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Build and validate .mcpb bundle
-        run: python scripts/build_mcpb.py --outdir dist --validate
-
-      - name: Attach .mcpb bundle to GitHub Release
-        if: github.event_name == 'release'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ github.event.release.tag_name }}" dist/faramir-mcp-*.mcpb --clobber
+          packages-dir: dist-pypi/
