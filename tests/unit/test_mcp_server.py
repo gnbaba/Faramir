@@ -895,7 +895,7 @@ def test_cli_mcp_missing_extra_writes_only_stderr_and_exits_1(
     result = _RUNNER.invoke(cli_mod.app, ["mcp", "--config", str(cfg_path)])
     assert result.exit_code == 1
     assert result.stdout == ""
-    assert 'pip install "faramir[mcp]"' in result.stderr
+    assert 'pip install "faramir-cli[mcp]"' in result.stderr
 
 
 def test_cli_mcp_invokes_run_mcp_stdio_with_zero_stdout(

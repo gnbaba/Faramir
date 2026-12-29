@@ -959,7 +959,7 @@ def test_cli_ui_missing_textual_extra_prints_install_hint(
     monkeypatch.setattr(builtins, "__import__", _blocking_import)
     result = _RUNNER.invoke(cli_mod.app, ["ui", "--config", str(config_path)])
     assert result.exit_code == 1
-    assert 'pip install "faramir[tui]"' in result.stderr
+    assert 'pip install "faramir-cli[tui]"' in result.stderr
 
 
 def test_cli_ui_missing_config_prints_init_hint(tmp_path: Path) -> None:
@@ -1026,7 +1026,7 @@ def test_cli_bare_tty_missing_textual_prints_help_and_install_tip(
     result = _RUNNER.invoke(cli_mod.app, [])
     assert result.exit_code == 0
     assert "Usage:" in result.stdout
-    assert 'pip install "faramir[tui]"' in result.stderr
+    assert 'pip install "faramir-cli[tui]"' in result.stderr
 
 
 def test_cli_bare_tty_existing_config_loads_dotenv_and_launches_tui(
